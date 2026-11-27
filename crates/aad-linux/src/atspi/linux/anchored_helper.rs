@@ -88,6 +88,7 @@ impl FixedInterval {
         let remaining = deadline.saturating_duration_since(now);
         if required > remaining {
             return Err(super::super::timeout_error(false)
+                .with_detail("dispatch_started", json!(false))
                 .with_detail("required_ms", json!(required.as_millis()))
                 .with_detail("remaining_ms", json!(remaining.as_millis())));
         }
@@ -523,6 +524,7 @@ mod tests {
         assert_eq!(error.effect, "not_applied");
         assert_eq!(error.details["required_ms"], 400);
         assert_eq!(error.details["remaining_ms"], 399);
+        assert_eq!(error.details["dispatch_started"], false);
     }
 
     struct Script(PathBuf);
