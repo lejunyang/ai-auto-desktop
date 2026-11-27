@@ -278,6 +278,14 @@ enum FrameAccess {
     Detached,
 }
 
+/// An attached child session can identify the document for grant checks even
+/// when CDP does not identify the request's initiating frame.
+fn network_grant_source(request: &Value) -> Option<&str> {
+    request["frame_id"]
+        .as_str()
+        .or_else(|| request["session_frame_id"].as_str())
+}
+
 impl NetworkLog {
     /// Fold one event in; false if it is not a network event.
     fn apply(
@@ -316,7 +324,8 @@ impl NetworkLog {
                 self.entries.push_back(json!({
                     "request_id": id,
                     "session": session,
-                    "frame_id": params["frameId"].as_str().filter(|id| !id.is_empty()).or(child_frame),
+                    "frame_id": params["frameId"].as_str().filter(|id| !id.is_empty()),
+                    "session_frame_id": child_frame,
                     "document_granted": document_granted,
                     "method": params["request"]["method"],
                     "url": aad_browser::recording::network::redact_url(url).chars().take(2048).collect::<String>(),
@@ -959,7 +968,7 @@ impl BrowserBackend {
             .network
             .entries
             .iter()
-            .filter_map(|entry| entry["frame_id"].as_str())
+            .filter_map(network_grant_source)
             .collect();
         page.frame_access.retain(|id, access| {
             if !matches!(access, FrameAccess::Denied(_)) && retained.contains(id.as_str()) {
@@ -3147,7 +3156,7 @@ impl BrowserBackend {
                 if frame_scope.is_some() && frame_scope != source {
                     return None;
                 }
-                let state = match source {
+                let state = match network_grant_source(request) {
                     None => Some("unknown"),
                     Some(id) => match page.frame_access.get(id) {
                         Some(FrameAccess::Granted) => Some("live"),
@@ -3156,7 +3165,7 @@ impl BrowserBackend {
                     },
                 };
                 if let Some(state) = state.filter(|_| request["document_granted"] == true) {
-                    Some((request, state))
+                    Some((request, if source.is_none() { "unknown" } else { state }))
                 } else {
                     withheld_by_grant += 1;
                     None
@@ -3220,6 +3229,7 @@ impl BrowserBackend {
                 if let Some(object) = request.as_object_mut() {
                     object.remove("started");
                     object.remove("session");
+                    object.remove("session_frame_id");
                     object.remove("document_granted");
                 }
             }
@@ -5577,7 +5587,8 @@ mod tests {
         assert_eq!(log.entries[1]["state"], "finished");
         assert_eq!(log.entries[1]["status"], 200);
         assert_eq!(log.entries[1]["duration_ms"], 500.0);
-        assert_eq!(log.entries[2]["frame_id"], "other-frame");
+        assert!(log.entries[2]["frame_id"].is_null());
+        assert_eq!(network_grant_source(&log.entries[2]), Some("other-frame"));
         assert_eq!(log.entries[2]["state"], "pending");
         assert!(log.entries[3]["frame_id"].is_null());
     }

@@ -108,6 +108,7 @@ fn respond(mut stream: std::net::TcpStream, page: &str) {
         }
     }
     let request = String::from_utf8_lossy(&bytes);
+    let mut status = "200 OK";
     let mut headers = "Content-Type: text/html; charset=utf-8";
     let body = if request.starts_with("GET /download") {
         headers = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"report.txt\"";
@@ -119,13 +120,20 @@ fn respond(mut stream: std::net::TcpStream, page: &str) {
     } else if request.starts_with("GET /api") {
         headers = "Content-Type: application/json";
         r#"{"ok":true,"password":"hunter2"}"#
+    } else if request.starts_with("OPTIONS /cors-probe ") {
+        status = "204 No Content";
+        headers = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-Aad-Probe\r\nAccess-Control-Allow-Methods: GET";
+        ""
+    } else if request.starts_with("GET /cors-probe ") {
+        headers = "Access-Control-Allow-Origin: *\r\nContent-Type: application/json";
+        r#"{"ok":true}"#
     } else if request.starts_with("GET /second") {
         "<!doctype html><title>Second</title><body><p aria-label='Second marker'>second</p></body>"
     } else {
         page
     };
     let response = format!(
-        "HTTP/1.1 200 OK\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -3288,6 +3296,40 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
         text.contains("\"ok\":true") && !text.contains("hunter2"),
         "{body}"
     );
+
+    let cors_url = format!("{}cors-probe", fixture.url);
+    let expression = format!(
+        "fetch('{cors_url}', {{headers:{{'X-Aad-Probe':'preflight'}}}}).then(async r => {{ await r.text(); return r.status }})"
+    );
+    evaluate(&mut cdp, Some(child_session), &expression);
+    let events = cdp.drain_events().events;
+    let preflight = events
+        .iter()
+        .find(|event| {
+            event["method"] == "Network.requestWillBeSent"
+                && event["sessionId"] == child_session
+                && event["params"]["request"]["url"] == cors_url
+                && event["params"]["request"]["method"] == "OPTIONS"
+        })
+        .unwrap();
+    assert!(preflight["params"]["frameId"].is_null(), "{preflight}");
+    let page = read(&main, 50).unwrap();
+    let options = page["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["url"] == cors_url && row["method"] == "OPTIONS")
+        .unwrap();
+    assert_eq!(options["request_id"], preflight["params"]["requestId"]);
+    assert_eq!(options["status"], 204);
+    assert!(options["frame_id"].is_null(), "{options}");
+    assert_eq!(options["frame_state"], "unknown");
+    let frame = read(cross_resource, 1).unwrap();
+    let get = &frame["requests"][0];
+    assert_eq!(get["url"], cors_url, "{frame}");
+    assert_eq!(get["method"], "GET", "{frame}");
+    assert_eq!(get["frame_id"], cross_id);
+    assert_eq!(get["status"], 200);
 
     let prompt = find(&session, &observe(&session, &main), "button", "Ask");
     let clicked = act(&session, prompt, Action::click());
