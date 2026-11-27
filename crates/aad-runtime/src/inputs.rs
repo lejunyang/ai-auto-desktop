@@ -274,7 +274,9 @@ fn cli_inputs_option(template_json: &str, upload: bool) -> String {
     let template = template_json.replace('\'', "\\u0027");
     let mut option = format!("--inputs '{template}'");
     if upload {
-        option.push_str(" --allow-upload-dir '<DIR>' --permission desktop.input");
+        option.push_str(
+            " --allow-upload-dir '<DIR>' --permission desktop.input --permission desktop.observe",
+        );
     }
     option
 }

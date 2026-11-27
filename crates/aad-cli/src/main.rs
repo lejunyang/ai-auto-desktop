@@ -2335,6 +2335,7 @@ mod tests {
         assert!(cli_example.starts_with("--inputs '"));
         assert!(cli_example.contains("--allow-upload-dir"));
         assert!(cli_example.contains("--permission desktop.input"));
+        assert!(cli_example.contains("--permission desktop.observe"));
         assert!(!answer.to_string().contains("private default"));
 
         document["budgets"] = Value::Null;

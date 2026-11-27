@@ -186,7 +186,7 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 网页通过 HTML 文件输入框打开选择器时，可以手动选择文件。录制器将确认的选择导出为一个 `upload` 步骤。
 回放时，附件输入必填。用 `aad workflows 报销附件` 查看保存的工作流，`inputs` 中对应项的
-`schema` 是字符串数组。`cli_example` 给出带实际键名的 `--inputs` 和上传授权参数。
+`schema` 是字符串数组。`cli_example` 给出带实际键名的 `--inputs`、上传目录授权和回放所需的两项桌面权限。
 将占位值替换成一个或多个已授权目录内的绝对文件路径。假设输入键为 `rec1_files`，可这样换一份附件再运行。
 
 ```powershell
