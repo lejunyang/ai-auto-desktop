@@ -177,7 +177,7 @@ def run(aad, helper, out, group):
                 target = next(node["target"] for node in observed["nodes"] if node.get("name") == TARGET)
                 return request(case, dict(method="act", target=target, action=spec))["backend_result"]
 
-        def normal(case, text, mode, interval, via="mcp"):
+        def normal(case, text, mode, interval, via="mcp", *, timeout_ms=None):
             prepare(case)
             spec = action(text, mode, interval)
             if via == "cli":
@@ -197,7 +197,8 @@ def run(aad, helper, out, group):
                 assert result["status"] == "succeeded", result
                 backend = next(step for step in result["steps"] if step["id"] == "type")
             else:
-                reply = mcp.tool("act", request_id=case, target=observe(), action=spec)
+                options = {} if timeout_ms is None else {"timeout_ms": timeout_ms}
+                reply = mcp.tool("act", request_id=case, target=observe(), action=spec, **options)
                 assert reply["effect"] == "applied", reply
                 backend = reply["data"]["backend_result"]
             held, gaps = measure(observed_values(case, text), text)
@@ -316,6 +317,7 @@ def run(aad, helper, out, group):
                     check(f"fixed-{mode}-{interval}-{index + 1}", normal, text, mode, interval, via)
         check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
         check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
+        check("fixed-100-characters", normal, "a" * 100, "unicode", 50, timeout_ms=30000)
         for case in ("sibling", "other-window", "cancel", "saved-cancel"):
             check(case, interrupted)
             if case in {"cancel", "saved-cancel"}:

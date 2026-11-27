@@ -161,18 +161,11 @@ impl LinuxBackend {
             "--deadline-monotonic-ns".into(),
             monotonic_deadline_ns(deadline)?.to_string(),
         ]);
-        let scheduled = timing.is_some();
-        let validate = |index| {
-            let proof_deadline = if scheduled && index > 0 {
-                deadline.min(Instant::now() + anchored_helper::STROKE_PROOF_TIMEOUT)
-            } else {
-                deadline
-            };
-            self.verify_keyboard_anchor(target, process_id, proof_deadline)
-        };
+        let validate =
+            |proof_deadline| self.verify_keyboard_anchor(target, process_id, proof_deadline);
         // Clipboard handoff is allowed to finish on its own two-second
         // deadline, even if the request was cancelled or timed out.
-        let cleanup_grace = if scheduled {
+        let cleanup_grace = if timing.is_some() {
             anchored_helper::RELEASE_RESERVE
         } else if args[0] == "paste" {
             Duration::from_secs(3)

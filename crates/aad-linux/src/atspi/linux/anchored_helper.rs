@@ -17,7 +17,7 @@ pub(super) enum Validation<'a> {
         busy: Arc<AtomicBool>,
         validate: DragPathValidation,
     },
-    Inline(&'a dyn Fn(usize) -> Result<(), AutomationError>),
+    Inline(&'a dyn Fn(Instant) -> Result<(), AutomationError>),
 }
 
 pub(super) struct Request<'a> {
@@ -35,7 +35,7 @@ pub(super) struct Request<'a> {
 }
 
 pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
-pub(super) const STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(50);
+const STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(50);
 // The helper's kTextEventWait (250 ms), plus its native check and XTest burst.
 const STROKE_COMPLETION_RESERVE: Duration = Duration::from_millis(260);
 const ACK_HANDOFF_RESERVE: Duration = Duration::from_millis(10);
@@ -89,14 +89,38 @@ impl FixedInterval {
         self.deadline - RELEASE_RESERVE
     }
 
+    fn minimum_gap(&self) -> Duration {
+        self.interval + ACK_HANDOFF_RESERVE
+    }
+
+    fn maximum_gap(&self) -> Duration {
+        // The previous confirmation can run during the interval. The next
+        // element proof starts only after both the confirmation and the wait.
+        self.interval.max(STROKE_COMPLETION_RESERVE) + STROKE_PROOF_TIMEOUT + ACK_HANDOFF_RESERVE
+    }
+
+    fn ack_deadline(&self, next: usize) -> Option<Instant> {
+        let last = self.last_ack?;
+        (next < self.strokes).then(|| {
+            let later_gaps = (self.strokes - next - 1) as u32;
+            let latest = self.dispatch_deadline()
+                - STROKE_COMPLETION_RESERVE
+                - self.minimum_gap() * later_gaps;
+            (last + self.maximum_gap()).min(latest)
+        })
+    }
+
     pub(super) fn check_budget(&self, now: Instant) -> Result<(), AutomationError> {
-        // Waiting for the previous stroke's confirmation overlaps the planned
-        // interval. The next element proof runs after both are complete.
-        let gap = self.interval.max(STROKE_COMPLETION_RESERVE)
-            + STROKE_PROOF_TIMEOUT
-            + ACK_HANDOFF_RESERVE;
-        let required =
-            gap * (self.strokes - 1) as u32 + STROKE_COMPLETION_RESERVE + RELEASE_RESERVE;
+        let gaps = (self.strokes - 1) as u32;
+        // Allow one full confirmation and proof up front. Each subsequent
+        // ACK can use slack left by earlier strokes, keeping the rest of the
+        // schedule and the final confirmation reserved.
+        let between_strokes = if gaps == 0 {
+            Duration::ZERO
+        } else {
+            self.maximum_gap() + self.minimum_gap() * (gaps - 1)
+        };
+        let required = between_strokes + STROKE_COMPLETION_RESERVE + RELEASE_RESERVE;
         let remaining = self.deadline.saturating_duration_since(now);
         if required > remaining {
             return Err(super::super::timeout_error(false)
@@ -381,15 +405,23 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         } else {
             validation_pending |= validation_requested;
         }
+        let ack_limit = timing.as_ref().and_then(|timing| timing.ack_deadline(next));
+        if let Some(limit) = ack_limit.filter(|_| phase == StreamPhase::Dispatch) {
+            check_wait(limit, token)?;
+        }
+        let ack_deadline = ack_limit.unwrap_or(deadline);
         let due = timing.as_ref().and_then(|timing| timing.due(next));
         if validation_pending && due.is_none_or(|due| Instant::now() >= due) {
             validation_pending = false;
             if timing.is_some() {
-                check_wait(deadline, token)?;
+                check_wait(ack_deadline, token)?;
             }
             match &validation {
                 Validation::Inline(validate) => {
-                    validate(next)?;
+                    let proof_deadline = ack_limit.map_or(deadline, |limit| {
+                        limit.min(Instant::now() + STROKE_PROOF_TIMEOUT)
+                    });
+                    validate(proof_deadline)?;
                     ready = true;
                 }
                 Validation::Worker { validate, .. } => {
@@ -422,17 +454,11 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             }
         }
         if ready {
-            check_wait(deadline, token)?;
-            if let Some(timing) = &timing {
-                if next == 0 {
-                    // Startup, keyboard mapping and the first element proof
-                    // have already used part of the action's budget.
-                    timing.check_budget(Instant::now())?;
-                } else if next + 1 == handshakes {
-                    // Reserve the final confirmation at the ACK, while the
-                    // helper can use its full time to report earlier strokes.
-                    remaining(deadline - STROKE_COMPLETION_RESERVE, false)?;
-                }
+            check_wait(ack_deadline, token)?;
+            if let Some(timing) = timing.as_ref().filter(|_| next == 0) {
+                // Startup, keyboard mapping and the first element proof
+                // have already used part of the action's budget.
+                timing.check_budget(Instant::now())?;
             }
             let ack = format!("ack {nonce} {next}\n");
             let stdin = child.stdin.as_mut().expect("piped stdin");
@@ -548,6 +574,39 @@ mod tests {
         assert_eq!(error.details["required_ms"], 830);
         assert_eq!(error.details["remaining_ms"], 829);
         assert_eq!(error.details["dispatch_started"], false);
+    }
+
+    #[test]
+    fn fixed_interval_shares_confirmation_time_and_reserves_later_strokes() {
+        let start = Instant::now();
+        let mut timing = FixedInterval::new(
+            Duration::from_millis(50),
+            4,
+            start + Duration::from_millis(950),
+        );
+        timing.check_budget(start).unwrap();
+        assert!(timing
+            .check_budget(start + Duration::from_millis(1))
+            .is_err());
+        assert_eq!(timing.ack_deadline(0), None);
+
+        timing.record_ack(0, start);
+        assert_eq!(
+            timing.ack_deadline(1),
+            Some(start + Duration::from_millis(320))
+        );
+        timing.record_ack(1, start + Duration::from_millis(300));
+        assert_eq!(
+            timing.ack_deadline(2),
+            Some(start + Duration::from_millis(380))
+        );
+        timing.record_ack(2, start + Duration::from_millis(355));
+        assert_eq!(
+            timing.ack_deadline(3),
+            Some(start + Duration::from_millis(440))
+        );
+        timing.record_ack(3, start + Duration::from_millis(410));
+        assert_eq!(timing.ack_deadline(4), None);
     }
 
     struct Script(PathBuf);
