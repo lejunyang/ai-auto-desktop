@@ -69,11 +69,11 @@ pub fn describe(raw: &Value) -> WorkflowInputsGuidance {
     guidance(raw, |_| true)
 }
 
-pub fn template_for_keys(raw: &Value, keys: &[String]) -> WorkflowInputsGuidance {
+fn template_for_keys(raw: &Value, keys: &[String]) -> WorkflowInputsGuidance {
     guidance(raw, |name| keys.iter().any(|key| key == name))
 }
 
-pub fn attach_error_guidance(raw: &Value, error: AutomationError) -> AutomationError {
+pub(crate) fn attach_error_guidance(raw: &Value, error: AutomationError) -> AutomationError {
     let keys = match error.code.as_str() {
         "INPUT.MISSING" => error
             .details
