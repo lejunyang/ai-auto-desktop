@@ -270,21 +270,23 @@ struct NetworkLog {
 
 impl NetworkLog {
     /// Fold one event in; false if it is not a network event.
-    fn apply(&mut self, event: &Value) -> bool {
+    fn apply(&mut self, session: &str, child_frame: Option<&str>, event: &Value) -> bool {
         let params = &event["params"];
         let id = params["requestId"].as_str().unwrap_or_default();
         fn find<'a>(
             entries: &'a mut std::collections::VecDeque<Value>,
+            session: &str,
             id: &str,
         ) -> Option<&'a mut Value> {
-            entries
-                .iter_mut()
-                .rev()
-                .find(|entry| entry["request_id"] == id && entry["state"] == "pending")
+            entries.iter_mut().rev().find(|entry| {
+                entry["session"] == session
+                    && entry["request_id"] == id
+                    && entry["state"] == "pending"
+            })
         }
         match event["method"].as_str() {
             Some(REQUEST_SENT) => {
-                if let Some(previous) = find(&mut self.entries, id) {
+                if let Some(previous) = find(&mut self.entries, session, id) {
                     // A redirect reuses the request id.
                     previous["status"] = params["redirectResponse"]["status"].clone();
                     previous["state"] = json!("redirected");
@@ -297,6 +299,8 @@ impl NetworkLog {
                 let url = params["request"]["url"].as_str().unwrap_or_default();
                 self.entries.push_back(json!({
                     "request_id": id,
+                    "session": session,
+                    "frame_id": params["frameId"].as_str().filter(|id| !id.is_empty()).or(child_frame),
                     "method": params["request"]["method"],
                     "url": aad_browser::recording::network::redact_url(url).chars().take(2048).collect::<String>(),
                     "resource_type": params["type"],
@@ -312,7 +316,7 @@ impl NetworkLog {
                 }));
             }
             Some(RESPONSE_RECEIVED) => {
-                if let Some(entry) = find(&mut self.entries, id) {
+                if let Some(entry) = find(&mut self.entries, session, id) {
                     let response = &params["response"];
                     entry["status"] = response["status"].clone();
                     entry["mime_type"] = response["mimeType"].clone();
@@ -324,7 +328,7 @@ impl NetworkLog {
                 }
             }
             Some(LOADING_FINISHED) | Some(LOADING_FAILED) => {
-                if let Some(entry) = find(&mut self.entries, id) {
+                if let Some(entry) = find(&mut self.entries, session, id) {
                     let failed = event["method"] == LOADING_FAILED;
                     entry["state"] = json!(if failed { "failed" } else { "finished" });
                     if let (Some(end), Some(start)) =
@@ -399,7 +403,7 @@ impl Page {
                 aad_browser::recording::network::redact(&mut details);
                 self.history.lock().unwrap().record("navigation", details);
             }
-            if event.get("sessionId").is_none() && self.network.apply(&event) {
+            if event.get("sessionId").is_none() && self.network.apply("", None, &event) {
                 continue;
             }
             match event["method"].as_str() {
@@ -3048,6 +3052,7 @@ impl BrowserBackend {
             for request in &mut requests {
                 if let Some(object) = request.as_object_mut() {
                     object.remove("started");
+                    object.remove("session");
                 }
             }
             // Summarize only the returned window; never infer authentication
@@ -5272,12 +5277,20 @@ mod tests {
             json!({"method": REQUEST_SENT, "params": {"requestId": id, "type": "Fetch",
                 "timestamp": at, "wallTime": 1.0, "request": {"method": "GET", "url": url}}})
         };
-        assert!(log.apply(&sent("1", "http://a.test/api?token=s3cret&page=2", 1.0)));
         assert!(log.apply(
+            "",
+            None,
+            &sent("1", "http://a.test/api?token=s3cret&page=2", 1.0)
+        ));
+        assert!(log.apply(
+            "",
+            None,
             &json!({"method": RESPONSE_RECEIVED, "params": {"requestId": "1",
             "response": {"status": 200, "mimeType": "application/json", "fromDiskCache": true}}})
         ));
         assert!(log.apply(
+            "",
+            None,
             &json!({"method": LOADING_FINISHED, "params": {"requestId": "1",
             "timestamp": 1.25, "encodedDataLength": 42}})
         ));
@@ -5289,11 +5302,13 @@ mod tests {
         let url = first["url"].as_str().unwrap();
         assert!(!url.contains("s3cret") && url.contains("page=2"), "{url}");
         // A redirect reuses the id: the first hop is closed, a new entry opens.
-        log.apply(&sent("2", "http://a.test/old", 2.0));
+        log.apply("", None, &sent("2", "http://a.test/old", 2.0));
         let mut hop = sent("2", "http://a.test/new", 2.1);
         hop["params"]["redirectResponse"] = json!({"status": 301});
-        log.apply(&hop);
+        log.apply("", None, &hop);
         log.apply(
+            "",
+            None,
             &json!({"method": LOADING_FAILED, "params": {"requestId": "2",
             "timestamp": 2.2, "errorText": "net::ERR_ABORTED", "canceled": true}}),
         );
@@ -5301,9 +5316,9 @@ mod tests {
         assert_eq!(log.entries[1]["status"], 301);
         assert_eq!(log.entries[2]["state"], "failed");
         assert_eq!(log.entries[2]["error"], "net::ERR_ABORTED");
-        assert!(!log.apply(&json!({"method": DIALOG_OPENING, "params": {}})));
+        assert!(!log.apply("", None, &json!({"method": DIALOG_OPENING, "params": {}})));
         for n in 0..MAX_REQUESTS {
-            log.apply(&sent(&format!("x{n}"), "http://a.test/", 3.0));
+            log.apply("", None, &sent(&format!("x{n}"), "http://a.test/", 3.0));
         }
         assert_eq!(log.entries.len(), MAX_REQUESTS);
         assert_eq!(log.dropped, 3);
@@ -5315,6 +5330,49 @@ mod tests {
         assert_eq!(log.dropped_events, 7);
         assert_eq!(log.dropped, 3);
         assert_eq!(log.seen, MAX_REQUESTS as u64 + 3);
+    }
+
+    #[test]
+    fn network_events_keep_request_ids_and_frame_sources_separate_by_session() {
+        let mut log = NetworkLog::default();
+        let sent = |frame: Value| {
+            json!({"method": REQUEST_SENT, "params": {"requestId": "shared",
+                "frameId": frame, "timestamp": 1.0,
+                "request": {"method": "GET", "url": "http://a.test/api"}}})
+        };
+        log.apply("", None, &sent(json!("main")));
+        log.apply("child", Some("oopif"), &sent(json!("nested")));
+        log.apply("other", Some("other-frame"), &sent(Value::Null));
+        log.apply(
+            "child",
+            Some("oopif"),
+            &json!({"method": RESPONSE_RECEIVED, "params": {"requestId": "shared",
+                "response": {"status": 200}}}),
+        );
+        log.apply(
+            "",
+            None,
+            &json!({"method": LOADING_FAILED, "params": {"requestId": "shared",
+                "timestamp": 1.1}}),
+        );
+        log.apply(
+            "child",
+            Some("oopif"),
+            &json!({"method": LOADING_FINISHED, "params": {"requestId": "shared",
+                "timestamp": 1.5}}),
+        );
+        log.apply("", None, &sent(Value::Null));
+
+        assert_eq!(log.entries[0]["frame_id"], "main");
+        assert_eq!(log.entries[0]["state"], "failed");
+        assert!(log.entries[0]["status"].is_null());
+        assert_eq!(log.entries[1]["frame_id"], "nested");
+        assert_eq!(log.entries[1]["state"], "finished");
+        assert_eq!(log.entries[1]["status"], 200);
+        assert_eq!(log.entries[1]["duration_ms"], 500.0);
+        assert_eq!(log.entries[2]["frame_id"], "other-frame");
+        assert_eq!(log.entries[2]["state"], "pending");
+        assert!(log.entries[3]["frame_id"].is_null());
     }
 
     #[test]
