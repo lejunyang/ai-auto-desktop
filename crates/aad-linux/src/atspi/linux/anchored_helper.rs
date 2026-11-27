@@ -35,6 +35,7 @@ pub(super) struct Request<'a> {
 }
 
 pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
+const ACK_JITTER: Duration = Duration::from_millis(5);
 
 pub(super) struct FixedInterval {
     interval: Duration,
@@ -66,10 +67,10 @@ impl FixedInterval {
             .map(|first| first + self.offset(index) + self.delay)
     }
 
-    fn record_ack(&mut self, index: usize, now: Instant, resolution: Duration) {
+    fn record_ack(&mut self, index: usize, now: Instant) {
         if let Some(due) = self.due(index) {
             let late = now.saturating_duration_since(due);
-            if late > resolution {
+            if late > ACK_JITTER.min(self.interval) {
                 self.late_strokes += 1;
                 self.delay += late;
             }
@@ -414,7 +415,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             match write_pipe(stdin, ack.as_bytes(), "helper ACK could not be written")? {
                 count if count == ack.len() => {
                     if let Some(timing) = &mut timing {
-                        timing.record_ack(next, Instant::now(), poll);
+                        timing.record_ack(next, Instant::now());
                     }
                     ready = false;
                     next += 1;
@@ -491,15 +492,14 @@ mod tests {
     fn fixed_interval_uses_absolute_offsets_and_does_not_catch_up_after_a_late_ack() {
         let start = Instant::now();
         let interval = Duration::from_millis(50);
-        let poll = Duration::from_millis(1);
         let mut timing = FixedInterval::new(interval, 4);
         assert_eq!(timing.due(0), None);
-        timing.record_ack(0, start, poll);
+        timing.record_ack(0, start);
         assert_eq!(timing.due(1), Some(start + interval));
-        timing.record_ack(1, start + interval + poll, poll);
+        timing.record_ack(1, start + interval + ACK_JITTER);
         assert_eq!(timing.due(2), Some(start + interval * 2));
         let late_ack = start + Duration::from_millis(154);
-        timing.record_ack(2, late_ack, poll);
+        timing.record_ack(2, late_ack);
         assert_eq!(timing.due(3), Some(late_ack + interval));
         assert_eq!(
             timing.receipt(),
