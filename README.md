@@ -396,9 +396,16 @@ drag 的终点写在 `to`），也可以是等元素出现或消失的 `check`�
 
 ```
 list_workflows              → {"count":1,"workflows":[{"name":"greeter"}],"directory":"..."}
-describe_workflow(greeter)  → 步骤数、声明的 inputs/outputs、planDigest、runnable
+describe_workflow(greeter)  → 步骤数、声明的 inputs/outputs、inputs_template、planDigest、runnable
 run_workflow(greeter, ...)  → {"status":"succeeded","outputs":{...}}
 ```
+
+`aad workflows <名称>` 的 `inputs` 逐项列出 `schema`、`required`、`sensitive` 和类型示例。
+`inputs_template` 是带真实键名的对象，`inputs_json` 是同一模板的 JSON 字符串。
+在 CLI 可以复制 `cli_example`，替换占位值后传给 `aad run <名称>`。MCP 的 `describe_workflow`
+也提供同一模板，将对象填入 `run_workflow` 的 `inputs` 即可。模板中的敏感输入使用类型占位值。
+漏填必填项（`INPUT.MISSING`）或填错步骤绑定的输入类型（`STEP.INVALID`）时，`error.details`
+里的模板只列出需要补填或修正的键。
 
 几个刻意的边界：
 
