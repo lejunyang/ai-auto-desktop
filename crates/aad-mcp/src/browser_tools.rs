@@ -186,12 +186,15 @@ them use control_act clear_site_data on the page's document node.",
         },
         Tool {
             name: "browser_network",
-            description: "List the recent requests of a browser page from control_targets, \
-newest last, since this session first attached to it: method, url (credentials and \
-sensitive query values redacted), resource type, state (pending, finished, failed, \
-redirected), status, MIME type, duration and size. Up to 500 are held per page; `dropped` \
-is an alias of evicted_requests (request cache evictions); dropped_events counts lost CDP events, not requests. omitted_by_limit counts retained requests excluded from this result. With include_bodies, finished text responses carry up to 4096 \
-characters of body with sensitive JSON fields redacted. Read-only.",
+            description: "Read recent requests using a page or frame resource_id from control_targets. \
+Page scope includes readable frames; frame scope returns only the selected frame. \
+Each request includes its source frame_id and frame_state (live, detached, or unknown). \
+Requests with unknown source appear only in page scope. URLs are redacted. \
+Requests are returned newest last, with limit applied after filtering. summary counts returned requests. \
+held, seen, evicted_requests, and dropped_events are per page; omitted_by_limit is per scope. \
+The page holds up to 500 requests, and each out-of-process frame starts collecting when its Network domain is enabled. \
+A JavaScript dialog can temporarily restrict the query to page scope and the last verified frame grants. \
+include_bodies defaults to false; finished text responses can include up to 4096 characters with sensitive JSON fields redacted.",
             schema: json!({
                 "type": "object",
                 "properties": {
