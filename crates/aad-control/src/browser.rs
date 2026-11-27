@@ -3271,8 +3271,10 @@ impl BrowserBackend {
 }
 
 fn network_summary(requests: &[Value]) -> Value {
+    let scope = "returned requests only";
     json!({
-        "counts_over": "returned requests only",
+        "scope": scope,
+        "counts_over": scope,
         "document_requests": requests.iter().filter(|r| r["resource_type"] == "Document").count(),
         "redirects": requests.iter().filter(|r| r["state"] == "redirected").count(),
         "http_401": requests.iter().filter(|r| r["status"].as_f64() == Some(401.0)).count(),
@@ -3298,6 +3300,8 @@ mod diagnostic_summary_tests {
             json!({"status": 401.5}),
             json!({"status": "403"}),
         ]);
+        assert_eq!(result["scope"], "returned requests only");
+        assert_eq!(result["counts_over"], result["scope"]);
         assert_eq!(result["http_401"], 2);
         assert_eq!(result["http_403"], 2);
     }

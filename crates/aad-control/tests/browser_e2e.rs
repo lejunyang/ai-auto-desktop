@@ -3234,7 +3234,8 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
     let page = read(&main, 50).unwrap();
     assert_eq!(page["scope"], "page");
     assert!(page["frame_id"].is_null());
-    assert_eq!(page["summary"]["counts_over"], "returned requests only");
+    assert_eq!(page["summary"]["scope"], "returned requests only");
+    assert_eq!(page["summary"]["counts_over"], page["summary"]["scope"]);
     let requests = page["requests"].as_array().unwrap();
     let samples: Vec<_> = requests
         .iter()
@@ -3260,6 +3261,7 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
         let resource = resource["resource_id"].as_str().unwrap();
         let response = read(resource, 1).unwrap();
         assert_eq!(response["scope"], "frame");
+        assert_eq!(response["summary"]["scope"], page["summary"]["scope"]);
         assert_eq!(response["frame_id"], id);
         assert_eq!(response["held"], page["held"]);
         let rows = response["requests"].as_array().unwrap();
