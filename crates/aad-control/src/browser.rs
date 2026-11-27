@@ -207,6 +207,8 @@ struct Page {
     access: crate::browser_access::BrowserAccess,
     /// Last verified access to current frames and granted frames with retained requests.
     frame_access: BTreeMap<String, FrameAccess>,
+    /// Embedding relationships from the last verified frame tree.
+    frame_parents: BTreeMap<String, String>,
     /// Whether Network is enabled for a verified session (empty id for the page).
     network_sessions: BTreeMap<String, bool>,
     /// Recent requests of the page, for browser_network.
@@ -433,6 +435,23 @@ impl Page {
         }
     }
 
+    fn invalidate_frame_grants(&mut self, frame_id: &str) {
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (child, parent) in &self.frame_parents {
+            children.entry(parent).or_default().push(child);
+        }
+        let mut pending = vec![frame_id];
+        while let Some(id) = pending.pop() {
+            if matches!(
+                self.frame_access.get(id),
+                Some(FrameAccess::Granted | FrameAccess::Detached)
+            ) {
+                self.frame_access.remove(id);
+            }
+            pending.extend(children.remove(id).into_iter().flatten());
+        }
+    }
+
     /// Follow nested out-of-process frames.
     /// A frame that went away meanwhile is dropped by its detach event.
     fn adopt(&mut self) {
@@ -442,6 +461,9 @@ impl Page {
                 if !self.children.contains_key(&session) {
                     continue;
                 }
+                let _ = self
+                    .client
+                    .session_command(Some(&session), "Page.enable", json!({}));
                 let _ = self.client.session_command(
                     Some(&session),
                     "Target.setAutoAttach",
@@ -458,6 +480,9 @@ impl Page {
         // One request can produce multiple events; keep the units separate.
         self.network.dropped_events += batch.dropped;
         if batch.dropped > 0 {
+            // A lost navigation event can make a live grant stale.
+            self.frame_access
+                .retain(|_, access| !matches!(access, FrameAccess::Granted));
             self.history
                 .lock()
                 .unwrap()
@@ -480,7 +505,13 @@ impl Page {
                     .as_str()
                     .or_else(|| params["frame"]["url"].as_str())
                     .unwrap_or_default();
-                let mut details = json!({"url":url,"frame_id":params["frameId"].as_str().or_else(||params["frame"]["id"].as_str()),
+                let frame_id = params["frameId"]
+                    .as_str()
+                    .or_else(|| params["frame"]["id"].as_str());
+                if let Some(id) = frame_id {
+                    self.invalidate_frame_grants(id);
+                }
+                let mut details = json!({"url":url,"frame_id":frame_id,
                     "method":event["method"]});
                 aad_browser::recording::network::redact(&mut details);
                 self.history.lock().unwrap().record("navigation", details);
@@ -525,6 +556,11 @@ impl Page {
                     }));
                 }
                 Some(DIALOG_CLOSED) => self.dialog = None,
+                Some("Page.frameDetached") if event["params"]["reason"] == "swap" => {
+                    if let Some(id) = event["params"]["frameId"].as_str() {
+                        self.invalidate_frame_grants(id);
+                    }
+                }
                 Some(DRAG_INTERCEPTED) => self.drag = Some(event["params"]["data"].clone()),
                 Some(ATTACHED) if event["params"]["targetInfo"]["type"] == "iframe" => {
                     let params = &event["params"];
@@ -815,6 +851,7 @@ impl BrowserBackend {
                 &[
                     "Page.frameNavigated",
                     "Page.navigatedWithinDocument",
+                    "Page.frameDetached",
                     DIALOG_OPENING,
                     DIALOG_CLOSED,
                     DRAG_INTERCEPTED,
@@ -886,6 +923,7 @@ impl BrowserBackend {
                     fresh: Vec::new(),
                     access: self.access.clone(),
                     frame_access: BTreeMap::new(),
+                    frame_parents: BTreeMap::new(),
                     network_sessions: BTreeMap::new(),
                     network: NetworkLog::default(),
                     history,
@@ -1030,6 +1068,15 @@ impl BrowserBackend {
             };
             page.frame_access.insert(id.clone(), access);
         }
+        page.frame_parents = frames
+            .iter()
+            .filter_map(|(id, entry)| {
+                entry
+                    .parent
+                    .as_ref()
+                    .map(|parent| (id.clone(), parent.clone()))
+            })
+            .collect();
         page.main_frame = Some(main.to_owned());
     }
 

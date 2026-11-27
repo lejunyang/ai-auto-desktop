@@ -38,11 +38,7 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
     let parent = granted.join("parent.html");
     let child = granted.join("child.html");
     let denied = fixture.root.join("denied.html");
-    std::fs::write(
-        &parent,
-        "<button onclick=\"prompt('Your name?')\">Ask</button><iframe src='child.html'></iframe>",
-    )
-    .unwrap();
+    std::fs::write(&parent, "<iframe src='child.html'></iframe>").unwrap();
     std::fs::write(&child, "<p>granted</p>").unwrap();
     std::fs::write(&denied, "<p>denied</p>").unwrap();
     let url = |path: &std::path::Path| url::Url::from_file_path(path).unwrap().to_string();
@@ -82,21 +78,52 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
         "{before}"
     );
 
-    cdp.command("Page.navigate", json!({"frameId":id,"url":url(&denied)}))
-        .unwrap();
+    let main_probe = cdp.command(
+        "Runtime.evaluate",
+        json!({"expression":script.replace("scope=grant", "scope=main-granted"), "awaitPromise":true}),
+    ).unwrap();
+    assert_eq!(main_probe["result"]["value"], "opaque", "{main_probe}");
+    cdp.command("Page.enable", json!({})).unwrap();
+    let denied_url = json!(url(&denied));
+    // The page navigates its iframe and opens the dialog on load, without any
+    // aad observation or input between the two browser events.
+    cdp.command(
+        "Runtime.evaluate",
+        json!({"expression":format!(r#"
+        setTimeout(() => {{
+            const frame = document.querySelector('iframe');
+            frame.onload = () => prompt('Your name?');
+            frame.src = {denied_url};
+        }}, 0)
+    "#)}),
+    )
+    .unwrap();
     let deadline = Instant::now() + timeout;
+    let mut navigated = false;
     loop {
-        let tree = cdp.command("Page.getFrameTree", json!({})).unwrap();
-        if tree["frameTree"]["childFrames"][0]["frame"]["url"] == url(&denied) {
+        let batch = cdp.drain_events();
+        for event in &batch.events {
+            if event["method"] == "Page.frameNavigated"
+                && event["params"]["frame"]["id"] == id
+                && event["params"]["frame"]["url"] == denied_url
+            {
+                navigated = true;
+            }
+        }
+        if batch
+            .events
+            .iter()
+            .any(|e| e["method"] == "Page.javascriptDialogOpening")
+        {
             break;
         }
-        assert!(Instant::now() < deadline, "{tree}");
+        assert!(
+            Instant::now() < deadline,
+            "the fixture did not open its prompt"
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
-    // Only observation and input may refresh the grants before the dialog blocks the tree.
-    let prompt = find(&session, &observe(&session, &main), "button", "Ask");
-    let clicked = act(&session, prompt, Action::click());
-    assert!(clicked.error.is_none(), "{clicked:?}");
+    assert!(navigated, "the prompt must follow the denied navigation");
     let during_dialog = session.browser_network(&main, 50, false, timeout).unwrap();
     assert_eq!(during_dialog["scope"], "page");
     assert_eq!(during_dialog["frame_access_checked"], false);
@@ -114,6 +141,14 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
     );
     assert!(
         during_dialog["withheld_by_grant"].as_u64().unwrap() >= 1,
+        "{during_dialog}"
+    );
+    assert!(
+        during_dialog["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| { r["url"].as_str().unwrap().ends_with("scope=main-granted") }),
         "{during_dialog}"
     );
     let dialog = find(
