@@ -423,7 +423,7 @@ static NETWORK_BUFFERS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
 );
 
 impl Page {
-    fn check_frame_access(&self, frame_id: &str) -> Result<()> {
+    fn verified_access(&self, frame_id: &str) -> Result<()> {
         match self.frame_access.get(frame_id) {
             Some(FrameAccess::Granted) => Ok(()),
             Some(FrameAccess::Denied(denied)) => Err(denied.clone()),
@@ -942,7 +942,7 @@ impl BrowserBackend {
                 f(page, None)
             } else {
                 let frames = self.verify_ready_frames(page)?;
-                page.check_frame_access(page.main_frame.as_deref().unwrap())?;
+                page.verified_access(page.main_frame.as_deref().unwrap())?;
                 f(page, Some(&frames))
             }
         })();
@@ -968,8 +968,12 @@ impl BrowserBackend {
     /// grant. Re-read the frame tree rather than trusting a retained URL.
     fn locate(&self, page: &mut Page, frame_id: &str) -> Result<FrameEntry> {
         let frames = self.verify_ready_frames(page)?;
-        page.check_frame_access(frame_id)?;
-        Ok(frames.into_iter().find(|(id, _)| id == frame_id).unwrap().1)
+        page.verified_access(frame_id)?;
+        frames
+            .into_iter()
+            .find(|(id, _)| id == frame_id)
+            .map(|(_, entry)| entry)
+            .ok_or_else(|| error("CONTROL.STALE_TARGET", "browser frame was detached"))
     }
 
     /// Operations that need a live document wait for the renderer to commit.
@@ -2527,7 +2531,7 @@ impl Backend for BrowserBackend {
                     capabilities.retain(|s| !main_frame_only(s));
                 }
                 let access_error = page
-                    .check_frame_access(&id)
+                    .verified_access(&id)
                     .err()
                     .map(|error| json!({"code":error.code,"message":error.message}));
                 if access_error.is_some() {
@@ -3218,7 +3222,7 @@ impl BrowserBackend {
                 .then_some("a JavaScript dialog blocks frame verification");
             // A refused selector does not make the page connection or its log stale.
             if let Some(frame) = frame_scope {
-                if let Err(denied) = page.check_frame_access(frame) {
+                if let Err(denied) = page.verified_access(frame) {
                     return Ok(Err(denied));
                 }
             }
