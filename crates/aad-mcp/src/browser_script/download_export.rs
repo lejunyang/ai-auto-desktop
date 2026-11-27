@@ -149,7 +149,12 @@ impl Page {
         cursor.require_idle().map_err(|err| err.to_json())?;
         let source = self
             .session
-            .click_for_export(target, self.request_timeout_ms()?, self.stop.clone())
+            .click_for_export(
+                target,
+                &spec.expected,
+                self.request_timeout_ms()?,
+                self.stop.clone(),
+            )
             .map_err(|err| err.to_json())?;
         self.writes += 1;
         loop {

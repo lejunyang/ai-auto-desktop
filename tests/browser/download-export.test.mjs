@@ -170,7 +170,7 @@ test('download-export rejects the other task when its same-frame download comple
 });
 
 test('download-export requires an independent digest when two tasks share a link URL', {
-  skip:!process.env.AAD_TEST_CHROME, timeout:30000
+  skip:!process.env.AAD_TEST_CHROME, timeout:45000
 },async t=>{
   const body='task,amount\nJOB-A,10.00\n';
   const requests=[];
@@ -185,12 +185,25 @@ test('download-export requires an independent digest when two tasks share a link
       res.writeHead(200,{'Content-Type':'text/csv','Content-Disposition':'attachment; filename="bill.csv"'});
       return res.end(body);
     }
-    if(req.url!=='/') return res.writeHead(404).end();
+    const layout=req.url.slice(1);
+    if(!['light','closed','distinct','over-budget'].includes(layout)) return res.writeHead(404).end();
+    const otherHref=`http://${req.headers.host}/file/${layout==='light'||layout==='closed'?'shared':'other'}`;
+    const other=`<a id="JOB-B" href="${otherHref}">Download</a>`;
+    const otherCell=layout==='light'?other:'<div id="closed-host"></div>';
     res.setHeader('Content-Type','text/html; charset=utf-8');
     res.end(`<!doctype html><title>Export jobs</title><table>
       <tr aria-label="JOB-A"><td>Ready</td><td><a id="JOB-A" href="/file/shared">Download</a></td></tr>
-      <tr aria-label="JOB-B"><td>Ready</td><td><a id="JOB-B" href="http://${req.headers.host}/file/shared">Download</a></td></tr>
-      </table><script>for(const link of document.links)link.addEventListener('click',()=>navigator.sendBeacon('/clicked/'+link.id))</script>`);
+      <tr aria-label="JOB-B"><td>Ready</td><td>${otherCell}</td></tr>
+      </table><script>
+      const logClick=link=>link.addEventListener('click',()=>navigator.sendBeacon('/clicked/'+link.id));
+      for(const link of document.links)logClick(link);
+      const host=document.getElementById('closed-host');
+      if(host){
+        const root=host.attachShadow({mode:'closed'});
+        root.innerHTML=${JSON.stringify(other)}+(${layout==='over-budget'}?'<span></span>'.repeat(20000):'');
+        logClick(root.querySelector('a'));
+      }
+      </script>`);
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>server.close(resolve)));
@@ -199,33 +212,43 @@ test('download-export requires an independent digest when two tasks share a link
   const url=`http://127.0.0.1:${server.address().port}/`;
   const digest=createHash('sha256').update(body).digest('hex');
   const spec={task_id:'JOB-A',trigger:{role:'link',name:'Download'}};
-  for(const [sha256,code] of [
+  const sharedCases=[
     [undefined,'BROWSER.EXPORT_AMBIGUOUS'],
     ['0'.repeat(64),'BROWSER.EXPORT_MISMATCH'],
     [digest,undefined]
+  ];
+  for(const [layout,cases] of [
+    ['light',sharedCases],
+    ['closed',sharedCases],
+    ['distinct',[[undefined,undefined]]],
+    ['over-budget',[[undefined,'BROWSER.EXPORT_AMBIGUOUS'],[digest,undefined]]],
   ]){
-    const work=await mkdtemp(join(temp,'case-'));
-    requests.length=0;
-    clicks.length=0;
-    const {ok,report}=await invokeExport(work,url,{...spec,expected:{filename:'bill.csv',sha256}},7000);
-    assert.deepEqual(requests,['/file/shared']);
-    assert.deepEqual(clicks,['/clicked/JOB-A']);
-    assert.equal(report.completed_actions,1);
-    const copies=(await readdir(work,{recursive:true})).filter(path=>basename(path).startsWith('verified-'));
-    if(code){
-      assert.equal(ok,false,JSON.stringify(report));
-      assert.equal(report.error?.code,code,JSON.stringify(report));
-      if(sha256===undefined) assert.match(report.error.message,/clicked once.*independent manifest/);
-      assert.equal(report.result?.file?.path,undefined);
-      assert.deepEqual(copies,[]);
-    }else{
-      assert.equal(ok,true,JSON.stringify(report));
-      assert.equal(report.result.verified,true);
-      assert.equal(report.result.task_id,'JOB-A');
-      assert.equal(report.result.file.attribution,'expected_digest');
-      assert.equal(report.result.file.sha256,digest);
-      assert.equal(await readFile(report.result.file.path,'utf8'),body);
-      assert.equal(copies.length,1);
-    }
+    await t.test(layout,async()=>{
+      for(const [sha256,code] of cases){
+        const work=await mkdtemp(join(temp,'case-'));
+        requests.length=0;
+        clicks.length=0;
+        const {ok,report}=await invokeExport(work,url+layout,{...spec,expected:{filename:'bill.csv',sha256}},7000);
+        assert.deepEqual(requests,['/file/shared']);
+        assert.deepEqual(clicks,['/clicked/JOB-A']);
+        assert.equal(report.completed_actions,1);
+        const copies=(await readdir(work,{recursive:true})).filter(path=>basename(path).startsWith('verified-'));
+        if(code){
+          assert.equal(ok,false,JSON.stringify(report));
+          assert.equal(report.error?.code,code,JSON.stringify(report));
+          if(sha256===undefined) assert.match(report.error.message,/clicked once.*independent manifest/);
+          assert.equal(report.result?.file?.path,undefined);
+          assert.deepEqual(copies,[]);
+        }else{
+          assert.equal(ok,true,JSON.stringify(report));
+          assert.equal(report.result.verified,true);
+          assert.equal(report.result.task_id,'JOB-A');
+          assert.equal(report.result.file.attribution,sha256?'expected_digest':'link_url');
+          assert.equal(report.result.file.sha256,digest);
+          assert.equal(await readFile(report.result.file.path,'utf8'),body);
+          assert.equal(copies.length,1);
+        }
+      }
+    });
   }
 });

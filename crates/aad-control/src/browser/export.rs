@@ -63,6 +63,7 @@ impl Session {
     pub fn click_for_export(
         &self,
         target: Target,
+        expected: &ExpectedFile,
         timeout_ms: u64,
         cancellation: aad_runtime::CancellationToken,
     ) -> Result<Option<DownloadSource>> {
@@ -76,7 +77,11 @@ impl Session {
         );
         request.timeout_ms = timeout_ms;
         let mut source = None;
-        self.run(&request, cancellation, Some(&mut source))?;
+        self.run(
+            &request,
+            cancellation,
+            expected.sha256.is_none().then_some(&mut source),
+        )?;
         Ok(source)
     }
 

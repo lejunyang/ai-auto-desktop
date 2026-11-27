@@ -3688,14 +3688,14 @@ fn downloads_land_in_the_session_directory_and_are_listed() {
     let cursor = session.download_cursor(Duration::from_secs(5)).unwrap();
     cursor.require_idle().unwrap();
     let link = find(&session, &observed, "link", "Get report");
-    let source = session
-        .click_for_export(link, 5000, Default::default())
-        .unwrap();
     let expected = aad_control::browser::export::ExpectedFile {
         filename: "report.txt".into(),
         bytes: None,
         sha256: None,
     };
+    let source = session
+        .click_for_export(link, &expected, 5000, Default::default())
+        .unwrap();
     let frame = observed["metadata"]["frame_id"].as_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let verified = loop {

@@ -2703,7 +2703,14 @@ impl BrowserBackend {
             context.input=Some(InputAccess::new(self.access.clone(),&frame_map(state)?,frame_id)?);
             context.action=Some(action_context);
             let mut inspect=json!({"document_token":snapshot["document_token"],"observation":snapshot["snapshot_id"],"node_id":node["node_id"]});
-            refresh_closed_roots(&mut state.client,&context,Some(&inspect),true)?;
+            // Link attribution needs the closed roots of the whole document.
+            // If that inspection is incomplete, keep the scoped safety check
+            // for the click and leave the download without URL evidence.
+            let capture = download_source.is_some() && !trusted && node["tag"] == "a"
+                && refresh_closed_roots(&mut state.client,&context,None,true).is_ok();
+            if !capture {
+                refresh_closed_roots(&mut state.client,&context,Some(&inspect),true)?;
+            }
             if let Action::Drag{to,..}=action {
                 if to.node_id!=node["node_id"] {
                     inspect["node_id"]=json!(to.node_id);
@@ -2763,7 +2770,6 @@ impl BrowserBackend {
                 // the observed isolated world, preventing a navigation redirect.
                 context.check_input(client)?;
                 action_context.commit()?;
-                let capture = download_source.is_some();
                 let mut result=checked(eval(client,&context,format!("globalThis.__aadControlV1.act({args},{capture})")).map_err(|e|e.with_effect("unknown"))?)?;
                 if let Some(source) = download_source {
                     *source = result.as_object_mut()
