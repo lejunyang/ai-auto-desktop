@@ -91,12 +91,70 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
         "{before}"
     );
 
+    cdp.command("Page.enable", json!({})).unwrap();
+    cdp.command("Network.enable", json!({})).unwrap();
+    cdp.drain_events();
+    let fragment = "#before-frame-request";
+    cdp.command(
+        "Runtime.evaluate",
+        json!({"expression":format!("history.replaceState(null, '', {fragment:?})")}),
+    )
+    .unwrap();
+    let fragment_probe = "scope=after-fragment";
+    let result = cdp
+        .command(
+            "Runtime.evaluate",
+            json!({"expression":script.replace("scope=grant", fragment_probe),
+                "contextId":world["executionContextId"],"awaitPromise":true}),
+        )
+        .unwrap();
+    assert_eq!(result["result"]["value"], true, "{result}");
+    let mut events = Vec::new();
+    let probe_url = url(&parent.with_file_name("probe.svg")) + "?" + fragment_probe;
+    let sent = wait_for_completed_request(&mut cdp, &mut events, timeout, &probe_url);
+    assert_eq!(sent["frameId"], id, "{sent}");
+    let fragment_url = url(&parent) + fragment;
+    assert!(
+        events
+            .iter()
+            .take_while(|event| {
+                event["method"] != "Network.requestWillBeSent"
+                    || event["params"]["requestId"] != sent["requestId"]
+            })
+            .any(|event| {
+                event["method"] == "Page.navigatedWithinDocument"
+                    && event["params"]["frameId"] == fixture.page_id
+                    && event["params"]["url"] == fragment_url
+            }),
+        "the same-document navigation must precede the iframe request: {events:?}"
+    );
+    // No aad call refreshed the frame tree between the fragment change and the request.
+    for (resource, scope) in [(main.as_str(), "page"), (resource, "frame")] {
+        let network = session
+            .browser_network(resource, 50, false, timeout)
+            .unwrap();
+        assert_eq!(network["scope"], scope);
+        assert_eq!(network["frame_access_checked"], true);
+        assert_eq!(
+            network["timeline"]["generation"],
+            before["timeline"]["generation"]
+        );
+        assert!(
+            network["requests"].as_array().unwrap().iter().any(|row| {
+                row["request_id"] == sent["requestId"]
+                    && row["frame_id"] == id
+                    && row["url"] == sent["request"]["url"]
+                    && row["state"] == "finished"
+            }),
+            "{network}"
+        );
+    }
+
     let main_probe = cdp.command(
         "Runtime.evaluate",
         json!({"expression":script.replace("scope=grant", "scope=main-granted"), "awaitPromise":true}),
     ).unwrap();
     assert_eq!(main_probe["result"]["value"], true, "{main_probe}");
-    cdp.command("Page.enable", json!({})).unwrap();
     let wait_for_prompt = |cdp: &mut aad_browser::cdp::Client| {
         let deadline = Instant::now() + timeout;
         let mut events = Vec::new();
@@ -249,39 +307,17 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
         "{after}"
     );
 
-    cdp.command("Network.enable", json!({})).unwrap();
     cdp.drain_events();
     let restored_url = url(&restored);
     let navigation = cdp
         .command("Page.navigate", json!({"frameId":id, "url":restored_url}))
         .unwrap();
-    let deadline = Instant::now() + timeout;
-    let mut events = Vec::new();
-    let probe_id = loop {
-        events.extend(cdp.drain_events().events);
-        if let Some(sent) = events.iter().find(|event| {
-            event["method"] == "Network.requestWillBeSent"
-                && event["params"]["request"]["url"] == recovery_probe
-        }) {
-            assert_eq!(sent["params"]["frameId"], id, "{sent}");
-            assert_eq!(sent["params"]["loaderId"], navigation["loaderId"], "{sent}");
-            let request_id = &sent["params"]["requestId"];
-            if events.iter().any(|event| {
-                event["method"] == "Network.loadingFinished"
-                    && event["params"]["requestId"] == *request_id
-            }) {
-                break request_id.clone();
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the restored document did not load its probe: {events:?}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let sent = wait_for_completed_request(&mut cdp, &mut Vec::new(), timeout, &recovery_probe);
+    assert_eq!(sent["frameId"], id, "{sent}");
+    assert_eq!(sent["loaderId"], navigation["loaderId"], "{sent}");
     // The network request is the first aad call after the granted document
     // loads, and collection stayed on in the shared renderer.
-    for (resource, scope) in [(main.as_str(), "page"), (resource, "frame")] {
+    for (resource, scope) in [(resource, "frame"), (main.as_str(), "page")] {
         let recovery = session
             .browser_network(resource, 50, false, timeout)
             .unwrap();
@@ -295,7 +331,7 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
             rows.iter().any(|row| {
                 row["url"] == recovery_probe
                     && row["frame_id"] == id
-                    && row["request_id"] == probe_id
+                    && row["request_id"] == sent["requestId"]
                     && row["status"] == 200
             }),
             "{recovery}"
@@ -312,6 +348,34 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
             rows.iter().all(|row| row["url"] != denied_url),
             "{recovery}"
         );
+    }
+}
+
+fn wait_for_completed_request(
+    cdp: &mut aad_browser::cdp::Client,
+    events: &mut Vec<Value>,
+    timeout: Duration,
+    url: &str,
+) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        events.extend(cdp.drain_events().events);
+        if let Some(sent) = events.iter().find(|event| {
+            event["method"] == "Network.requestWillBeSent"
+                && event["params"]["request"]["url"] == url
+        }) {
+            if events.iter().any(|event| {
+                event["method"] == "Network.loadingFinished"
+                    && event["params"]["requestId"] == sent["params"]["requestId"]
+            }) {
+                return sent["params"].clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fixture request did not finish: {events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
