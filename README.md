@@ -257,6 +257,8 @@ postcondition:
 `--store` 可省略：默认是每用户一份的 `~/.ai-auto-desktop/runs.sqlite3`（`AAD_RUN_STORE` 可覆盖），
 MCP 的 `run_workflow` 持久模式也写这里，所以 AI 起的运行能直接用 `aad status` / `aad resume` 跟进。
 
+如果换目录后 `aad status` 找不到运行，返回的 `error.store` 会列出这次实际打开的库。用 `--store` 指向启动时的库即可继续查询。
+
 多个进程同时写同一份运行库时，AAD 在数据库旁使用 `.aad-writer.lock` 后缀的文件协调下一次写入。这个文件可以一直存在，进程退出后系统会释放锁。普通日志写入默认最多等 30 秒；续租按租期安排，过期的执行者须重新取得租约。
 
 ```powershell

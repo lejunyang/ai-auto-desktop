@@ -493,12 +493,24 @@ fn dispatch(command: &Command) -> (Value, u8) {
         Command::Run(args) => run_workflow(args),
         Command::Start(args) => start_run(args),
         Command::Resume(args) => resume_run(args),
-        Command::Status(args) => with_store(&args.store, |store| {
-            store
-                .get_run(&args.run_id)
-                .map(|run| run.to_json())
-                .map_err(journal_failure)
-        }),
+        Command::Status(args) => {
+            with_store(&args.store, |store| match store.get_run(&args.run_id) {
+                Ok(run) => Ok(run.to_json()),
+                Err(error @ aad_runtime::durable::JournalError::NotFound(_)) => {
+                    let path = store.database_path().display().to_string();
+                    let message = format!(
+                        "{} in {path}. Use --store with the database where the run was started.",
+                        error.message()
+                    );
+                    Err(failure(
+                        error.code(),
+                        &message,
+                        Some(json!({"store": path})),
+                    ))
+                }
+                Err(error) => Err(journal_failure(error)),
+            })
+        }
         Command::Pause(args) => control(&args.store, &args.run_id, Intent::Pause),
         Command::Cancel(args) => control(&args.store, &args.run_id, Intent::Cancel),
         Command::List(args) => list_runs(args),
@@ -2738,6 +2750,16 @@ mod tests {
 
         assert_eq!(code, EXIT_FAILED);
         assert_eq!(payload["error"]["code"], "JOURNAL.RUN_NOT_FOUND");
+        assert_eq!(
+            Path::new(payload["error"]["store"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            temp.store().path().canonicalize().unwrap()
+        );
+        assert!(payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--store"));
     }
 
     #[test]
