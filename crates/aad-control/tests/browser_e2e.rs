@@ -3220,7 +3220,7 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
                 json!({"expression":expression,"awaitPromise":true,"returnByValue":true}),
             )
             .unwrap();
-        assert_eq!(result["result"]["value"], 200, "{result}");
+        assert_eq!(result["result"]["value"], 200, "{expression}: {result}");
     };
     evaluate(
         &mut cdp,
@@ -3350,6 +3350,50 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
     );
     let dismissed = act(&session, dialog, Action::Dismiss {});
     assert!(dismissed.error.is_none(), "{dismissed:?}");
+
+    assert_eq!(
+        page_value(
+            &fixture,
+            "document.querySelectorAll('iframe')[1].src = '/frame?scope=returned'; true",
+        ),
+        true
+    );
+    let deadline = Instant::now() + timeout;
+    while !cdp.drain_events().events.iter().any(|event| {
+        event["method"] == "Target.detachedFromTarget"
+            && event["params"]["sessionId"] == child_session
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the original OOPIF session is still attached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let returned = frame_of(&session, |meta| {
+        meta["out_of_process"] == false
+            && meta["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/frame?scope=returned"))
+    });
+    assert_eq!(returned["resource_id"], cross_resource);
+    let bodies = session
+        .browser_network(cross_resource, 50, true, timeout)
+        .unwrap();
+    let old_cross_request = bodies["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["url"].as_str().unwrap().ends_with("scope=cross"))
+        .unwrap();
+    assert_eq!(
+        old_cross_request["frame_state"], "live",
+        "{old_cross_request}"
+    );
+    assert!(old_cross_request["body"].is_null(), "{old_cross_request}");
+    assert_eq!(
+        old_cross_request["body_unavailable"], "request session ended",
+        "{old_cross_request}"
+    );
 
     page_value(
         &fixture,

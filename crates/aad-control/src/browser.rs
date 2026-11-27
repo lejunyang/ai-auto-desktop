@@ -3203,8 +3203,15 @@ impl BrowserBackend {
                 }) {
                     let session = request["session"].as_str().filter(|id| !id.is_empty());
                     if session.is_some_and(|id| !page.children.contains_key(id)) {
+                        let source = network_grant_source(request)
+                            .and_then(|id| page.frame_access.get(id));
+                        let reason = if matches!(source, Some(FrameAccess::Detached)) {
+                            "frame detached"
+                        } else {
+                            "request session ended"
+                        };
                         request["body"] = Value::Null;
-                        request["body_unavailable"] = json!("frame detached");
+                        request["body_unavailable"] = json!(reason);
                         continue;
                     }
                     let body = run(

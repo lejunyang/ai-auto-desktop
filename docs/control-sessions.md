@@ -168,7 +168,7 @@ MCP `browser_network`（只读）使用 `control_targets` 返回的 `resource_id
 
 查询先按范围和授权过滤，再取最近 `limit` 条，按发生顺序返回。MCP 默认 50，范围 1–500。`summary.counts_over` 表示摘要统计返回的条目，`omitted_by_limit` 统计所选范围内超出条数限制的条目。`held`、`seen`、`evicted_requests`（也称 `dropped`）和 `dropped_events` 按页统计，缓存每页最多 500 条。文档授权或会话资源白名单过滤掉的缓存条目计入 `withheld_by_grant`。配置资源白名单后，只返回能核实属于白名单资源的请求。对话框阻塞时使用页面范围和最近已核验的 frame 授权，`frame_access_checked` 为 `false`。此时请求 iframe 范围会带 `frame_scope_unavailable`。
 
-请求 URL 移除凭据、fragment 和敏感查询值。`include_bodies` 默认关闭，开启后完成的文本响应可带最多 4096 字符正文，JSON 敏感字段打码。浏览器从页面会话启用 Network 时开始采集，同进程 frame 使用所在会话。独立进程 iframe 在附着并验证文档授权后单独开启 Network，开启前的请求无法补采。回包的 `collection` 说明这些采集起点。
+请求 URL 移除凭据、fragment 和敏感查询值。`include_bodies` 默认关闭，开启后完成的文本响应可带最多 4096 字符正文，JSON 敏感字段打码。原请求会话结束后，仍在页面中的 frame 返回 `body_unavailable: "request session ended"`，已分离的 frame 返回 `"frame detached"`。浏览器从页面会话启用 Network 时开始采集，同进程 frame 使用所在会话。独立进程 iframe 在附着并验证文档授权后单独开启 Network，开启前的请求无法补采。回包的 `collection` 说明这些采集起点。
 
 MCP `browser_downloads`（只读，`--allow-input` 不需要）列出 `directory`、`tracking`（是否正在把下载放进该目录，否则原因在 `reason`）
 和每个下载的 `guid`、`url`、`suggested_filename`、`state`（in_progress/completed/canceled）、`received_bytes`、`total_bytes`、
