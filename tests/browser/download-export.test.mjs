@@ -9,6 +9,17 @@ import {basename,dirname,join,resolve} from 'node:path';
 import {promisify} from 'node:util';
 
 const exec = promisify(execFile);
+
+async function invokeExport(temp,url,data,timeout,extra=[]){
+  const path=join(temp,'spec.json');
+  await writeFile(path,JSON.stringify(data));
+  const family=/edge/.test(basename(process.env.AAD_TEST_CHROME))?'edge':'chrome';
+  const args=['browser','download-export','--headless','--url',url,'--spec',path,'--allow-input','--browser',family,
+    '--browser-executable',process.env.AAD_TEST_CHROME,'--timeout-ms',String(timeout),...extra];
+  try { return {ok:true,report:JSON.parse((await exec(process.env.AAD_TEST_CLI||resolve('target/debug/aad'),args,{env:{...process.env,TMPDIR:temp,TEMP:temp,TMP:temp}})).stdout)}; }
+  catch(err){assert.ok(err.stdout,err.stderr||err.message);return {ok:false,report:JSON.parse(err.stdout)};}
+}
+
 test('download-export waits for the right ready row, verifies the new file and rejects mismatches', {
   skip:!process.env.AAD_TEST_CHROME, timeout:90000
 },async t=>{
@@ -39,15 +50,7 @@ test('download-export waits for the right ready row, verifies the new file and r
   const url=`http://127.0.0.1:${server.address().port}/`;
   const spec={task_id:'JOB-02',required_names:['2026-11-19'],trigger:{role:'link',name:'Get bill'},
     expected:{filename:'bill.csv',bytes:Buffer.byteLength(files.current),sha256:createHash('sha256').update(files.current).digest('hex')}};
-  async function invoke(data,timeout=10000,extra=[]){
-    const path=join(temp,'spec.json');
-    await writeFile(path,JSON.stringify(data));
-    const family=/edge/.test(basename(process.env.AAD_TEST_CHROME))?'edge':'chrome';
-    const args=['browser','download-export','--headless','--url',url,'--spec',path,'--allow-input','--browser',family,
-      '--browser-executable',process.env.AAD_TEST_CHROME,'--timeout-ms',String(timeout),...extra];
-    try { return {ok:true,report:JSON.parse((await exec(process.env.AAD_TEST_CLI||resolve('target/debug/aad'),args,{env:{...process.env,TMPDIR:temp,TEMP:temp,TMP:temp}})).stdout)}; }
-    catch(err){assert.ok(err.stdout,err.stderr||err.message);return {ok:false,report:JSON.parse(err.stdout)};}
-  }
+  const invoke=(data,timeout=10000,extra=[])=>invokeExport(temp,url,data,timeout,extra);
   const collection=join(temp,'expected.json');
   await writeFile(collection,JSON.stringify({complete:true,row_count:2,row_key:'id',columns:['id','date','total','tax'],records:[
     {id:'A2',date:'2026-11-19',total:'-2.00',tax:'0.2'},{id:'A1',date:'2026-11-19',total:'7.00',tax:'0.1'}
@@ -63,6 +66,7 @@ test('download-export waits for the right ready row, verifies the new file and r
   assert.equal(run.report.result.comparison.matches,true);
   assert.deepEqual(run.report.result.comparison.totals,{total:{expected:'5',actual:'5'},tax:{expected:'0.3',actual:'0.3'}});
   assert.ok(file.guid && file.frame_id && file.expected_sha256_checked && file.expected_bytes_checked);
+  assert.equal(file.attribution,'expected_digest');
   assert.equal(file.sha256,spec.expected.sha256);
   assert.equal(file.filename,'bill.csv');
   assert.match(basename(dirname(dirname(file.path))),/^aad-downloads-/);
@@ -85,6 +89,7 @@ test('download-export waits for the right ready row, verifies the new file and r
   assert.equal(mismatch.report.error?.code,'BROWSER.EXPORT_CONTENT_MISMATCH',JSON.stringify(mismatch.report));
   assert.equal(mismatch.report.completed_actions,1);
   assert.equal(mismatch.report.result.verified,true);
+  assert.equal(mismatch.report.result.file.attribution,'link_url');
   assert.equal(await readFile(mismatch.report.result.file.path,'utf8'),files.current);
   const diff=mismatch.report.result.comparison;
   assert.equal(diff.matches,false);
@@ -106,4 +111,60 @@ test('download-export waits for the right ready row, verifies the new file and r
   assert.equal(await readFile(malformed.report.result.file.path,'utf8'),files.current);
   assert.deepEqual(downloads,['old','current','old','current','old','current','old','old','current','old','current']);
   assert.equal(navigations,6);
+});
+
+test('download-export rejects the other task when its same-frame download completes first', {
+  skip:!process.env.AAD_TEST_CHROME, timeout:30000
+},async t=>{
+  const target='task,amount\nJOB-A,10.00\n';
+  const other='task,amount\nJOB-B,20.00\n';
+  const requests=[];
+  let targetRequested;
+  let markTargetRequested;
+  const server=createServer(async(req,res)=>{
+    if(req.url==='/file/JOB-A'){
+      requests.push(req.url);
+      markTargetRequested();
+      // Keep the target's response headers pending until the browser exits.
+      return;
+    }
+    if(req.url==='/file/JOB-B'){
+      requests.push(req.url);
+      res.writeHead(200,{'Content-Type':'text/csv','Content-Disposition':'attachment; filename="bill.csv"'});
+      return res.end(other);
+    }
+    if(req.url==='/start-b'){
+      await targetRequested;
+      return res.writeHead(204).end();
+    }
+    if(req.url!=='/') return res.writeHead(404).end();
+    res.setHeader('Content-Type','text/html; charset=utf-8');
+    res.end(`<!doctype html><title>Export jobs</title><table>
+      <tr aria-label="JOB-A"><td>Ready</td><td><a href="/file/JOB-A" download="bill.csv">Download</a></td></tr>
+      <tr aria-label="JOB-B"><td>Ready</td><td><a id="b" href="/file/JOB-B" download="bill.csv">Download</a></td></tr>
+      </table><script>fetch('/start-b').then(response=>{if(response.ok)document.getElementById('b').click()})</script>`);
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections()}));
+  const temp=await mkdtemp(join(tmpdir(),'e-race-'));
+  t.after(()=>rm(temp,{recursive:true,force:true}));
+  const url=`http://127.0.0.1:${server.address().port}/`;
+  const expected={filename:'bill.csv',bytes:Buffer.byteLength(target)};
+  const digest=createHash('sha256').update(target).digest('hex');
+  const spec={task_id:'JOB-A',trigger:{role:'link',name:'Download'}};
+  for(const [file,code] of [
+    [expected,'BROWSER.EXPORT_AMBIGUOUS'],
+    [{...expected,sha256:digest},'BROWSER.EXPORT_MISMATCH']
+  ]){
+    const work=await mkdtemp(join(temp,'case-'));
+    requests.length=0;
+    targetRequested=new Promise(resolve=>{markTargetRequested=resolve});
+    const {ok,report}=await invokeExport(work,url,{...spec,expected:file},7000);
+    assert.deepEqual(requests,['/file/JOB-A','/file/JOB-B']);
+    assert.equal(ok,false,JSON.stringify(report));
+    assert.equal(report.error?.code,code,JSON.stringify(report));
+    assert.equal(report.completed_actions,1);
+    assert.equal(report.result?.file?.path,undefined);
+    assert.ok(!(await readdir(work,{recursive:true})).some(path=>basename(path).startsWith('verified-')));
+  }
 });
