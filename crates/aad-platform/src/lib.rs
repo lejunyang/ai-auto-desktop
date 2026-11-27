@@ -201,6 +201,10 @@ pub trait Desktop {
     /// the `cursor` message sends it.
     fn cursor(&mut self, fresh: bool) -> Option<Value>;
     fn input(&mut self, input: &Input) -> Result<(), String>;
+    /// Inserts the viewer's finished IME composition into the focused application.
+    fn commit_text(&mut self, text: &str) -> Result<(), String> {
+        self.input(&Input::Text(text.to_owned()))
+    }
     /// Lets go of every key and button this side holds down.
     fn release(&mut self);
     /// The clipboard's text, as the `clipboard` message sends it.
