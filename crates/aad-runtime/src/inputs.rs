@@ -14,17 +14,18 @@ pub enum Surface {
 
 const UPLOAD_PATHS: &str =
     "Supply one or more absolute file paths in authorized directories as a JSON array.";
+const CLI_UPLOAD_OPTIONS: &str =
+    "--allow-upload-dir '<DIR>' --permission desktop.input --permission desktop.observe";
 const CONTROL_ACT: &str = "control.session.act";
 
 impl Surface {
     fn upload_hint(self) -> String {
-        let grant = match self {
-            Self::Cli => "Pass --allow-upload-dir <DIR> along with --permission desktop.input.",
+        match self {
+            Self::Cli => format!("{UPLOAD_PATHS} Pass {CLI_UPLOAD_OPTIONS}"),
             Self::Mcp => {
-                "The server operator grants directories at startup with aad mcp --allow-input --allow-upload-dir <DIR>. See control_capabilities.upload_dirs."
+                format!("{UPLOAD_PATHS} The server operator grants directories at startup with aad mcp --allow-input --allow-upload-dir <DIR>. See control_capabilities.upload_dirs.")
             }
-        };
-        format!("{UPLOAD_PATHS} {grant}")
+        }
     }
 }
 
@@ -274,9 +275,8 @@ fn cli_inputs_option(template_json: &str, upload: bool) -> String {
     let template = template_json.replace('\'', "\\u0027");
     let mut option = format!("--inputs '{template}'");
     if upload {
-        option.push_str(
-            " --allow-upload-dir '<DIR>' --permission desktop.input --permission desktop.observe",
-        );
+        option.push(' ');
+        option.push_str(CLI_UPLOAD_OPTIONS);
     }
     option
 }
@@ -362,10 +362,14 @@ mod tests {
         );
         let mut answer = json!({});
         cli.add_to_description(&mut answer, Surface::Cli);
-        assert!(answer["upload_hint"]
-            .as_str()
-            .unwrap()
-            .contains("--permission desktop.input"));
+        let grants =
+            "--allow-upload-dir '<DIR>' --permission desktop.input --permission desktop.observe";
+        assert!(answer["cli_example"].as_str().unwrap().ends_with(grants));
+        assert!(answer["upload_hint"].as_str().unwrap().ends_with(grants));
+        let missing = AutomationError::new("INPUT.MISSING", "required input is missing")
+            .with_detail("missing", json!(["attachment"]));
+        let error = attach_error_guidance(&raw, missing);
+        assert!(error_hint(Surface::Cli, &error).unwrap().ends_with(grants));
         let mut answer = json!({});
         cli.add_to_description(&mut answer, Surface::Mcp);
         assert!(answer["upload_hint"]
