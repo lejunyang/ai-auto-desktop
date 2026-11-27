@@ -108,6 +108,10 @@ fn respond(mut stream: std::net::TcpStream, page: &str) {
         }
     }
     let request = String::from_utf8_lossy(&bytes);
+    let cors_probe = request
+        .split_ascii_whitespace()
+        .nth(1)
+        .is_some_and(|path| path.split('?').next() == Some("/cors-probe"));
     let mut status = "200 OK";
     let mut headers = "Content-Type: text/html; charset=utf-8";
     let body = if request.starts_with("GET /download") {
@@ -120,11 +124,11 @@ fn respond(mut stream: std::net::TcpStream, page: &str) {
     } else if request.starts_with("GET /api") {
         headers = "Content-Type: application/json";
         r#"{"ok":true,"password":"hunter2"}"#
-    } else if request.starts_with("OPTIONS /cors-probe ") {
+    } else if cors_probe && request.starts_with("OPTIONS ") {
         status = "204 No Content";
         headers = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-Aad-Probe\r\nAccess-Control-Allow-Methods: GET";
         ""
-    } else if request.starts_with("GET /cors-probe ") {
+    } else if cors_probe && request.starts_with("GET ") {
         headers = "Access-Control-Allow-Origin: *\r\nContent-Type: application/json";
         r#"{"ok":true}"#
     } else if request.starts_with("GET /second") {
@@ -3429,46 +3433,36 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
     assert_eq!(detached["body_unavailable"], "frame detached");
 }
 
-#[test]
-#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
-fn ndjson_network_page_summary_respects_the_resource_allowlist_before_limiting() {
-    use aad_control::transport::{self, Endpoint, RemoteClient};
-
-    let _serial = serial();
-    let fixture = Fixture::new();
-    let (discovery, _) = session_for(&fixture);
-    let main = main_of(&discovery, &fixture.page_id);
-    let cross = frame_of(&discovery, |meta| meta["out_of_process"] == true);
-    let cross_frame = cross["metadata"]["frame_id"].as_str().unwrap();
-    discovery.close();
+fn restricted_ndjson(
+    fixture: &Fixture,
+    resources: impl IntoIterator<Item = String>,
+) -> (
+    transport::RemoteClient,
+    std::thread::JoinHandle<std::io::Result<()>>,
+) {
     let restricted = Arc::new(Session::new(
         vec![Arc::new(BrowserBackend::new(fixture.port))],
         Policy {
-            resources: Some([main.clone()].into()),
+            resources: Some(resources.into_iter().collect()),
             ..Default::default()
         },
     ));
     let (server_in, client_out) = std::io::pipe().unwrap();
     let (client_in, server_out) = std::io::pipe().unwrap();
     let server = std::thread::spawn(move || transport::serve(server_in, server_out, restricted));
-    let client = RemoteClient::from_streams(client_in, client_out).unwrap();
-    let call = |operation| {
-        let response = client.request(&Request::new(Some(client.session_id().into()), operation));
-        assert!(response.error.is_none(), "{response:?}");
-        response.data.unwrap()
-    };
-    let listed = call(Operation::Targets { provider: None });
-    let resources = listed["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 1, "{listed}");
-    assert_eq!(resources[0]["resource_id"], main);
-    let read = |limit| {
-        call(Operation::BrowserNetwork {
-            resource_id: main.clone(),
-            limit,
-        })
-    };
+    let client = transport::RemoteClient::from_streams(client_in, client_out).unwrap();
+    (client, server)
+}
 
-    let mut cdp = fixture.client();
+fn ndjson_call(client: &transport::RemoteClient, operation: Operation) -> Value {
+    use aad_control::transport::Endpoint;
+
+    let response = client.request(&Request::new(Some(client.session_id().into()), operation));
+    assert!(response.error.is_none(), "{response:?}");
+    response.data.unwrap()
+}
+
+fn attach_network_probe(cdp: &mut aad_browser::cdp::Client, frame: &str) -> String {
     cdp.command(
         "Target.setAutoAttach",
         json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}),
@@ -3480,17 +3474,46 @@ fn ndjson_network_page_summary_respects_the_resource_allowlist_before_limiting()
         .into_iter()
         .find(|event| {
             event["method"] == "Target.attachedToTarget"
-                && event["params"]["targetInfo"]["targetId"] == cross_frame
+                && event["params"]["targetInfo"]["targetId"] == frame
         })
         .unwrap();
-    let child = child["params"]["sessionId"].as_str().unwrap();
+    child["params"]["sessionId"].as_str().unwrap().into()
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn ndjson_network_page_summary_respects_the_resource_allowlist_before_limiting() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (discovery, _) = session_for(&fixture);
+    let main = main_of(&discovery, &fixture.page_id);
+    let cross = frame_of(&discovery, |meta| meta["out_of_process"] == true);
+    let cross_frame = cross["metadata"]["frame_id"].as_str().unwrap();
+    discovery.close();
+    let (client, server) = restricted_ndjson(&fixture, [main.clone()]);
+    let listed = ndjson_call(&client, Operation::Targets { provider: None });
+    let resources = listed["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 1, "{listed}");
+    assert_eq!(resources[0]["resource_id"], main);
+    let read = |limit| {
+        ndjson_call(
+            &client,
+            Operation::BrowserNetwork {
+                resource_id: main.clone(),
+                limit,
+            },
+        )
+    };
+
+    let mut cdp = fixture.client();
+    let child = attach_network_probe(&mut cdp, cross_frame);
     let cors = format!(
         "fetch('{}cors-probe', {{headers:{{'X-Aad-Probe':'restricted'}}}})",
         fixture.url
     );
     for (session, fetch) in [
         (None, "fetch('/api?scope=allowed')"),
-        (Some(child), cors.as_str()),
+        (Some(child.as_str()), cors.as_str()),
     ] {
         let expression = format!("{fetch}.then(async r => {{ await r.text(); return r.status }})");
         let result = cdp
@@ -3519,7 +3542,133 @@ fn ndjson_network_page_summary_respects_the_resource_allowlist_before_limiting()
             .ends_with("scope=allowed"),
         "{latest}"
     );
-    call(Operation::Close {});
+    ndjson_call(&client, Operation::Close {});
+    server.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn ndjson_network_preflight_uses_the_initiating_nested_frame_grant() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (discovery, _) = session_for(&fixture);
+    let main = main_of(&discovery, &fixture.page_id);
+    let outer = frame_of(&discovery, |meta| {
+        meta["out_of_process"] == true
+            && meta["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/xframe"))
+    });
+    let outer_frame = outer["metadata"]["frame_id"].as_str().unwrap();
+    let outer_resource = outer["resource_id"].as_str().unwrap();
+    let mut cdp = fixture.client();
+    let child = attach_network_probe(&mut cdp, outer_frame);
+    cdp.session_command(Some(&child), "Network.enable", json!({}))
+        .unwrap();
+    cdp.session_command(
+        Some(&child),
+        "Runtime.evaluate",
+        json!({"expression":"const iframe = document.createElement('iframe'); iframe.src = '/xframe?role=inner'; document.body.append(iframe)"}),
+    ).unwrap();
+    let inner = frame_of(&discovery, |meta| {
+        meta["parent_frame_id"] == outer_frame
+            && meta["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/xframe?role=inner"))
+    });
+    let inner_frame = inner["metadata"]["frame_id"].as_str().unwrap();
+    discovery.close();
+
+    let (client, server) = restricted_ndjson(&fixture, [main.clone(), outer_resource.into()]);
+    let listed = ndjson_call(&client, Operation::Targets { provider: None });
+    let ids: std::collections::BTreeSet<_> = listed["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| resource["resource_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [main.as_str(), outer_resource].into());
+    let read = |limit| {
+        ndjson_call(
+            &client,
+            Operation::BrowserNetwork {
+                resource_id: main.clone(),
+                limit,
+            },
+        )
+    };
+
+    for (marker, frame) in [("outer", outer_frame), ("inner", inner_frame)] {
+        let url = format!("{}cors-probe?source={marker}", fixture.url);
+        let world = cdp
+            .session_command(
+                Some(&child),
+                "Page.createIsolatedWorld",
+                json!({"frameId":frame}),
+            )
+            .unwrap();
+        let result = cdp.session_command(
+            Some(&child),
+            "Runtime.evaluate",
+            json!({
+                "contextId": world["executionContextId"],
+                "expression": format!("fetch('{url}', {{headers:{{'X-Aad-Probe':'nested'}}}}).then(async r => {{await r.text(); return r.status}})"),
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+        ).unwrap();
+        assert_eq!(result["result"]["value"], 200, "{marker}: {result}");
+        let events = cdp.drain_events().events;
+        let sent = |method| {
+            events
+                .iter()
+                .find(|event| {
+                    event["method"] == "Network.requestWillBeSent"
+                        && event["sessionId"] == child
+                        && event["params"]["request"]["url"] == url
+                        && event["params"]["request"]["method"] == method
+                })
+                .unwrap()
+        };
+        let get = sent("GET");
+        let options = sent("OPTIONS");
+        assert_eq!(get["params"]["frameId"], frame);
+        assert!(options["params"]["frameId"].is_null(), "{options}");
+        assert_eq!(
+            options["params"]["initiator"]["requestId"],
+            get["params"]["requestId"]
+        );
+    }
+    let full = read(500);
+    let latest = read(1);
+    let rows = full["requests"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| !row["url"].as_str().unwrap().ends_with("source=inner")),
+        "limit=500: {full}\nlimit=1: {latest}"
+    );
+    assert!(full["withheld_by_grant"].as_u64().unwrap() >= 2, "{full}");
+    for (method, status) in [("GET", 200), ("OPTIONS", 204)] {
+        let row = rows
+            .iter()
+            .find(|row| {
+                row["method"] == method && row["url"].as_str().unwrap().ends_with("source=outer")
+            })
+            .unwrap();
+        assert_eq!(row["status"], status);
+        if method == "OPTIONS" {
+            assert!(row["frame_id"].is_null(), "{row}");
+            assert!(row.get("initiator_request_id").is_none(), "{row}");
+        }
+    }
+    assert!(
+        latest["requests"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("source=outer"),
+        "{latest}"
+    );
+    ndjson_call(&client, Operation::Close {});
     server.join().unwrap().unwrap();
 }
 

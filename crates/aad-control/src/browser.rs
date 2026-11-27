@@ -278,9 +278,9 @@ enum FrameAccess {
     Detached,
 }
 
-/// An attached child session can identify the document for grant checks even
-/// when CDP does not identify the request's initiating frame.
-fn network_grant_source(request: &Value) -> Option<&str> {
+/// The session's root is useful for document checks, but a session can
+/// multiplex several frames and so cannot establish resource ownership.
+fn request_or_session_frame(request: &Value) -> Option<&str> {
     request["frame_id"]
         .as_str()
         .or_else(|| request["session_frame_id"].as_str())
@@ -291,6 +291,30 @@ fn browser_selector(page_id: &str, frame_id: &str) -> Value {
 }
 
 impl NetworkLog {
+    fn verified_source<'a>(&'a self, request: &'a Value) -> Option<(&'a str, bool)> {
+        let mut document_granted = request["document_granted"] == true;
+        if let Some(frame) = request["frame_id"].as_str() {
+            return Some((frame, document_granted));
+        }
+        let initiator = request["initiator_request_id"].as_str()?;
+        // Resolve against the retained log after draining events, regardless
+        // of whether CDP delivered the request or its preflight first.
+        let mut frame = None;
+        for entry in self.entries.iter().filter(|entry| {
+            entry["session"] == request["session"] && entry["request_id"] == initiator
+        }) {
+            document_granted &= entry["document_granted"] == true;
+            if let Some(id) = entry["frame_id"].as_str() {
+                // Redirect hops can reuse the request id.
+                if frame.is_some_and(|known| known != id) {
+                    return None;
+                }
+                frame = Some(id);
+            }
+        }
+        frame.map(|id| (id, document_granted))
+    }
+
     /// Fold one event in; false if it is not a network event.
     fn apply(
         &mut self,
@@ -330,6 +354,7 @@ impl NetworkLog {
                     "session": session,
                     "frame_id": params["frameId"].as_str().filter(|id| !id.is_empty()),
                     "session_frame_id": child_frame,
+                    "initiator_request_id": params["initiator"]["requestId"].as_str().filter(|id| !id.is_empty()),
                     "document_granted": document_granted,
                     "method": params["request"]["method"],
                     "url": aad_browser::recording::network::redact_url(url).chars().take(2048).collect::<String>(),
@@ -972,7 +997,7 @@ impl BrowserBackend {
             .network
             .entries
             .iter()
-            .filter_map(network_grant_source)
+            .filter_map(request_or_session_frame)
             .collect();
         page.frame_access.retain(|id, access| {
             if !matches!(access, FrameAccess::Denied(_)) && retained.contains(id.as_str()) {
@@ -3162,13 +3187,15 @@ impl BrowserBackend {
                 if frame_scope.is_some() && frame_scope != source {
                     return None;
                 }
-                let grant_source = network_grant_source(request);
+                let verified = log.verified_source(request);
                 let resource_granted = allowed_resources.is_none_or(|allowed| {
-                    grant_source.is_some_and(|id| {
+                    verified.is_some_and(|(id, _)| {
                         allowed.contains(&resource_id(PROVIDER, &browser_selector(page_id, id)))
                     })
                 });
-                let state = match grant_source {
+                let document_granted = verified.map_or(request["document_granted"] == true, |(_, granted)| granted);
+                let document_frame = verified.map(|(id, _)| id).or_else(|| request_or_session_frame(request));
+                let state = match document_frame {
                     None => Some("unknown"),
                     Some(id) => match page.frame_access.get(id) {
                         Some(FrameAccess::Granted) => Some("live"),
@@ -3176,7 +3203,7 @@ impl BrowserBackend {
                         Some(FrameAccess::Denied(_)) | None => None,
                     },
                 };
-                if let Some(state) = state.filter(|_| resource_granted && request["document_granted"] == true) {
+                if let Some(state) = state.filter(|_| resource_granted && document_granted) {
                     Some((request, if source.is_none() { "unknown" } else { state }))
                 } else {
                     withheld_by_grant += 1;
@@ -3203,7 +3230,8 @@ impl BrowserBackend {
                 }) {
                     let session = request["session"].as_str().filter(|id| !id.is_empty());
                     if session.is_some_and(|id| !page.children.contains_key(id)) {
-                        let source = network_grant_source(request)
+                        let source = page.network.verified_source(request).map(|(id, _)| id)
+                            .or_else(|| request_or_session_frame(request))
                             .and_then(|id| page.frame_access.get(id));
                         let reason = if matches!(source, Some(FrameAccess::Detached)) {
                             "frame detached"
@@ -3249,6 +3277,7 @@ impl BrowserBackend {
                     object.remove("started");
                     object.remove("session");
                     object.remove("session_frame_id");
+                    object.remove("initiator_request_id");
                     object.remove("document_granted");
                 }
             }
@@ -5607,9 +5636,40 @@ mod tests {
         assert_eq!(log.entries[1]["status"], 200);
         assert_eq!(log.entries[1]["duration_ms"], 500.0);
         assert!(log.entries[2]["frame_id"].is_null());
-        assert_eq!(network_grant_source(&log.entries[2]), Some("other-frame"));
+        assert_eq!(
+            request_or_session_frame(&log.entries[2]),
+            Some("other-frame")
+        );
+        assert_eq!(log.verified_source(&log.entries[2]), None);
         assert_eq!(log.entries[2]["state"], "pending");
         assert!(log.entries[3]["frame_id"].is_null());
+    }
+
+    #[test]
+    fn network_sources_follow_only_verified_initiators_in_the_same_session() {
+        let mut log = NetworkLog::default();
+        let sent = |id: &str, frame: Option<&str>, initiator: Option<&str>| {
+            json!({"method": REQUEST_SENT, "params": {"requestId": id, "frameId": frame,
+                "initiator": {"requestId": initiator},
+                "request": {"method": "GET", "url": "http://a.test/api"}}})
+        };
+        let preflight = sent("preflight", None, Some("fetch"));
+        let fetch = sent("fetch", Some("inner"), None);
+        log.apply("child", Some("outer"), true, &preflight);
+        log.apply("other-session", Some("other"), true, &fetch);
+        assert_eq!(log.verified_source(&log.entries[0]), None);
+
+        log.apply("child", Some("outer"), true, &fetch);
+        assert_eq!(log.verified_source(&log.entries[0]), Some(("inner", true)));
+        log.apply("child", Some("outer"), false, &fetch);
+        assert_eq!(log.verified_source(&log.entries[0]), Some(("inner", false)));
+        log.apply(
+            "child",
+            Some("outer"),
+            true,
+            &sent("fetch", Some("outer"), None),
+        );
+        assert_eq!(log.verified_source(&log.entries[0]), None);
     }
 
     #[test]
