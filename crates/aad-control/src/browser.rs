@@ -291,15 +291,18 @@ fn browser_selector(page_id: &str, frame_id: &str) -> Value {
 }
 
 impl NetworkLog {
-    fn verified_source<'a>(&'a self, request: &'a Value) -> Option<(&'a str, bool)> {
-        let mut document_granted = request["document_granted"] == true;
+    fn verified_source<'a>(&'a self, request: &'a Value) -> (Option<&'a str>, bool) {
+        let own_grant = request["document_granted"] == true;
         if let Some(frame) = request["frame_id"].as_str() {
-            return Some((frame, document_granted));
+            return (Some(frame), own_grant);
         }
-        let initiator = request["initiator_request_id"].as_str()?;
+        let Some(initiator) = request["initiator_request_id"].as_str() else {
+            return (None, own_grant);
+        };
         // Resolve against the retained log after draining events, regardless
         // of whether CDP delivered the request or its preflight first.
         let mut frame = None;
+        let mut document_granted = own_grant;
         for entry in self.entries.iter().filter(|entry| {
             entry["session"] == request["session"] && entry["request_id"] == initiator
         }) {
@@ -307,12 +310,19 @@ impl NetworkLog {
             if let Some(id) = entry["frame_id"].as_str() {
                 // Redirect hops can reuse the request id.
                 if frame.is_some_and(|known| known != id) {
-                    return None;
+                    return (None, own_grant);
                 }
                 frame = Some(id);
             }
         }
-        frame.map(|id| (id, document_granted))
+        (
+            frame,
+            if frame.is_some() {
+                document_granted
+            } else {
+                own_grant
+            },
+        )
     }
 
     /// Fold one event in; false if it is not a network event.
@@ -3187,38 +3197,37 @@ impl BrowserBackend {
                 if frame_scope.is_some() && frame_scope != source {
                     return None;
                 }
-                let verified = log.verified_source(request);
+                let (verified, document_granted) = log.verified_source(request);
                 let resource_granted = allowed_resources.is_none_or(|allowed| {
-                    verified.is_some_and(|(id, _)| {
+                    verified.is_some_and(|id| {
                         allowed.contains(&resource_id(PROVIDER, &browser_selector(page_id, id)))
                     })
                 });
-                let document_granted = verified.map_or(request["document_granted"] == true, |(_, granted)| granted);
-                let document_frame = verified.map(|(id, _)| id).or_else(|| request_or_session_frame(request));
-                let state = match document_frame {
-                    None => Some("unknown"),
-                    Some(id) => match page.frame_access.get(id) {
-                        Some(FrameAccess::Granted) => Some("live"),
-                        Some(FrameAccess::Detached) => Some("detached"),
-                        Some(FrameAccess::Denied(_)) | None => None,
-                    },
-                };
-                if let Some(state) = state.filter(|_| resource_granted && document_granted) {
-                    Some((request, if source.is_none() { "unknown" } else { state }))
-                } else {
+                let document_frame = verified.or_else(|| request_or_session_frame(request));
+                let access = document_frame.and_then(|id| page.frame_access.get(id));
+                let detached = matches!(access, Some(FrameAccess::Detached));
+                let withheld = document_frame.is_some()
+                    && !matches!(access, Some(FrameAccess::Granted | FrameAccess::Detached));
+                if withheld || !resource_granted || !document_granted {
                     withheld_by_grant += 1;
-                    None
+                    return None;
                 }
+                let label = match (source, access) {
+                    (Some(_), Some(FrameAccess::Granted)) => "live",
+                    (Some(_), Some(FrameAccess::Detached)) => "detached",
+                    _ => "unknown",
+                };
+                Some((request, label, detached))
             }).collect();
             let skip = visible.len().saturating_sub(limit);
-            let mut requests: Vec<Value> = visible.into_iter().skip(skip).map(|(entry, state)| {
-                let mut request = entry.clone();
-                request["frame_state"] = json!(state);
-                request
-            }).collect();
             let (dropped, seen, held) = (log.dropped, log.seen, log.entries.len());
+            let mut selected: Vec<_> = visible.into_iter().skip(skip).map(|(entry, label, detached)| {
+                let mut request = entry.clone();
+                request["frame_state"] = json!(label);
+                (request, detached)
+            }).collect();
             if bodies && page.dialog.is_none() {
-                for request in requests.iter_mut().filter(|r| {
+                for (request, detached) in selected.iter_mut().filter(|(r, _)| {
                     r["state"] == "finished"
                         && self.access.check_document(r["url"].as_str().unwrap_or_default()).is_ok()
                         && r["mime_type"].as_str().is_some_and(|mime| {
@@ -3230,10 +3239,7 @@ impl BrowserBackend {
                 }) {
                     let session = request["session"].as_str().filter(|id| !id.is_empty());
                     if session.is_some_and(|id| !page.children.contains_key(id)) {
-                        let source = page.network.verified_source(request).map(|(id, _)| id)
-                            .or_else(|| request_or_session_frame(request))
-                            .and_then(|id| page.frame_access.get(id));
-                        let reason = if matches!(source, Some(FrameAccess::Detached)) {
+                        let reason = if *detached {
                             "frame detached"
                         } else {
                             "request session ended"
@@ -3272,6 +3278,7 @@ impl BrowserBackend {
                     };
                 }
             }
+            let mut requests: Vec<_> = selected.into_iter().map(|(request, _)| request).collect();
             for request in &mut requests {
                 if let Some(object) = request.as_object_mut() {
                     object.remove("started");
@@ -5640,7 +5647,7 @@ mod tests {
             request_or_session_frame(&log.entries[2]),
             Some("other-frame")
         );
-        assert_eq!(log.verified_source(&log.entries[2]), None);
+        assert_eq!(log.verified_source(&log.entries[2]), (None, true));
         assert_eq!(log.entries[2]["state"], "pending");
         assert!(log.entries[3]["frame_id"].is_null());
     }
@@ -5657,19 +5664,19 @@ mod tests {
         let fetch = sent("fetch", Some("inner"), None);
         log.apply("child", Some("outer"), true, &preflight);
         log.apply("other-session", Some("other"), true, &fetch);
-        assert_eq!(log.verified_source(&log.entries[0]), None);
+        assert_eq!(log.verified_source(&log.entries[0]), (None, true));
 
         log.apply("child", Some("outer"), true, &fetch);
-        assert_eq!(log.verified_source(&log.entries[0]), Some(("inner", true)));
+        assert_eq!(log.verified_source(&log.entries[0]), (Some("inner"), true));
         log.apply("child", Some("outer"), false, &fetch);
-        assert_eq!(log.verified_source(&log.entries[0]), Some(("inner", false)));
+        assert_eq!(log.verified_source(&log.entries[0]), (Some("inner"), false));
         log.apply(
             "child",
             Some("outer"),
             true,
             &sent("fetch", Some("outer"), None),
         );
-        assert_eq!(log.verified_source(&log.entries[0]), None);
+        assert_eq!(log.verified_source(&log.entries[0]), (None, true));
     }
 
     #[test]
