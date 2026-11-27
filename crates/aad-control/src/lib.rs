@@ -140,10 +140,14 @@ pub trait Backend: Send + Sync {
         ))
     }
     /// Recent network requests of a resource, read-only; browsers only.
+    /// `allowed_frames` is the session's resolved grant for this page.
+    /// With `Some`, implementations must exclude requests without a verified
+    /// frame in the set before applying the limit. Ignoring this filter can
+    /// expose another frame's requests through a granted page resource.
     fn network(
         &self,
         _selector: &Value,
-        _allowed_resources: Option<&BTreeSet<String>>,
+        _allowed_frames: Option<&BTreeSet<String>>,
         _limit: usize,
         _bodies: bool,
         _timeout: Duration,
@@ -926,13 +930,21 @@ impl Session {
             return Err(error("CONTROL.INVALID_REQUEST", "limit must be in 1..500"));
         }
         let (backend, selector) = self.readable(resource_id)?;
-        backend.network(
-            &selector,
-            self.policy.resources.as_ref(),
-            limit,
-            bodies,
-            timeout,
-        )
+        let allowed_frames = self.policy.resources.as_ref().map(|_| {
+            // Targets only stores resources allowed by this session.
+            self.state
+                .lock()
+                .unwrap()
+                .resources
+                .values()
+                .filter(|item| {
+                    item.resource.provider == backend.name()
+                        && item.selector["page_id"] == selector["page_id"]
+                })
+                .filter_map(|item| item.selector["frame_id"].as_str().map(str::to_owned))
+                .collect()
+        });
+        backend.network(&selector, allowed_frames.as_ref(), limit, bodies, timeout)
     }
     /// The CDP port the browser provider works with, if one is attached.
     pub fn browser_port(&self) -> Option<u16> {

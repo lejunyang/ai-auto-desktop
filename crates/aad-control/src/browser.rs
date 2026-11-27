@@ -2357,12 +2357,12 @@ impl Backend for BrowserBackend {
     fn network(
         &self,
         selector: &Value,
-        allowed_resources: Option<&BTreeSet<String>>,
+        allowed_frames: Option<&BTreeSet<String>>,
         limit: usize,
         bodies: bool,
         timeout: Duration,
     ) -> Result<Value> {
-        self.read_network(selector, allowed_resources, limit, bodies, timeout)
+        self.read_network(selector, allowed_frames, limit, bodies, timeout)
     }
     fn reads(&self) -> Vec<String> {
         let mut reads = vec!["capture".into(), "read_canvas_objects".into()];
@@ -3201,7 +3201,7 @@ impl BrowserBackend {
     pub fn read_network(
         &self,
         selector: &Value,
-        allowed_resources: Option<&BTreeSet<String>>,
+        allowed_frames: Option<&BTreeSet<String>>,
         limit: usize,
         bodies: bool,
         timeout: Duration,
@@ -3230,11 +3230,8 @@ impl BrowserBackend {
                     return None;
                 }
                 let (verified, document_granted) = log.verified_source(request);
-                let resource_granted = allowed_resources.is_none_or(|allowed| {
-                    verified.is_some_and(|id| {
-                        allowed.contains(&resource_id(PROVIDER, &browser_selector(page_id, id)))
-                    })
-                });
+                let resource_granted = allowed_frames
+                    .is_none_or(|allowed| verified.is_some_and(|id| allowed.contains(id)));
                 let document_frame = verified.or_else(|| request_or_session_frame(request));
                 let access = document_frame.and_then(|id| page.frame_access.get(id));
                 let detached = matches!(access, Some(FrameAccess::Detached));
