@@ -148,9 +148,12 @@ impl LinuxBackend {
             minimum_events,
             timing,
         } = request;
-        let deadline = timing.as_ref().map_or(Ok(deadline), |timing| {
-            timing.dispatch_deadline(deadline, Instant::now())
-        })?;
+        let deadline = if let Some(timing) = &timing {
+            timing.check_budget(Instant::now())?;
+            timing.dispatch_deadline()
+        } else {
+            deadline
+        };
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         args.extend([
             "--anchor-token".into(),
@@ -158,10 +161,18 @@ impl LinuxBackend {
             "--deadline-monotonic-ns".into(),
             monotonic_deadline_ns(deadline)?.to_string(),
         ]);
-        let validate = |_| self.verify_keyboard_anchor(target, process_id, deadline);
+        let scheduled = timing.is_some();
+        let validate = |index| {
+            let proof_deadline = if scheduled && index > 0 {
+                deadline.min(Instant::now() + anchored_helper::STROKE_PROOF_TIMEOUT)
+            } else {
+                deadline
+            };
+            self.verify_keyboard_anchor(target, process_id, proof_deadline)
+        };
         // Clipboard handoff is allowed to finish on its own two-second
         // deadline, even if the request was cancelled or timed out.
-        let cleanup_grace = if timing.is_some() {
+        let cleanup_grace = if scheduled {
             anchored_helper::RELEASE_RESERVE
         } else if args[0] == "paste" {
             Duration::from_secs(3)

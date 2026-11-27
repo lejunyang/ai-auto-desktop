@@ -11,7 +11,7 @@ import sys
 import tempfile
 import traceback
 
-from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, read_rows, stop, until
+from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, install_helper_proxy, read_rows, stop, until
 
 TARGET = "Target entry"
 SIBLING = "Sibling entry"
@@ -64,6 +64,8 @@ def run(aad, helper, out, group):
                     "GTK_A11Y", "GTK_MODULES", "QT_IM_MODULE", "XMODIFIERS", "AAD_CDP_PORT"):
             os.environ.pop(key, None)
         state = root / "case.json"
+        if group == "fixed":
+            os.environ["AAD_LINUX_XTEST_HELPER"] = install_helper_proxy(state, helper)
         logs = {role: root / f"gtk-{role}.ndjson" for role in ("owner", "sink")}
         checks = stack.enter_context((out / "checks.ndjson").open("w"))
         rpc = stack.enter_context((out / "mcp.ndjson").open("w"))
@@ -233,7 +235,7 @@ def run(aad, helper, out, group):
                 pending = mcp.send("tools/call", dict(name="run_workflow", arguments=dict(name=case)))
             else:
                 pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
-                                   action=spec, timeout_ms=700 if case == "budget" else 5000)
+                                   action=spec, timeout_ms=5000)
             if case in {"cancel", "saved-cancel"}:
                 until(lambda: any(row["kind"] == "key_up" for row in rows("owner", case)), "first release")
                 assert x11.keyboard_mapping() != original_keymap
@@ -246,31 +248,62 @@ def run(aad, helper, out, group):
             error = reply["error"]
             effect = reply.get("effect", error.get("effect"))
             details = error["details"]
-            if case == "budget":
-                assert effect == "not_applied" and error["code"] == "DRIVER.TIMEOUT", reply
-                assert details["required_ms"] == 1750 and details["remaining_ms"] < 700, reply
-                expected = ""
+            assert effect == "unknown", reply
+            if case in {"cancel", "saved-cancel"}:
+                assert error["code"] == "DRIVER.CANCELLED", reply
             else:
-                assert effect == "unknown", reply
-                if case in {"cancel", "saved-cancel"}:
-                    assert error["code"] == "DRIVER.CANCELLED", reply
-                else:
-                    assert error["code"] == "DRIVER.UNKNOWN_EFFECT", reply
-                    reason = ("cause", "focused_element_changed") if case == "sibling" else ("helper_code", "focus_owner_changed")
-                    assert details.get(reason[0]) == reason[1], reply
-                progress = details["input_progress"]
-                assert (progress["delivered"], progress["total"], progress["released"]) == (1, 3, True), reply
-                assert details["input_timing"]["actual_ms"] == 0, reply
-                expected = "a"
-            input_events = [row for row in observed_values(case, expected) if row["kind"].startswith("key_")]
-            assert [row["kind"] for row in input_events] == (["key_down", "key_up"] if expected else []), input_events
+                assert error["code"] == "DRIVER.UNKNOWN_EFFECT", reply
+                reason = ("cause", "focused_element_changed") if case == "sibling" else ("helper_code", "focus_owner_changed")
+                assert details.get(reason[0]) == reason[1], reply
+            progress = details["input_progress"]
+            assert (progress["delivered"], progress["total"], progress["released"]) == (1, 3, True), reply
+            assert details["input_timing"]["actual_ms"] == 0, reply
+            input_events = [row for row in observed_values(case, "a") if row["kind"].startswith("key_")]
+            assert [row["kind"] for row in input_events] == ["key_down", "key_up"], input_events
             print(f"PASS {case}: {error['code']}, {len(input_events)} key events at target", flush=True)
+
+        def denied_budget(case, text, interval, timeout_ms, *, at_first_ack=False, **options):
+            prepare(case, **options)
+            reply = mcp.tool("act", request_id=case, target=observe(),
+                             action=action(text, "unicode", interval), timeout_ms=timeout_ms)
+            assert not any(row["kind"].startswith("key_") for row in observed_values(case, "")), reply
+            error = reply["error"]
+            details = error["details"]
+            assert error["code"] == "DRIVER.TIMEOUT" and reply["effect"] == "not_applied", reply
+            assert details["phase"] == "before_dispatch" and details["dispatch_started"] is False, reply
+            assert details["required_ms"] > details["remaining_ms"], reply
+            assert details["input_timing"]["actual_ms"] is None, reply
+            if at_first_ack:
+                progress = details["input_progress"]
+                assert (progress["delivered"], progress["total"], progress["released"]) == (0, len(text), True), reply
+            print(f"PASS {case}: {details['remaining_ms']} ms left, {details['required_ms']} ms required, zero keys", flush=True)
+
+        def delayed_text(case, text, interval, timeout_ms, **options):
+            keysym = 0x01000000 | ord(text[-1])
+            assert all(keysym not in symbols for symbols in original_keymap.values()), original_keymap
+            prepare(case, queue_delay_ms=150, **options)
+            reply = mcp.tool("act", request_id=case, target=observe(),
+                             action=action(text, "unicode", interval), timeout_ms=timeout_ms)
+            assert reply["effect"] == "applied", reply
+            timing = reply["data"]["backend_result"]["input_timing"]
+            events = observed_values(case, text)
+            held, gaps = measure(events, text)
+            resumed = next(row["monotonic_ns"] for row in events if row["kind"] == "x_queue_resumed")
+            assert strokes(events)[-2]["monotonic_ns"] > resumed, events
+            assert timing["strokes"] == len(text) and timing["planned_ms"] == interval * (len(text) - 1), reply
+            if gaps:
+                assert gaps[0] >= 125 and abs(timing["actual_ms"] - gaps[0]) <= 15, (timing, gaps)
+                assert timing["late_strokes"] == 1, reply
+            else:
+                assert timing["actual_ms"] == timing["late_strokes"] == 0, reply
+            emit(checks, "sample", case=case, gaps_ms=gaps, holds_ms=held, timing=timing)
+            print(f"PASS {case}: delayed GTK confirmation, complete text and restored temporary key", flush=True)
 
         failures = []
 
-        def check(case, test, *args):
+        def check(case, test, *args, **options):
             try:
-                test(case, *args)
+                test(case, *args, **options)
             except (AssertionError, KeyError, RuntimeError) as error:
                 failures.append(case)
                 emit(checks, "failure", case=case, error=str(error))
@@ -283,10 +316,19 @@ def run(aad, helper, out, group):
                     check(f"fixed-{mode}-{interval}-{index + 1}", normal, text, mode, interval, via)
         check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
         check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
-        for case in ("sibling", "other-window", "cancel", "saved-cancel", "budget"):
+        for case in ("sibling", "other-window", "cancel", "saved-cancel"):
             check(case, interrupted)
             if case in {"cancel", "saved-cancel"}:
                 check(f"{case}-recovered", normal, "a汉b", "unicode", 50)
+        check("budget", denied_budget, "a汉b", 750, 700)
+        # Leave enough request time to launch, then vary the time left at the
+        # helper's first handshake independently of the AT-SPI startup cost.
+        check("budget-after-startup", denied_budget, "a汉b", 750, 2800,
+              at_first_ack=True, helper_start_remaining_ms=1500)
+        check("budget-intermediate-barrier", denied_budget, "a汉", 50, 1350,
+              at_first_ack=True, helper_start_remaining_ms=410, queue_delay_ms=150)
+        check("delayed-intermediate-key", delayed_text, "a汉", 50, 1350, helper_start_remaining_ms=710)
+        check("delayed-final-key", delayed_text, "汉", 150, 1500, pause_before_first_stroke=True)
         assert not failures, failures
 
 
