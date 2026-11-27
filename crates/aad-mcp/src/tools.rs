@@ -7,8 +7,9 @@
 //! by name, which re-find every element as they run.
 
 use aad_core::AutomationError;
+use aad_runtime::inputs::{self, Surface};
 use aad_runtime::Provider;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 /// One callable tool.
@@ -692,7 +693,7 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         })
         .unwrap_or_default();
 
-    Ok(json!({
+    let mut answer = json!({
         "kind": "WorkflowDescription",
         "name": name,
         "planDigest": aad_runtime::plan_digest(&descriptor),
@@ -707,7 +708,9 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         // Stated up front so an agent learns the limit from a read-only call
         // rather than from a refused run.
         "runnable": !uses_scripts(raw),
-    }))
+    });
+    inputs::describe(raw, Surface::Mcp).add_to_description(&mut answer, Surface::Mcp);
+    Ok(answer)
 }
 
 /// Fold the executed steps back into the actions they came from.
@@ -1340,6 +1343,24 @@ fn execute_compiled(
             "effect": error.effect,
             "stepId": error.location.step_id,
         });
+        if matches!(error.code.as_str(), "INPUT.MISSING" | "STEP.INVALID") {
+            let details: Map<String, Value> = [
+                "missing",
+                "input",
+                "inputs_template",
+                "inputs_json",
+                "upload_inputs",
+            ]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), error.details.get(key)?.clone())))
+            .collect();
+            if !details.is_empty() {
+                payload["error"]["details"] = Value::Object(details);
+            }
+            if let Some(hint) = inputs::error_hint(Surface::Mcp, error) {
+                payload["error"]["hint"] = json!(hint);
+            }
+        }
         if typed {
             let last = progress
                 .iter()
@@ -2212,6 +2233,8 @@ pub(crate) mod tests {
             described["inputs"]["who"].is_object(),
             "declared inputs are reported"
         );
+        assert_eq!(described["inputs_template"], json!({"who":"<string>"}));
+        assert_eq!(described["inputs_json"], r#"{"who":"<string>"}"#);
         assert!(described["outputs"]["greeting"].is_object());
         assert!(described["runnable"].as_bool().unwrap());
         assert!(
@@ -2221,6 +2244,61 @@ pub(crate) mod tests {
                 .starts_with("sha256:"),
             "the digest identifies exactly what was inspected"
         );
+    }
+
+    #[test]
+    fn workflow_input_errors_return_the_same_upload_template_as_description() {
+        let store = ScratchStore::new("attachment-input");
+        let step = serde_json::from_value(json!({
+            "id":"rec1", "app":{"provider":"browser.cdp"}, "locator":{"name":"Attachments"},
+            "action":{"type":"upload"}, "input":{"name":"rec1_files"}
+        }))
+        .unwrap();
+        let mut workflow = aad_control::steps::workflow("attachment", &[step]).unwrap();
+        workflow["inputs"]["secret"] =
+            json!({"schema":{"type":"string"},"sensitive":true,"default":"stored secret"});
+        store.save("attachment", workflow);
+
+        let described = describe_workflow(&json!({"name":"attachment"})).unwrap();
+        assert_eq!(
+            described["inputs"]["rec1_files"]["schema"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(described["inputs_template"]["secret"], "<secret>");
+        assert!(described["upload_hint"]
+            .as_str()
+            .unwrap()
+            .contains("control_capabilities.upload_dirs"));
+        let session = stub_session();
+        let upload_template = json!({"rec1_files":["/absolute/path/to/file"]});
+        for (supplied, code) in [
+            (json!({}), "INPUT.MISSING"),
+            (
+                json!({"rec1_files":"wrong shape","secret":"supplied secret"}),
+                "STEP.INVALID",
+            ),
+        ] {
+            let result =
+                run_workflow(&session, &json!({"name":"attachment","inputs":supplied})).unwrap();
+            let error = &result["error"];
+            assert_eq!(result["status"], "failed");
+            assert_eq!(error["code"], code);
+            let details = error["details"].as_object().unwrap();
+            assert_eq!(details.len(), 4);
+            assert_eq!(details["upload_inputs"], json!(["rec1_files"]));
+            assert_eq!(details["inputs_template"], upload_template);
+            assert_eq!(details["inputs_json"], upload_template.to_string());
+            if code == "INPUT.MISSING" {
+                assert_eq!(details["missing"], json!(["rec1_files"]));
+            } else {
+                assert_eq!(details["input"], "rec1_files");
+            }
+            let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains("server operator"));
+            assert!(hint.contains("control_capabilities.upload_dirs"));
+            assert!(!error.to_string().contains("stored secret"));
+            assert!(!error.to_string().contains("supplied secret"));
+        }
     }
 
     #[test]
