@@ -20,7 +20,7 @@ pub struct ExpectedFile {
     pub sha256: Option<String>,
 }
 
-/// The URL is kept inside export verification, where the comparison is exact.
+/// A URL that was unique among the links checked in the clicked document.
 #[derive(Deserialize)]
 pub struct DownloadSource {
     href: String,
