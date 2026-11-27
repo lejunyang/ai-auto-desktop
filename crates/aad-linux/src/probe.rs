@@ -47,6 +47,18 @@ pub fn run() -> Vec<Check> {
 }
 
 fn sanitized(command: &Path, args: &[&str], inherited: &[&str]) -> CommandOutcome {
+    match query_output(command, args, inherited) {
+        Ok(bytes) if bytes.len() <= 64 * 1024 => CommandOutcome::Ok,
+        Ok(_) => CommandOutcome::Nonzero,
+        Err(outcome) => outcome,
+    }
+}
+
+fn query_output(
+    command: &Path,
+    args: &[&str],
+    inherited: &[&str],
+) -> Result<Vec<u8>, CommandOutcome> {
     let mut command = Command::new(command);
     command
         .args(args)
@@ -64,23 +76,31 @@ fn sanitized(command: &Path, args: &[&str], inherited: &[&str]) -> CommandOutcom
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(_) => return CommandOutcome::Error,
+        Err(_) => return Err(CommandOutcome::Error),
     };
-    let stdout = child.stdout.take().expect("probe stdout is piped");
+    let mut stdout = child.stdout.take().expect("probe stdout is piped");
     let reader = std::thread::spawn(move || {
         let mut output = Vec::new();
-        let _ = stdout.take(64 * 1024 + 1).read_to_end(&mut output);
-        output
+        stdout
+            .by_ref()
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut output)?;
+        // xdpyinfo can list many visuals after its short extension list.
+        std::io::copy(&mut stdout, &mut std::io::sink())?;
+        std::io::Result::Ok(output)
     });
     let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = reader.join().unwrap_or_default();
-                return if status.success() && !output.is_empty() && output.len() <= 64 * 1024 {
-                    CommandOutcome::Ok
+                let output = reader
+                    .join()
+                    .map_err(|_| CommandOutcome::Error)?
+                    .map_err(|_| CommandOutcome::Error)?;
+                return if status.success() && !output.is_empty() {
+                    Ok(output)
                 } else {
-                    CommandOutcome::Nonzero
+                    Err(CommandOutcome::Nonzero)
                 };
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
@@ -88,12 +108,12 @@ fn sanitized(command: &Path, args: &[&str], inherited: &[&str]) -> CommandOutcom
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return CommandOutcome::Timeout;
+                return Err(CommandOutcome::Timeout);
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = reader.join();
-                return CommandOutcome::Error;
+                return Err(CommandOutcome::Error);
             }
         }
     }
@@ -144,6 +164,26 @@ fn atspi() -> Check {
     )
 }
 
+/// Inspect the extension list only. A missing or incomplete list is inconclusive.
+fn xtest_listed(output: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(output);
+    let mut lines = text.lines();
+    let count: usize = lines
+        .find_map(|line| line.strip_prefix("number of extensions:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    let mut found = false;
+    for _ in 0..count {
+        let line = lines.next()?;
+        if !line.starts_with(char::is_whitespace) || line.trim().is_empty() {
+            return None;
+        }
+        found |= line.trim() == "XTEST";
+    }
+    Some(found)
+}
+
 fn x11() -> Check {
     let display = std::env::var_os("DISPLAY").is_some();
     let xprop = fixed_command("xprop");
@@ -156,7 +196,22 @@ fn x11() -> Check {
     } else {
         CommandOutcome::NotRun
     };
+    let xtest = if outcome == CommandOutcome::Ok {
+        fixed_command("xdpyinfo")
+            .and_then(|cmd| query_output(&cmd, &[], &["DISPLAY", "XAUTHORITY"]).ok())
+            .and_then(|output| xtest_listed(&output))
+    } else {
+        None
+    };
     let (state, summary) = match outcome {
+        CommandOutcome::Ok if xtest == Some(false) => (
+            State::Degraded,
+            "The X11 display is reachable but lacks XTEST; native X11 input is unavailable.",
+        ),
+        CommandOutcome::Ok if xtest.is_none() => (
+            State::Degraded,
+            "The X11 display is reachable; XTEST availability could not be confirmed.",
+        ),
         CommandOutcome::Ok => (
             State::Available,
             "The advertised X11 display answered a bounded metadata query.",
@@ -181,7 +236,7 @@ fn x11() -> Check {
         "linux.x11",
         state,
         summary,
-        json!({"display_advertised": display, "xprop_found": xprop.is_some(), "query": outcome.as_str()}),
+        json!({"display_advertised": display, "xprop_found": xprop.is_some(), "query": outcome.as_str(), "xtest": xtest}),
     )
 }
 
@@ -340,4 +395,23 @@ fn fixed_library(name: &str) -> bool {
                             .any(|child| child.file_name().to_string_lossy().starts_with(&prefix))
                     }))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xtest_listed;
+
+    #[test]
+    fn checks_the_complete_extension_list_for_an_exact_name() {
+        assert_eq!(
+            xtest_listed(b"number of extensions: 2\n    GLX\n    XTEST\n"),
+            Some(true)
+        );
+        assert_eq!(
+            xtest_listed(b"number of extensions: 1\n    XTEST-OTHER\n"),
+            Some(false)
+        );
+        assert_eq!(xtest_listed(b"number of extensions: 2\n    GLX\n"), None);
+        assert_eq!(xtest_listed(b"XTEST extension version 2.2"), None);
+    }
 }

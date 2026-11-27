@@ -71,7 +71,7 @@ macOS 报告 3 项检查：`macos.accessibility`、`macos.screen_capture`、`scr
 Linux 报告 7 项检查：`linux.at_spi`、`linux.x11`、`linux.wayland`、`linux.remote_desktop_portal`、`linux.libei`、`linux.uinput`、`script.sandbox`。
 
 - `linux.at_spi`：通过 `gdbus` 调用只读 `org.a11y.Bus.GetAddress`；同时记录 AT-SPI 地址、session bus、libatspi 与查询工具是否可见，但不读取 accessibility tree。
-- `linux.x11`：记录 DISPLAY、libX11、`xprop`，并通过读取根窗口单个属性做有界元数据查询；不执行 XTEST 或输入注入。
+- `linux.x11`：记录 DISPLAY、libX11、`xprop`，并通过读取根窗口单个属性做有界元数据查询；显示可达后用 `xdpyinfo` 查询扩展清单。证据 `xtest` 为 true / false，无法判断时为 null。显示可达但 XTEST 缺失或无法确认时报告 degraded，说明中区分这两种情况。全程不注入输入。
 - `linux.wayland`：只检查 WAYLAND_DISPLAY 与对应 socket 元数据，不连接 compositor。
 - `linux.remote_desktop_portal`：只读取 `org.freedesktop.portal.RemoteDesktop` 的 `version` 属性，不调用 `CreateSession`、`SelectDevices` 或 `Start`，因此不证明用户会授权或 compositor 会提供 EIS。
 - `linux.libei`：检查 libei/liboeffis 和已知诊断命令是否可发现，不建立连接。
