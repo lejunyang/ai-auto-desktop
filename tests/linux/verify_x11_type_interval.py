@@ -11,7 +11,7 @@ import sys
 import tempfile
 import traceback
 
-from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, read_rows, stop, until
+from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, install_helper_proxy, read_rows, stop, until
 
 TARGET = "Target entry"
 SIBLING = "Sibling entry"
@@ -64,6 +64,8 @@ def run(aad, helper, out, group):
                     "GTK_A11Y", "GTK_MODULES", "QT_IM_MODULE", "XMODIFIERS", "AAD_CDP_PORT"):
             os.environ.pop(key, None)
         state = root / "case.json"
+        if group == "fixed":
+            os.environ["AAD_LINUX_XTEST_HELPER"] = install_helper_proxy(state, helper)
         logs = {role: root / f"gtk-{role}.ndjson" for role in ("owner", "sink")}
         checks = stack.enter_context((out / "checks.ndjson").open("w"))
         rpc = stack.enter_context((out / "mcp.ndjson").open("w"))
@@ -224,8 +226,13 @@ def run(aad, helper, out, group):
 
         def interrupted(case):
             text = "a汉b"
+            budgets = {"budget": 700, "budget-boundary": 2400}
             options = {"switch": "sibling" if case == "sibling" else "sink",
                        "sink_xid": windows["sink"]["xid"]} if case in {"sibling", "other-window"} else {}
+            if case == "budget-boundary":
+                # Let Rust start the helper within budget, then spend enough
+                # time in helper startup for the complete plan to stop fitting.
+                options["helper_start_delay_ms"] = 600
             prepare(case, **options)
             spec = action(text, "unicode", 750)
             if case == "saved-cancel":
@@ -233,7 +240,7 @@ def run(aad, helper, out, group):
                 pending = mcp.send("tools/call", dict(name="run_workflow", arguments=dict(name=case)))
             else:
                 pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
-                                   action=spec, timeout_ms=700 if case == "budget" else 5000)
+                                   action=spec, timeout_ms=budgets.get(case, 5000))
             if case in {"cancel", "saved-cancel"}:
                 until(lambda: any(row["kind"] == "key_up" for row in rows("owner", case)), "first release")
                 assert x11.keyboard_mapping() != original_keymap
@@ -246,9 +253,15 @@ def run(aad, helper, out, group):
             error = reply["error"]
             effect = reply.get("effect", error.get("effect"))
             details = error["details"]
-            if case == "budget":
+            if case in budgets:
                 assert effect == "not_applied" and error["code"] == "DRIVER.TIMEOUT", reply
-                assert details["required_ms"] == 1750 and details["remaining_ms"] < 700, reply
+                assert details["phase"] == "before_dispatch" and details["dispatch_started"] is False, reply
+                assert details["required_ms"] > details["remaining_ms"], reply
+                if case == "budget-boundary":
+                    assert details["required_ms"] == 2025, reply
+                    progress = details["input_progress"]
+                    assert (progress["delivered"], progress["total"], progress["released"]) == (0, 3, True), reply
+                    assert details["input_timing"]["actual_ms"] is None, reply
                 expected = ""
             else:
                 assert effect == "unknown", reply
@@ -265,6 +278,23 @@ def run(aad, helper, out, group):
             input_events = [row for row in observed_values(case, expected) if row["kind"].startswith("key_")]
             assert [row["kind"] for row in input_events] == (["key_down", "key_up"] if expected else []), input_events
             print(f"PASS {case}: {error['code']}, {len(input_events)} key events at target", flush=True)
+
+        def delayed_final_key(case):
+            text = "汉"
+            keysym = 0x01000000 | ord(text)
+            assert all(keysym not in symbols for symbols in original_keymap.values()), original_keymap
+            prepare(case, queue_delay_ms=150, pause_before_first_stroke=True)
+            reply = mcp.tool("act", request_id=case, target=observe(),
+                             action=action(text, "unicode", 150), timeout_ms=1400)
+            assert reply["effect"] == "applied", reply
+            timing = reply["data"]["backend_result"]["input_timing"]
+            assert timing == dict(schedule="fixed_interval_v1", interval_ms=150,
+                                  strokes=1, planned_ms=0, actual_ms=0, late_strokes=0), reply
+            events = observed_values(case, text)
+            resumed = next(row["monotonic_ns"] for row in events if row["kind"] == "x_queue_resumed")
+            assert all(row["monotonic_ns"] > resumed for row in strokes(events)), events
+            measure(events, text)
+            print(f"PASS {case}: delayed GTK confirmation and restored temporary key", flush=True)
 
         failures = []
 
@@ -283,10 +313,11 @@ def run(aad, helper, out, group):
                     check(f"fixed-{mode}-{interval}-{index + 1}", normal, text, mode, interval, via)
         check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
         check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
-        for case in ("sibling", "other-window", "cancel", "saved-cancel", "budget"):
+        for case in ("sibling", "other-window", "cancel", "saved-cancel", "budget", "budget-boundary"):
             check(case, interrupted)
             if case in {"cancel", "saved-cancel"}:
                 check(f"{case}-recovered", normal, "a汉b", "unicode", 50)
+        check("delayed-final-key", delayed_final_key)
         assert not failures, failures
 
 

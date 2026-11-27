@@ -263,6 +263,8 @@ def helper_proxy(state_file, helper, args):
     """Switch focus at a native preflight or first element proof."""
     current = json.loads(state_file.read_text())
     case = current["case"]
+    if args[0] == "type-text" and "helper_start_delay_ms" in current:
+        time.sleep(current["helper_start_delay_ms"] / 1000)
     if case == "first_stroke_cross_window" and args[0] == "focus-info":
         x = X11()
         assert x.focused() == current["owner_xid"]
@@ -301,6 +303,16 @@ def helper_proxy(state_file, helper, args):
         return child.wait()
 
 
+def install_helper_proxy(state_file, helper):
+    proxy = state_file.with_name("helper")
+    proxy_args = [sys.executable, str(Path(__file__).resolve()), "helper-proxy",
+                  str(state_file), helper]
+    proxy.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                     f"os.execv({sys.executable!r}, {proxy_args!r} + sys.argv[1:])\n")
+    proxy.chmod(0o700)
+    return str(proxy)
+
+
 def trial(aad, helper, out, baseline, scenario):
     with tempfile.TemporaryDirectory(prefix="aad-element-focus-") as scratch, ExitStack() as stack:
         root = Path(scratch)
@@ -322,13 +334,7 @@ def trial(aad, helper, out, baseline, scenario):
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                             str(Path(__file__).with_name("x11_text_ping_marker.c")),
                             "-ldl", "-o", str(root / "text-ping-marker.so")], check=True)
-        proxy = root / "helper"
-        proxy_args = [sys.executable, str(Path(__file__).resolve()), "helper-proxy",
-                      str(state_file), helper]
-        proxy.write_text(f"#!{sys.executable}\nimport os, sys\n"
-                         f"os.execv({sys.executable!r}, {proxy_args!r} + sys.argv[1:])\n")
-        proxy.chmod(0o700)
-        os.environ["AAD_LINUX_XTEST_HELPER"] = str(proxy)
+        os.environ["AAD_LINUX_XTEST_HELPER"] = install_helper_proxy(state_file, helper)
         log = stack.enter_context((out / "mcp.ndjson").open("w"))
         checkpoints = stack.enter_context((out / "checks.ndjson").open("w"))
         diagnostics = stack.enter_context((out / "diagnostics.log").open("w"))

@@ -400,8 +400,8 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 
 间隔为 1–2000 毫秒整数，适用于 X11 的 `keys` 和 `unicode`；省略时沿用默认派发。其他会话对显式间隔返回
 `CONTROL.ACTION_UNSUPPORTED`。每字的按下和抬起仍是同一笔原子派发。第一笔不等待；后续每笔在计划时刻到达后
-重新验证焦点控件。某笔明显迟到时，余下计划相应顺延，以免补发一串按键。派发前若没有足够时间执行整张计划并
-预留 250 毫秒清理，返回 `DRIVER.TIMEOUT`，不发按键。
+重新验证焦点控件。某笔明显迟到时，余下计划相应顺延，以免补发一串按键。首笔确认前会按剩余时间复核整张计划，
+为末笔焦点校验、窗口回执和键表恢复共预留 525 毫秒。余量不足时返回 `DRIVER.TIMEOUT`，发送零个按键。
 
 控制会话的 `data.backend_result.input_timing` 回报 `fixed_interval_v1`、字符数、计划耗时、首次至最后一次发出校验确认的
 实际耗时，以及迟到笔数。应用实收时间另由应用记录。输入中断时看错误里的 `input_progress` 和 `input_timing`；已写入的
