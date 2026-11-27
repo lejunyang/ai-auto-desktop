@@ -535,19 +535,24 @@ fn single_pty(pid: u32) -> Option<u64> {
     tty
 }
 
-fn foreground_job(pid: u32) -> Option<(u32, u64)> {
+fn tty_job(pid: u32) -> Option<(u32, u64, bool)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     let parent = fields.nth(1)?.parse().ok()?;
     let group: i32 = fields.next()?.parse().ok()?;
     let tty: u32 = fields.nth(1)?.parse().ok()?;
     let foreground: i32 = fields.next()?.parse().ok()?;
-    (tty != 0 && group > 0 && group == foreground).then_some((parent, u64::from(tty)))
+    Some((
+        parent,
+        u64::from(tty),
+        tty != 0 && group > 0 && group == foreground,
+    ))
 }
 
 #[derive(PartialEq)]
 struct Terminal {
     window: Window,
+    pid: u32,
     tty: u64,
 }
 
@@ -557,9 +562,11 @@ impl Terminal {
         if window <= 1 || window == side.root {
             return None;
         }
+        let pid = client_pid(side, window)?;
         Some(Self {
             window,
-            tty: single_pty(client_pid(side, window)?)?,
+            pid,
+            tty: single_pty(pid)?,
         })
     }
 
@@ -570,20 +577,38 @@ impl Terminal {
         let Some(mut pid) = client_pid(side, requestor) else {
             return false;
         };
-        // Walk foreground parents only. Crossing to a different tty requires
-        // its parent to own the nested master (e.g. a terminal recorder).
+        // Device numbers can repeat in separate devpts instances. Require the
+        // terminal's process tree and mount namespace as well as its foreground job.
+        let mount_namespace = |p| std::fs::read_link(format!("/proc/{p}/ns/mnt"));
+        let (Ok(reader_ns), Ok(owner_ns)) = (mount_namespace(pid), mount_namespace(self.pid))
+        else {
+            return false;
+        };
+        if reader_ns != owner_ns {
+            return false;
+        }
         let mut child_tty = None;
+        let mut on_terminal = false;
         for _ in 0..32 {
-            let Some((parent, tty)) = foreground_job(pid) else {
+            let Some((parent, tty, foreground)) = tty_job(pid) else {
                 break;
             };
-            if child_tty.is_some_and(|child| child != tty && single_pty(pid) != Some(child)) {
+            if !on_terminal {
+                // Crossing a nested tty requires its parent to own its master.
+                if !foreground
+                    || child_tty.is_some_and(|child| child != tty && single_pty(pid) != Some(child))
+                {
+                    break;
+                }
+                on_terminal = tty == self.tty;
+                child_tty = Some(tty);
+            }
+            if parent == self.pid {
+                return on_terminal;
+            }
+            if parent <= 1 {
                 break;
             }
-            if tty == self.tty {
-                return true;
-            }
-            child_tty = Some(tty);
             pid = parent;
         }
         false
