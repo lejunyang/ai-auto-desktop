@@ -1250,6 +1250,7 @@ pub(crate) fn session_providers(
 pub(crate) fn run_workflow(
     session: &Arc<aad_control::Session>,
     arguments: &Value,
+    cancel: &aad_runtime::CancellationToken,
 ) -> Result<Value, String> {
     check_run_arguments(arguments, false)?;
     let (name, descriptor) = compiled_workflow(arguments)?;
@@ -1258,7 +1259,10 @@ pub(crate) fn run_workflow(
         session,
         descriptor,
         arguments,
-        aad_runtime::RunOptions::default(),
+        aad_runtime::RunOptions {
+            cancel: cancel.shared_flag(),
+            ..Default::default()
+        },
     )
 }
 
@@ -1396,6 +1400,7 @@ pub(crate) fn brief(error: &AutomationError) -> Value {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use aad_runtime::CancellationToken;
 
     #[test]
     fn writing_to_a_file_is_not_offered_over_mcp() {
@@ -2306,6 +2311,7 @@ pub(crate) mod tests {
         let result = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": {"who": "agent"}}),
+            &CancellationToken::new(),
         )
         .expect("run");
 
@@ -2336,8 +2342,12 @@ pub(crate) mod tests {
         workflow["outputs"] = json!({});
         store.save("recorded", workflow);
 
-        let result =
-            run_workflow(&stub_session(), &json!({"name": "recorded"})).expect("the run completes");
+        let result = run_workflow(
+            &stub_session(),
+            &json!({"name": "recorded"}),
+            &CancellationToken::new(),
+        )
+        .expect("the run completes");
 
         assert_eq!(
             result["status"],
@@ -2390,6 +2400,7 @@ pub(crate) mod tests {
         let ran = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": {"who": "a"}}),
+            &CancellationToken::new(),
         )
         .expect("run");
 
@@ -2415,8 +2426,12 @@ pub(crate) mod tests {
         workflow["outputs"] = json!({});
         store.save("dangerous", workflow);
 
-        let error = run_workflow(&stub_session(), &json!({"name": "dangerous"}))
-            .expect_err("must be refused");
+        let error = run_workflow(
+            &stub_session(),
+            &json!({"name": "dangerous"}),
+            &CancellationToken::new(),
+        )
+        .expect_err("must be refused");
         let payload: Value = serde_json::from_str(&error).expect("structured error");
 
         assert_eq!(payload["code"], json!("MCP.SCRIPTS_REFUSED"));
@@ -2466,7 +2481,11 @@ pub(crate) mod tests {
 
         // Either the compiler refuses it or the run fails; both must name the
         // problem rather than returning a bare failure.
-        match run_workflow(&stub_session(), &json!({"name": "broken"})) {
+        match run_workflow(
+            &stub_session(),
+            &json!({"name": "broken"}),
+            &CancellationToken::new(),
+        ) {
             Ok(result) => {
                 assert_ne!(result["status"], json!("succeeded"));
                 let error = &result["error"];
@@ -2491,6 +2510,7 @@ pub(crate) mod tests {
         let error = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": "who=agent"}),
+            &CancellationToken::new(),
         )
         .expect_err("must be refused");
         let payload: Value = serde_json::from_str(&error).unwrap();

@@ -122,6 +122,16 @@ def run(aad, helper, out, group):
         def mcp_call(tool, **arguments):
             return mcp.recv(mcp.send("tools/call", dict(name=tool, arguments=arguments)))
 
+        def typing_step(spec):
+            return dict(id="type", app=dict(provider=PROVIDER, title=OWNER_APP),
+                        locator=dict(name=TARGET), action=spec)
+
+        def save_typing(name, spec):
+            saved = mcp_call("save_workflow", name=name, steps=[typing_step(spec)])
+            assert "path" in saved, saved
+            workflow = Path(saved["path"]).read_text()
+            assert "input_timing" in workflow and "observation_id" not in workflow, workflow
+
         def observe():
             reply = mcp.tool("observe", resource_id=resource, view={"mode": "nodes"})
             return next(node["target"] for node in reply["data"]["nodes"] if node.get("name") == TARGET)
@@ -177,15 +187,11 @@ def run(aad, helper, out, group):
             elif via == "control":
                 backend = control_act(spec, case)
             elif via in {"steps", "saved"}:
-                step = dict(id="type", app=dict(provider=PROVIDER, title=OWNER_APP),
-                            locator=dict(name=TARGET), action=spec)
                 if via == "saved":
-                    saved = mcp_call("save_workflow", name="interval-test", steps=[step])
-                    workflow = Path(saved["path"]).read_text()
-                    assert "input_timing" in workflow and "observation_id" not in workflow, workflow
+                    save_typing("interval-test", spec)
                     result = mcp_call("run_workflow", name="interval-test")
                 else:
-                    result = mcp_call("run_steps", steps=[step])
+                    result = mcp_call("run_steps", steps=[typing_step(spec)])
                 assert result["status"] == "succeeded", result
                 backend = None
             else:
@@ -222,24 +228,35 @@ def run(aad, helper, out, group):
             options = {"switch": "sibling" if case == "sibling" else "sink",
                        "sink_xid": windows["sink"]["xid"]} if case in {"sibling", "other-window"} else {}
             prepare(case, **options)
-            pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
-                               action=action(text, "unicode", 750), timeout_ms=700 if case == "budget" else 5000)
-            if case == "cancel":
+            spec = action(text, "unicode", 750)
+            if case == "saved-cancel":
+                save_typing(case, spec)
+                pending = mcp.send("tools/call", dict(name="run_workflow", arguments=dict(name=case)))
+            else:
+                pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
+                                   action=spec, timeout_ms=700 if case == "budget" else 5000)
+            if case in {"cancel", "saved-cancel"}:
                 until(lambda: any(row["kind"] == "key_up" for row in rows("owner", case)), "first release")
                 assert x11.keyboard_mapping() != original_keymap
                 mcp.send("notifications/cancelled", {"requestId": pending}, notification=True)
             reply = mcp.recv(pending)
-            details = reply["error"]["details"]
+            if case == "saved-cancel":
+                assert reply["status"] == "unknown_effect", reply
+                reply = next(step for step in reply["steps"] if step["id"] == "type")
+                assert reply["status"] == "failed", reply
+            error = reply["error"]
+            effect = reply.get("effect", error.get("effect"))
+            details = error["details"]
             if case == "budget":
-                assert reply["effect"] == "not_applied" and reply["error"]["code"] == "DRIVER.TIMEOUT", reply
+                assert effect == "not_applied" and error["code"] == "DRIVER.TIMEOUT", reply
                 assert details["required_ms"] == 1750 and details["remaining_ms"] < 700, reply
                 expected = ""
             else:
-                assert reply["effect"] == "unknown", reply
-                if case == "cancel":
-                    assert reply["error"]["code"] == "DRIVER.CANCELLED", reply
+                assert effect == "unknown", reply
+                if case in {"cancel", "saved-cancel"}:
+                    assert error["code"] == "DRIVER.CANCELLED", reply
                 else:
-                    assert reply["error"]["code"] == "DRIVER.UNKNOWN_EFFECT", reply
+                    assert error["code"] == "DRIVER.UNKNOWN_EFFECT", reply
                     reason = ("cause", "focused_element_changed") if case == "sibling" else ("helper_code", "focus_owner_changed")
                     assert details.get(reason[0]) == reason[1], reply
                 progress = details["input_progress"]
@@ -248,7 +265,7 @@ def run(aad, helper, out, group):
                 expected = "a"
             input_events = [row for row in observed_values(case, expected) if row["kind"].startswith("key_")]
             assert [row["kind"] for row in input_events] == (["key_down", "key_up"] if expected else []), input_events
-            print(f"PASS {case}: {reply['error']['code']}, {len(input_events)} key events at target", flush=True)
+            print(f"PASS {case}: {error['code']}, {len(input_events)} key events at target", flush=True)
 
         failures = []
 
@@ -267,10 +284,10 @@ def run(aad, helper, out, group):
                     check(f"fixed-{mode}-{interval}-{index + 1}", normal, text, mode, interval, via)
         check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
         check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
-        for case in ("sibling", "other-window", "cancel", "budget"):
+        for case in ("sibling", "other-window", "cancel", "saved-cancel", "budget"):
             check(case, interrupted)
-            if case == "cancel":
-                check("recovered", normal, "a汉b", "unicode", 50)
+            if case in {"cancel", "saved-cancel"}:
+                check(f"{case}-recovered", normal, "a汉b", "unicode", 50)
         assert not failures, failures
 
 
