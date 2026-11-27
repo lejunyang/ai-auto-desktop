@@ -456,7 +456,15 @@
     act: args => {
       const found=check(args); if(found.error) return found;
       const el=found.el;
-      if(args.action==='click') { el.click(); return {submitted:true,native_operation:'HTMLElement.click',trusted_event:false}; }
+      if(args.action==='click') {
+        const result={submitted:true,native_operation:'HTMLElement.click',trusted_event:false};
+        if(el instanceof HTMLAnchorElement && el.getAttribute('href')?.trim() &&
+           ['http:','https:','blob:'].includes(el.protocol)) {
+          result.download_source={href:el.href,download_attribute:el.hasAttribute('download')};
+        }
+        el.click();
+        return result;
+      }
       if(args.action==='fill') {
         if(el.isContentEditable) el.textContent=args.value;
         else {

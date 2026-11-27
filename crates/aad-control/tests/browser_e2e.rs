@@ -3649,7 +3649,12 @@ fn downloads_land_in_the_session_directory_and_are_listed() {
     assert_eq!(before["downloads"], json!([]));
     let observed = observe(&session, &main);
     let link = find(&session, &observed, "link", "Get report");
-    assert!(act(&session, link, Action::click()).error.is_none());
+    let clicked = act(&session, link, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    assert_eq!(
+        clicked.data.unwrap()["backend_result"]["download_source"],
+        json!({"href":format!("{}download", fixture.url),"download_attribute":false})
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     let item = loop {
         let listed = backend.downloads(Duration::from_secs(5)).unwrap();
@@ -3932,7 +3937,11 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
     let observed = observe(&session, main);
     assert_eq!(status(&observed), "key:true");
     let target = find(&session, &observed, "button", "Save");
-    assert!(act(&session, target, Action::click()).error.is_none());
+    let clicked = act(&session, target, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    assert!(clicked.data.unwrap()["backend_result"]
+        .get("download_source")
+        .is_none());
     let observed = observe(&session, main);
     assert_eq!(status(&observed), "clicked:false");
     // Choices: a list box by label or value, a checkbox both ways, a radio only on.
