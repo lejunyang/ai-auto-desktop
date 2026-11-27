@@ -35,17 +35,11 @@ pub(super) struct Request<'a> {
 }
 
 pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
-// Keep the helper's 250 ms text event barrier available after the final
-// ACK, with time for the native proof and key burst before the barrier starts.
-const FINAL_STROKE_RESERVE: Duration = Duration::from_millis(260);
-// The final offset is when Rust starts the last element proof.
-const FINAL_PROOF_ALLOWANCE: Duration = Duration::from_millis(15);
 const ACK_JITTER: Duration = Duration::from_millis(5);
 
 pub(super) struct FixedInterval {
     interval: Duration,
     strokes: usize,
-    deadline: Instant,
     first_ack: Option<Instant>,
     last_ack: Option<Instant>,
     delay: Duration,
@@ -53,11 +47,10 @@ pub(super) struct FixedInterval {
 }
 
 impl FixedInterval {
-    pub(super) fn new(interval: Duration, strokes: usize, deadline: Instant) -> Self {
+    pub(super) fn new(interval: Duration, strokes: usize) -> Self {
         Self {
             interval,
             strokes,
-            deadline,
             first_ack: None,
             last_ack: None,
             delay: Duration::ZERO,
@@ -86,27 +79,20 @@ impl FixedInterval {
         self.last_ack = Some(now);
     }
 
-    pub(super) fn completion_deadline(&self) -> Instant {
-        self.deadline - RELEASE_RESERVE
-    }
-
-    fn ack_deadline(&self) -> Instant {
-        self.completion_deadline() - FINAL_STROKE_RESERVE
-    }
-
-    pub(super) fn check_budget(&self, now: Instant) -> Result<(), AutomationError> {
-        let required = self.offset(self.strokes - 1)
-            + FINAL_PROOF_ALLOWANCE
-            + FINAL_STROKE_RESERVE
-            + RELEASE_RESERVE;
-        let remaining = self.deadline.saturating_duration_since(now);
+    pub(super) fn dispatch_deadline(
+        &self,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<Instant, AutomationError> {
+        let required = self.offset(self.strokes - 1) + RELEASE_RESERVE;
+        let remaining = deadline.saturating_duration_since(now);
         if required > remaining {
             return Err(super::super::timeout_error(false)
                 .with_detail("dispatch_started", json!(false))
                 .with_detail("required_ms", json!(required.as_millis()))
                 .with_detail("remaining_ms", json!(remaining.as_millis())));
         }
-        Ok(())
+        Ok(deadline - RELEASE_RESERVE)
     }
 
     pub(super) fn receipt(&self) -> Value {
@@ -333,16 +319,8 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
     let mut ready = false;
     let mut validation_pending = false;
     let mut phase = StreamPhase::Dispatch;
-    let ack_deadline = timing
-        .as_ref()
-        .map_or(deadline, |timing| timing.ack_deadline());
     let result = (|| loop {
-        let wait_deadline = if next > 0 && next < handshakes {
-            ack_deadline
-        } else {
-            deadline
-        };
-        check_wait(wait_deadline, token)?;
+        check_wait(deadline, token)?;
         let stdin = child.stdin.as_mut().expect("piped stdin");
         if !pending.is_empty() {
             let count = write_pipe(stdin, pending, "helper payload could not be written")?;
@@ -395,7 +373,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         if validation_pending && due.is_none_or(|due| Instant::now() >= due) {
             validation_pending = false;
             if timing.is_some() {
-                check_wait(wait_deadline, token)?;
+                check_wait(deadline, token)?;
             }
             match &validation {
                 Validation::Inline(validate) => {
@@ -432,12 +410,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             }
         }
         if ready {
-            check_wait(wait_deadline, token)?;
-            if let Some(timing) = timing.as_ref().filter(|_| next == 0) {
-                // Startup, temporary key mapping and the first AX proof have
-                // already spent part of the budget. No input has been sent.
-                timing.check_budget(Instant::now())?;
-            }
+            check_wait(deadline, token)?;
             let ack = format!("ack {nonce} {next}\n");
             let stdin = child.stdin.as_mut().expect("piped stdin");
             match write_pipe(stdin, ack.as_bytes(), "helper ACK could not be written")? {
@@ -520,7 +493,7 @@ mod tests {
     fn fixed_interval_uses_absolute_offsets_and_does_not_catch_up_after_a_late_ack() {
         let start = Instant::now();
         let interval = Duration::from_millis(50);
-        let mut timing = FixedInterval::new(interval, 4, start + Duration::from_secs(3));
+        let mut timing = FixedInterval::new(interval, 4);
         assert_eq!(timing.due(0), None);
         timing.record_ack(0, start);
         assert_eq!(timing.due(1), Some(start + interval));
@@ -537,22 +510,20 @@ mod tests {
     }
 
     #[test]
-    fn fixed_interval_budget_reserves_final_confirmation_and_cleanup() {
+    fn fixed_interval_budget_reserves_cleanup_before_dispatch() {
         let now = Instant::now();
-        let deadline = now + Duration::from_millis(675);
-        let timing = FixedInterval::new(Duration::from_millis(50), 4, deadline);
-        timing.check_budget(now).unwrap();
+        let timing = FixedInterval::new(Duration::from_millis(50), 4);
+        let deadline = now + Duration::from_millis(400);
         assert_eq!(
-            timing.ack_deadline(),
-            now + Duration::from_millis(150) + FINAL_PROOF_ALLOWANCE
+            timing.dispatch_deadline(deadline, now).unwrap(),
+            deadline - RELEASE_RESERVE
         );
-        assert_eq!(timing.completion_deadline(), deadline - RELEASE_RESERVE);
         let error = timing
-            .check_budget(now + Duration::from_millis(1))
+            .dispatch_deadline(deadline - Duration::from_millis(1), now)
             .unwrap_err();
         assert_eq!(error.effect, "not_applied");
-        assert_eq!(error.details["required_ms"], 675);
-        assert_eq!(error.details["remaining_ms"], 674);
+        assert_eq!(error.details["required_ms"], 400);
+        assert_eq!(error.details["remaining_ms"], 399);
         assert_eq!(error.details["dispatch_started"], false);
     }
 
@@ -592,8 +563,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
     fn fixed_interval_waits_before_validating_each_next_stroke() {
         let script = handshake();
         let interval = Duration::from_millis(25);
+        let mut timing = FixedInterval::new(interval, 4);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut timing = FixedInterval::new(interval, 4, deadline);
         let proofs = Mutex::new(Vec::new());
         let output = run(Request {
             path: &script.0,
@@ -603,7 +574,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             handshakes: 4,
             poll: Duration::from_millis(1),
             cleanup_grace: RELEASE_RESERVE,
-            deadline: timing.completion_deadline(),
+            deadline,
             token: None,
             validation: Validation::Inline(&|_| {
                 proofs.lock().unwrap().push(Instant::now());

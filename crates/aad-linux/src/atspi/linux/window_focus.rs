@@ -149,8 +149,7 @@ impl LinuxBackend {
             timing,
         } = request;
         let deadline = timing.as_ref().map_or(Ok(deadline), |timing| {
-            timing.check_budget(Instant::now())?;
-            Ok(timing.completion_deadline())
+            timing.dispatch_deadline(deadline, Instant::now())
         })?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         args.extend([

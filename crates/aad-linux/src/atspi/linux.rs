@@ -286,8 +286,8 @@ impl LinuxBackend {
                 .map_err(after_focus)?;
         }
         let strokes = text.chars().count();
-        let mut timing = interval
-            .map(|interval| anchored_helper::FixedInterval::new(interval, strokes, deadline));
+        let mut timing =
+            interval.map(|interval| anchored_helper::FixedInterval::new(interval, strokes));
         let input = self
             .run_anchored_keyboard(AnchoredKeyboard {
                 path: &path,
