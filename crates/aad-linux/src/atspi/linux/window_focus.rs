@@ -149,7 +149,7 @@ impl LinuxBackend {
             timing,
         } = request;
         let deadline = if let Some(timing) = &timing {
-            timing.check_budget(Instant::now())?;
+            timing.proof_budget(Instant::now())?;
             timing.dispatch_deadline()
         } else {
             deadline

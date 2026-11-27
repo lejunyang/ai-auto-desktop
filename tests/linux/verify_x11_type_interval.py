@@ -279,22 +279,29 @@ def run(aad, helper, out, group):
                 assert (progress["delivered"], progress["total"], progress["released"]) == (0, len(text), True), reply
             print(f"PASS {case}: {details['remaining_ms']} ms left, {details['required_ms']} ms required, zero keys", flush=True)
 
-        def delayed_text(case, text, interval, timeout_ms, **options):
+        def delayed_text(case, text, interval, timeout_ms, *, queue_delay_ms=150, queue_delay_strokes=1, **options):
             keysym = 0x01000000 | ord(text[-1])
             assert all(keysym not in symbols for symbols in original_keymap.values()), original_keymap
-            prepare(case, queue_delay_ms=150, **options)
+            prepare(case, queue_delay_ms=queue_delay_ms, queue_delay_strokes=queue_delay_strokes, **options)
             reply = mcp.tool("act", request_id=case, target=observe(),
                              action=action(text, "unicode", interval), timeout_ms=timeout_ms)
             assert reply["effect"] == "applied", reply
-            timing = reply["data"]["backend_result"]["input_timing"]
+            backend = reply["data"]["backend_result"]
+            progress = backend["backend_result"]["input"]["input_progress"]
+            assert (progress["delivered"], progress["total"], progress["released"]) == (len(text), len(text), True), reply
+            timing = backend["input_timing"]
             events = observed_values(case, text)
             held, gaps = measure(events, text)
-            resumed = next(row["monotonic_ns"] for row in events if row["kind"] == "x_queue_resumed")
-            assert strokes(events)[-2]["monotonic_ns"] > resumed, events
+            resumes = [row["monotonic_ns"] for row in events if row["kind"] == "x_queue_resumed"]
+            assert len(resumes) == queue_delay_strokes, events
+            presses = strokes(events)[::2]
+            following = presses[1:] if gaps else presses
+            assert all(row["monotonic_ns"] > resumed for row, resumed in zip(following, resumes)), events
             assert timing["strokes"] == len(text) and timing["planned_ms"] == interval * (len(text) - 1), reply
             if gaps:
-                assert gaps[0] >= 125 and abs(timing["actual_ms"] - gaps[0]) <= 15, (timing, gaps)
-                assert timing["late_strokes"] == 1, reply
+                assert all(gap >= queue_delay_ms - 25 for gap in gaps[:queue_delay_strokes]), gaps
+                assert abs(timing["actual_ms"] - sum(gaps)) <= 15, (timing, gaps)
+                assert timing["late_strokes"] == queue_delay_strokes, reply
             else:
                 assert timing["actual_ms"] == timing["late_strokes"] == 0, reply
             emit(checks, "sample", case=case, gaps_ms=gaps, holds_ms=held, timing=timing)
@@ -329,7 +336,11 @@ def run(aad, helper, out, group):
               at_first_ack=True, helper_start_remaining_ms=1500)
         check("budget-intermediate-barrier", denied_budget, "a汉", 50, 1350,
               at_first_ack=True, helper_start_remaining_ms=410, queue_delay_ms=150)
+        check("budget-two-intermediate-barriers", denied_budget, "ab汉", 50, 1650,
+              at_first_ack=True, helper_start_remaining_ms=710, queue_delay_ms=220, queue_delay_strokes=2)
         check("delayed-intermediate-key", delayed_text, "a汉", 50, 1350, helper_start_remaining_ms=710)
+        check("delayed-two-intermediate-keys", delayed_text, "ab汉", 50, 1900,
+              helper_start_remaining_ms=1050, queue_delay_ms=220, queue_delay_strokes=2)
         check("delayed-final-key", delayed_text, "汉", 150, 1500, pause_before_first_stroke=True)
         assert not failures, failures
 

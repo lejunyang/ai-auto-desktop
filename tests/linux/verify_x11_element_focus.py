@@ -87,7 +87,7 @@ def fixture(role, state_file):
     window.add(box)
     entries = {}
     switched = set()
-    delayed = set()
+    delayed = {}
     current_case = None
     trigger = state_file.with_suffix(".switch")
     pause_x_queue = state_file.with_suffix(".pause-x-queue")
@@ -99,7 +99,8 @@ def fixture(role, state_file):
         return current
 
     def delay_x_events(current, source):
-        delayed.add(current["case"])
+        case = current["case"]
+        delayed[case] = delayed.get(case, 0) + 1
         # Keep X events queued while the main loop can still answer AT-SPI.
         assert source.get_name().startswith("GDK X11 Event source")
         priority = source.get_priority()
@@ -126,7 +127,7 @@ def fixture(role, state_file):
         current = event("key_" + phase, target=tag, key=Gdk.keyval_name(ev.keyval),
                         keycode=ev.hardware_keycode, state=int(ev.state), x_time_ms=ev.time)
         if (owner and tag == "Target entry" and phase == "down" and current.get("queue_delay_ms")
-                and current["case"] not in delayed):
+                and delayed.get(current["case"], 0) < current.get("queue_delay_strokes", 1)):
             delay_x_events(current, GLib.main_current_source())
         if owner and tag == "Target entry" and phase == "up" and current.get("switch"):
             if current["case"] not in switched:

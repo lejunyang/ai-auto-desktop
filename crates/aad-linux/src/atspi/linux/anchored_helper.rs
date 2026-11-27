@@ -35,7 +35,8 @@ pub(super) struct Request<'a> {
 }
 
 pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
-const STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(50);
+const MIN_STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(10);
+const MAX_STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(50);
 // The helper's kTextEventWait (250 ms), plus its native check and XTest burst.
 const STROKE_COMPLETION_RESERVE: Duration = Duration::from_millis(260);
 const ACK_HANDOFF_RESERVE: Duration = Duration::from_millis(10);
@@ -89,38 +90,27 @@ impl FixedInterval {
         self.deadline - RELEASE_RESERVE
     }
 
-    fn minimum_gap(&self) -> Duration {
-        self.interval + ACK_HANDOFF_RESERVE
-    }
-
-    fn maximum_gap(&self) -> Duration {
+    fn gap_budget(&self, proof_timeout: Duration) -> Duration {
         // The previous confirmation can run during the interval. The next
         // element proof starts only after both the confirmation and the wait.
-        self.interval.max(STROKE_COMPLETION_RESERVE) + STROKE_PROOF_TIMEOUT + ACK_HANDOFF_RESERVE
+        self.interval.max(STROKE_COMPLETION_RESERVE) + proof_timeout + ACK_HANDOFF_RESERVE
     }
 
-    fn ack_deadline(&self, next: usize) -> Option<Instant> {
+    fn ack_deadline(&self, next: usize, proof_timeout: Duration) -> Option<Instant> {
         let last = self.last_ack?;
         (next < self.strokes).then(|| {
+            let gap = self.gap_budget(proof_timeout);
             let later_gaps = (self.strokes - next - 1) as u32;
-            let latest = self.dispatch_deadline()
-                - STROKE_COMPLETION_RESERVE
-                - self.minimum_gap() * later_gaps;
-            (last + self.maximum_gap()).min(latest)
+            let latest = self.dispatch_deadline() - STROKE_COMPLETION_RESERVE - gap * later_gaps;
+            (last + gap).min(latest)
         })
     }
 
-    pub(super) fn check_budget(&self, now: Instant) -> Result<(), AutomationError> {
+    pub(super) fn proof_budget(&self, now: Instant) -> Result<Duration, AutomationError> {
         let gaps = (self.strokes - 1) as u32;
-        // Allow one full confirmation and proof up front. Each subsequent
-        // ACK can use slack left by earlier strokes, keeping the rest of the
-        // schedule and the final confirmation reserved.
-        let between_strokes = if gaps == 0 {
-            Duration::ZERO
-        } else {
-            self.maximum_gap() + self.minimum_gap() * (gaps - 1)
-        };
-        let required = between_strokes + STROKE_COMPLETION_RESERVE + RELEASE_RESERVE;
+        let required = self.gap_budget(MIN_STROKE_PROOF_TIMEOUT) * gaps
+            + STROKE_COMPLETION_RESERVE
+            + RELEASE_RESERVE;
         let remaining = self.deadline.saturating_duration_since(now);
         if required > remaining {
             return Err(super::super::timeout_error(false)
@@ -128,7 +118,13 @@ impl FixedInterval {
                 .with_detail("required_ms", json!(required.as_millis()))
                 .with_detail("remaining_ms", json!(remaining.as_millis())));
         }
-        Ok(())
+        // Keep the full native confirmation window for every stroke. Divide
+        // the extra time evenly to set the same focus proof limit for all gaps.
+        if gaps == 0 {
+            return Ok(Duration::ZERO);
+        }
+        let extra_per_gap = (remaining - required) / gaps;
+        Ok((MIN_STROKE_PROOF_TIMEOUT + extra_per_gap).min(MAX_STROKE_PROOF_TIMEOUT))
     }
 
     pub(super) fn receipt(&self) -> Value {
@@ -355,6 +351,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
     let mut ready = false;
     let mut validation_pending = false;
     let mut phase = StreamPhase::Dispatch;
+    let mut proof_timeout = Duration::ZERO;
     let result = (|| loop {
         check_wait(deadline, token)?;
         let stdin = child.stdin.as_mut().expect("piped stdin");
@@ -405,7 +402,9 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         } else {
             validation_pending |= validation_requested;
         }
-        let ack_limit = timing.as_ref().and_then(|timing| timing.ack_deadline(next));
+        let ack_limit = timing
+            .as_ref()
+            .and_then(|timing| timing.ack_deadline(next, proof_timeout));
         if let Some(limit) = ack_limit.filter(|_| phase == StreamPhase::Dispatch) {
             check_wait(limit, token)?;
         }
@@ -418,9 +417,8 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             }
             match &validation {
                 Validation::Inline(validate) => {
-                    let proof_deadline = ack_limit.map_or(deadline, |limit| {
-                        limit.min(Instant::now() + STROKE_PROOF_TIMEOUT)
-                    });
+                    let proof_deadline = ack_limit
+                        .map_or(deadline, |limit| limit.min(Instant::now() + proof_timeout));
                     validate(proof_deadline)?;
                     ready = true;
                 }
@@ -455,17 +453,18 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         }
         if ready {
             check_wait(ack_deadline, token)?;
+            let ack = format!("ack {nonce} {next}\n");
+            let stdin = child.stdin.as_mut().expect("piped stdin");
+            let now = Instant::now();
             if let Some(timing) = timing.as_ref().filter(|_| next == 0) {
                 // Startup, keyboard mapping and the first element proof
                 // have already used part of the action's budget.
-                timing.check_budget(Instant::now())?;
+                proof_timeout = timing.proof_budget(now)?;
             }
-            let ack = format!("ack {nonce} {next}\n");
-            let stdin = child.stdin.as_mut().expect("piped stdin");
             match write_pipe(stdin, ack.as_bytes(), "helper ACK could not be written")? {
                 count if count == ack.len() => {
                     if let Some(timing) = &mut timing {
-                        timing.record_ack(next, Instant::now());
+                        timing.record_ack(next, now);
                     }
                     ready = false;
                     next += 1;
@@ -564,49 +563,41 @@ mod tests {
         let deadline = now + Duration::from_millis(900);
         let timing = FixedInterval::new(Duration::from_millis(50), 2, deadline);
         assert_eq!(timing.dispatch_deadline(), deadline - RELEASE_RESERVE);
-        timing
-            .check_budget(now + Duration::from_millis(70))
-            .unwrap();
+        assert_eq!(
+            timing
+                .proof_budget(now + Duration::from_millis(110))
+                .unwrap(),
+            MIN_STROKE_PROOF_TIMEOUT
+        );
         let error = timing
-            .check_budget(now + Duration::from_millis(71))
+            .proof_budget(now + Duration::from_millis(111))
             .unwrap_err();
         assert_eq!(error.effect, "not_applied");
-        assert_eq!(error.details["required_ms"], 830);
-        assert_eq!(error.details["remaining_ms"], 829);
+        assert_eq!(error.details["required_ms"], 790);
+        assert_eq!(error.details["remaining_ms"], 789);
         assert_eq!(error.details["dispatch_started"], false);
     }
 
     #[test]
-    fn fixed_interval_shares_confirmation_time_and_reserves_later_strokes() {
+    fn fixed_interval_budgets_every_confirmation_at_the_same_proof_limit() {
         let start = Instant::now();
-        let mut timing = FixedInterval::new(
-            Duration::from_millis(50),
-            4,
-            start + Duration::from_millis(950),
-        );
-        timing.check_budget(start).unwrap();
-        assert!(timing
-            .check_budget(start + Duration::from_millis(1))
-            .is_err());
-        assert_eq!(timing.ack_deadline(0), None);
-
+        let deadline = start + Duration::from_millis(1090);
+        let mut timing = FixedInterval::new(Duration::from_millis(50), 3, deadline);
+        let proof_timeout = timing.proof_budget(start).unwrap();
+        assert_eq!(proof_timeout, Duration::from_millis(20));
+        assert_eq!(timing.ack_deadline(0, proof_timeout), None);
         timing.record_ack(0, start);
         assert_eq!(
-            timing.ack_deadline(1),
-            Some(start + Duration::from_millis(320))
+            timing.ack_deadline(1, proof_timeout),
+            Some(start + Duration::from_millis(290))
         );
-        timing.record_ack(1, start + Duration::from_millis(300));
+        timing.record_ack(1, start + Duration::from_millis(289));
         assert_eq!(
-            timing.ack_deadline(2),
-            Some(start + Duration::from_millis(380))
+            timing.ack_deadline(2, proof_timeout),
+            Some(start + Duration::from_millis(579))
         );
-        timing.record_ack(2, start + Duration::from_millis(355));
-        assert_eq!(
-            timing.ack_deadline(3),
-            Some(start + Duration::from_millis(440))
-        );
-        timing.record_ack(3, start + Duration::from_millis(410));
-        assert_eq!(timing.ack_deadline(4), None);
+        timing.record_ack(2, start + Duration::from_millis(578));
+        assert_eq!(timing.ack_deadline(3, proof_timeout), None);
     }
 
     struct Script(PathBuf);
