@@ -598,6 +598,7 @@ fill 与 check，清空后 `run_workflow` 回放，文字由 WM_GETTEXT 独立�
 MCP 的 `describe_workflow` 按键返回原输入声明。两端都提供 `inputs_template` 对象和 `inputs_json` 字符串，
 敏感输入使用类型占位值。CLI 的 `cli_example` 可用于构造 `aad run <名称>` 的命令行参数。
 缺必填项或步骤绑定的输入类型错误时，`error.details.inputs_template` 只包含需修正的键。
+把补填或修正的键合并到原输入对象，再提交完整对象重试。
 
 录制上传的输入是已授权目录内的绝对文件路径数组。CLI 回放需要工作流权限
 `--permission desktop.observe --permission desktop.input`，并用 `--allow-upload-dir <DIR>` 指定授权目录。

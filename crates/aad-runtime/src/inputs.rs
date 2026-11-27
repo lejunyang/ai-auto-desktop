@@ -136,13 +136,13 @@ pub(crate) fn attach_step_error_guidance(
 
 pub fn error_hint(surface: Surface, error: &AutomationError) -> Option<String> {
     let template = error.details.get("inputs_json")?.as_str()?;
-    let mut hint = match surface {
-        Surface::Cli => format!(
-            "Replace the placeholders and supply {}.",
-            cli_inputs_option(template, false)
-        ),
-        Surface::Mcp => format!("Replace the placeholders and pass this in inputs: {template}."),
+    let (example, argument) = match surface {
+        Surface::Cli => (cli_inputs_option(template, false), "--inputs"),
+        Surface::Mcp => (template.to_owned(), "inputs"),
     };
+    let mut hint = format!(
+        "Replace the placeholders in {example}. Merge the updated keys into your original inputs and pass the complete object in {argument} when you retry."
+    );
     if error.details.contains_key("upload_inputs") {
         hint.push(' ');
         hint.push_str(&surface.upload_hint());

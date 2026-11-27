@@ -2762,27 +2762,38 @@ mod tests {
     #[test]
     fn run_and_start_render_the_same_missing_input_guidance() {
         let temp = TempDir::new("missing-input");
-        let args = start_args(&temp, "missing-input", None);
+        let supplied = r#"{"label":"report"}"#;
+        let args = start_args(&temp, "missing-input", Some(supplied));
         std::fs::write(
             &args.file,
-            DURABLE_WORKFLOW.replace("default: hi", "required: true"),
+            DURABLE_WORKFLOW.replace(
+                "default: hi",
+                "required: true\n  quantity:\n    schema: {type: number}\n    required: true",
+            ),
         )
         .unwrap();
-        let run = Cli::try_parse_from(["aad", "run", args.file.to_str().unwrap()]).unwrap();
+        let run = Cli::try_parse_from([
+            "aad",
+            "run",
+            args.file.to_str().unwrap(),
+            "--inputs",
+            supplied,
+        ])
+        .unwrap();
         for command in [run.command, Command::Start(args)] {
             let (payload, code) = dispatch(&command);
             assert_eq!(code, EXIT_FAILED, "{payload}");
             let error = &payload["error"];
             assert_eq!(error["code"], "INPUT.MISSING");
-            assert_eq!(error["details"]["missing"], json!(["label"]));
+            assert_eq!(error["details"]["missing"], json!(["quantity"]));
+            assert_eq!(error["details"]["inputs_template"], json!({"quantity":0.0}));
             assert_eq!(
-                error["details"]["inputs_template"],
-                json!({"label":"<string>"})
+                error["hint"],
+                concat!(
+                    r#"Replace the placeholders in --inputs '{"quantity":0.0}'. "#,
+                    "Merge the updated keys into your original inputs and pass the complete object in --inputs when you retry."
+                )
             );
-            assert!(error["hint"]
-                .as_str()
-                .unwrap()
-                .contains(r#"--inputs '{"label":"<string>"}'"#));
         }
     }
 

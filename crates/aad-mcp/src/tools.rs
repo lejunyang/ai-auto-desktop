@@ -2255,6 +2255,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let mut workflow = aad_control::steps::workflow("attachment", &[step]).unwrap();
+        workflow["inputs"]["label"] = json!({"schema":{"type":"string"},"required":true});
         workflow["inputs"]["secret"] =
             json!({"schema":{"type":"string"},"sensitive":true,"default":"stored secret"});
         store.save("attachment", workflow);
@@ -2272,9 +2273,9 @@ pub(crate) mod tests {
         let session = stub_session();
         let upload_template = json!({"rec1_files":["/absolute/path/to/file"]});
         for (supplied, code) in [
-            (json!({}), "INPUT.MISSING"),
+            (json!({"label":"report"}), "INPUT.MISSING"),
             (
-                json!({"rec1_files":"wrong shape","secret":"supplied secret"}),
+                json!({"label":"report","rec1_files":"wrong shape","secret":"supplied secret"}),
                 "STEP.INVALID",
             ),
         ] {
@@ -2294,6 +2295,7 @@ pub(crate) mod tests {
                 assert_eq!(details["input"], "rec1_files");
             }
             let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains("Merge the updated keys into your original inputs and pass the complete object in inputs when you retry."));
             assert!(hint.contains("server operator"));
             assert!(hint.contains("control_capabilities.upload_dirs"));
             assert!(!error.to_string().contains("stored secret"));

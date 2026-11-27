@@ -405,7 +405,7 @@ run_workflow(greeter, ...)  → {"status":"succeeded","outputs":{...}}
 在 CLI 可以复制 `cli_example`，替换占位值后传给 `aad run <名称>`。MCP 的 `describe_workflow`
 也提供同一模板，将对象填入 `run_workflow` 的 `inputs` 即可。模板中的敏感输入使用类型占位值。
 漏填必填项（`INPUT.MISSING`）或填错步骤绑定的输入类型（`STEP.INVALID`）时，`error.details`
-里的模板只列出需要补填或修正的键。
+里的模板只列出需要补填或修正的键。把这些键补进原输入对象，再提交完整对象重试。
 
 几个刻意的边界：
 

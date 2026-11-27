@@ -196,6 +196,7 @@ aad run 报销附件 --permission desktop.observe --permission desktop.input --a
 ```
 
 漏填附件或传入单个路径字符串时，`error.details.inputs_json` 给出同一格式的模板，`error.hint` 提示所需授权。
+将附件键补进原输入对象后，提交完整对象重试。
 通过 MCP 回放时，从 `describe_workflow` 的 `inputs_template` 构造 `run_workflow` 的 `inputs`。
 上传目录由服务方在启动时用 `aad mcp --allow-input --allow-upload-dir <DIR>` 授权，
 可用 `control_capabilities` 查看 `upload_dirs`。
