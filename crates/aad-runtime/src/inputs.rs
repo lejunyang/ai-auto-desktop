@@ -1,6 +1,8 @@
 //! Describe declared workflow inputs without evaluating them or using run values.
 
 use aad_core::expression::compile_expression;
+use aad_core::model::CompiledStep;
+use aad_core::AutomationError;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
@@ -12,6 +14,7 @@ pub enum Surface {
 
 const UPLOAD_PATHS: &str =
     "Supply one or more absolute file paths in authorized directories as a JSON array.";
+const CONTROL_ACT: &str = "control.session.act";
 
 impl Surface {
     fn upload_hint(self) -> String {
@@ -70,6 +73,83 @@ pub fn describe(raw: &Value, surface: Surface) -> WorkflowInputsGuidance {
 
 pub fn template_for_keys(raw: &Value, keys: &[String]) -> WorkflowInputsGuidance {
     guidance(raw, |name| keys.iter().any(|key| key == name), None)
+}
+
+pub fn attach_error_guidance(raw: &Value, error: AutomationError) -> AutomationError {
+    let keys = match error.code.as_str() {
+        "INPUT.MISSING" => error
+            .details
+            .get("missing")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        "STEP.INVALID" => error
+            .details
+            .get("input")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        _ => return error,
+    };
+    if keys.is_empty() {
+        return error;
+    }
+    let example = template_for_keys(raw, &keys);
+    if example.template.is_empty() {
+        return error;
+    }
+    let mut error = error
+        .with_detail("inputs_template", Value::Object(example.template))
+        .with_detail("inputs_json", Value::String(example.template_json));
+    if !example.upload_inputs.is_empty() {
+        error = error.with_detail("upload_inputs", json!(example.upload_inputs));
+    }
+    error
+}
+
+pub(crate) fn attach_step_error_guidance(
+    raw: &Value,
+    step: &CompiledStep,
+    mut error: AutomationError,
+) -> AutomationError {
+    if error.code != "STEP.INVALID" || error.details.contains_key("inputs_template") {
+        return error;
+    }
+    if step.get_str("uses").map(action_name) == Some(CONTROL_ACT) {
+        // Control names its local input. Follow the binding so a caller can
+        // pass the workflow key even when the two names differ.
+        let binding = error
+            .details
+            .get("input")
+            .and_then(Value::as_str)
+            .and_then(|key| step.get("with")?["inputs"].get(key))
+            .and_then(bound_input);
+        let Some(binding) = binding else {
+            return error;
+        };
+        error = error.with_detail("input", json!(binding));
+    }
+    attach_error_guidance(raw, error)
+}
+
+pub fn error_hint(surface: Surface, error: &AutomationError) -> Option<String> {
+    let template = error.details.get("inputs_json")?.as_str()?;
+    let mut hint = match surface {
+        Surface::Cli => format!(
+            "Replace the placeholders and supply {}.",
+            cli_inputs_option(template, false)
+        ),
+        Surface::Mcp => format!("Replace the placeholders and pass this in inputs: {template}."),
+    };
+    if error.details.contains_key("upload_inputs") {
+        hint.push(' ');
+        hint.push_str(&surface.upload_hint());
+    }
+    Some(hint)
 }
 
 fn guidance(
@@ -149,7 +229,7 @@ fn placeholder(schema: &Value, sensitive: bool) -> Value {
 }
 
 /// Read the binding from an action argument before interpolation.
-pub(crate) fn bound_input(value: &Value) -> Option<String> {
+fn bound_input(value: &Value) -> Option<String> {
     let expression = crate::template::whole(value.as_str()?)?;
     Some(
         compile_expression(expression)
@@ -159,13 +239,15 @@ pub(crate) fn bound_input(value: &Value) -> Option<String> {
     )
 }
 
+fn action_name(uses: &str) -> &str {
+    uses.split_once('@').map_or(uses, |(name, _)| name)
+}
+
 fn collect_upload_inputs(node: &Value, uploads: &mut BTreeSet<String>) {
-    let action = node["uses"]
-        .as_str()
-        .and_then(|uses| uses.split('@').next());
+    let action = node["uses"].as_str().map(action_name);
     let args = &node["with"];
     let binding = match action {
-        Some("control.session.act")
+        Some(CONTROL_ACT)
             if matches!(
                 args["step"]["action"]["type"].as_str(),
                 Some("upload" | "choose_files")

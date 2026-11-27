@@ -590,6 +590,8 @@ fn a_recorded_file_selection_requires_paths_from_the_run() {
         .unwrap_err();
         assert_eq!(error.code, "STEP.INVALID");
         assert!(error.message.contains("rec1_files"));
+        assert_eq!(error.details["input"], "rec1_files");
+        assert_eq!(error.details["expected_type"], "array<string>");
     }
     assert!(backend.acted.lock().unwrap().is_empty());
     let mut text = step.clone();
@@ -600,6 +602,48 @@ fn a_recorded_file_selection_requires_paths_from_the_run() {
     assert!(step.validate().is_err());
     step.input = None;
     step.validate().expect("legacy literal upload still works");
+}
+
+#[test]
+fn invalid_text_input_guidance_names_the_bound_workflow_key() {
+    let (session, backend) = session();
+    let mut step = act("fill", None, named("edit", "Text"), json!({"type":"fill"}));
+    step.input = Some(Input {
+        name: "step_text".into(),
+        sensitive: true,
+    });
+    let mut raw = steps::workflow("text", &[step]).unwrap();
+    raw["inputs"] = json!({
+        "password":{"schema":{"type":"string"},"sensitive":true,"default":"stored value"},
+        "other":{"schema":{"type":"number"}}
+    });
+    raw["steps"][0]["with"]["inputs"]["step_text"] = json!("${{ inputs['password'] }}");
+    let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+    let mut providers = aad_runtime::ProviderRegistry::new();
+    providers.insert(Arc::new(steps::StepProvider::new(session)));
+    let result = aad_runtime::run(
+        &descriptor,
+        aad_runtime::RunOptions::default()
+            .with_providers(providers)
+            .with_granted_permissions(["desktop.observe", "desktop.input"])
+            .with_inputs(Map::from_iter([(
+                "password".into(),
+                json!(["supplied value"]),
+            )])),
+    );
+    let error = result.error.unwrap();
+    assert_eq!(error.code, "STEP.INVALID");
+    assert_eq!(error.message, "input step_text must be a string");
+    assert_eq!(error.details["input"], "password");
+    assert_eq!(error.details["expected_type"], "string");
+    assert_eq!(
+        error.details["inputs_template"],
+        json!({"password":"<secret>"})
+    );
+    let rendered = error.to_json().to_string();
+    assert!(!rendered.contains("stored value"));
+    assert!(!rendered.contains("supplied value"));
+    assert!(backend.acted.lock().unwrap().is_empty());
 }
 
 #[test]

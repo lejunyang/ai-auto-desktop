@@ -588,23 +588,33 @@ fn perform_step(
     }
     let value = match &step.input {
         Some(input) => {
+            let files = step.input_field() == Some("files");
+            let expected = if files { "array<string>" } else { "string" };
+            let invalid_input = |message| {
+                invalid(message)
+                    .with_detail("input", json!(input.name))
+                    .with_detail("expected_type", json!(expected))
+            };
             let value = inputs
                 .get(&input.name)
-                .ok_or_else(|| invalid(format!("input {} is required", input.name)))?;
-            if step.input_field() == Some("files") {
+                .ok_or_else(|| invalid_input(format!("input {} is required", input.name)))?;
+            if files {
                 if !value.as_array().is_some_and(|files| {
                     !files.is_empty()
                         && files
                             .iter()
                             .all(|file| file.as_str().is_some_and(|path| !path.is_empty()))
                 }) {
-                    return Err(invalid(format!(
+                    return Err(invalid_input(format!(
                         "input {} must be a nonempty array of file paths",
                         input.name
                     )));
                 }
             } else if !value.is_string() {
-                return Err(invalid(format!("input {} must be a string", input.name)));
+                return Err(invalid_input(format!(
+                    "input {} must be a string",
+                    input.name
+                )));
             }
             Some(value)
         }
