@@ -941,7 +941,7 @@ impl BrowserBackend {
                     .check_document(dialog["url"].as_str().unwrap_or_default())?;
                 f(page, None)
             } else {
-                let frames = self.refresh_frames(page)?;
+                let frames = self.verify_ready_frames(page)?;
                 page.check_frame_access(page.main_frame.as_deref().unwrap())?;
                 f(page, Some(&frames))
             }
@@ -967,12 +967,13 @@ impl BrowserBackend {
     /// The current frame and every embedding document must be in the server
     /// grant. Re-read the frame tree rather than trusting a retained URL.
     fn locate(&self, page: &mut Page, frame_id: &str) -> Result<FrameEntry> {
-        let frames = self.refresh_frames(page)?;
+        let frames = self.verify_ready_frames(page)?;
         page.check_frame_access(frame_id)?;
         Ok(frames.into_iter().find(|(id, _)| id == frame_id).unwrap().1)
     }
 
-    fn refresh_frames(&self, page: &mut Page) -> Result<Vec<(String, FrameEntry)>> {
+    /// Operations that need a live document wait for the renderer to commit.
+    fn verify_ready_frames(&self, page: &mut Page) -> Result<Vec<(String, FrameEntry)>> {
         // A freshly opened tab can take well over 200ms to publish its first
         // main-frame URL on a cold browser; never outlast the request itself.
         let mut until = Instant::now() + Duration::from_secs(2);
@@ -981,13 +982,8 @@ impl BrowserBackend {
         }
         let (frames, main) = loop {
             let frames = frame_map(page)?;
-            if let Some((main, _)) = frames.iter().find(|(_, entry)| {
-                entry.main()
-                    && entry.frame["url"]
-                        .as_str()
-                        .is_some_and(|url| !url.is_empty())
-            }) {
-                let main = main.clone();
+            if let Some(main) = ready_main_frame(&frames) {
+                let main = main.to_owned();
                 break (frames, main);
             }
             if Instant::now() >= until {
@@ -1003,6 +999,12 @@ impl BrowserBackend {
             std::thread::sleep(Duration::from_millis(5));
         };
 
+        self.refresh_frame_access(page, &frames, &main);
+        self.collect_network(page, &frames, &main);
+        Ok(frames)
+    }
+
+    fn refresh_frame_access(&self, page: &mut Page, frames: &[(String, FrameEntry)], main: &str) {
         let retained: BTreeSet<_> = page
             .network
             .entries
@@ -1017,16 +1019,14 @@ impl BrowserBackend {
                 false
             }
         });
-        for (id, _) in &frames {
-            let access = match self.check_frame_access(&frames, id) {
+        for (id, _) in frames {
+            let access = match self.check_frame_access(frames, id) {
                 Ok(()) => FrameAccess::Granted,
                 Err(denied) => FrameAccess::Denied(denied),
             };
             page.frame_access.insert(id.clone(), access);
         }
-        self.collect_network(page, &frames, &main)?;
-        page.main_frame = Some(main);
-        Ok(frames)
+        page.main_frame = Some(main.to_owned());
     }
 
     fn check_frame_access(&self, frames: &[(String, FrameEntry)], frame_id: &str) -> Result<()> {
@@ -1072,12 +1072,7 @@ impl BrowserBackend {
         }
     }
 
-    fn collect_network(
-        &self,
-        page: &mut Page,
-        frames: &[(String, FrameEntry)],
-        main: &str,
-    ) -> Result<()> {
+    fn collect_network(&self, page: &mut Page, frames: &[(String, FrameEntry)], main: &str) {
         // An attaching OOPIF can announce an empty target URL. Use the
         // renderer's current frame tree and verify every embedding document.
         let sessions = page
@@ -1110,7 +1105,10 @@ impl BrowserBackend {
                     Ok(_) => {
                         page.network_sessions.insert(session.to_owned(), true);
                     }
-                    Err(error) if session_id.is_none() => return Err(error),
+                    Err(error) if session_id.is_none() => {
+                        page.history.lock().unwrap().record("frame_not_collected",
+                            json!({"frame_id":frame,"reason":"Network.enable failed","code":error.code}));
+                    }
                     Err(_) => {}
                 }
             } else {
@@ -1124,7 +1122,6 @@ impl BrowserBackend {
                     json!({"frame_id":frame,"reason":"frame document or ancestor is outside the grant"}));
             }
         }
-        Ok(())
     }
 
     /// Run commands on the browser-level connection, opening it when needed.
@@ -1581,6 +1578,18 @@ impl FrameEntry {
     fn main(&self) -> bool {
         self.session.is_none() && self.parent.is_none()
     }
+}
+
+fn ready_main_frame(frames: &[(String, FrameEntry)]) -> Option<&str> {
+    frames
+        .iter()
+        .find(|(_, entry)| {
+            entry.main()
+                && entry.frame["url"]
+                    .as_str()
+                    .is_some_and(|url| !url.is_empty())
+        })
+        .map(|(id, _)| id.as_str())
 }
 
 fn tree_entries(tree: &Value, session: Option<&str>, out: &mut Vec<(String, FrameEntry)>) {
@@ -2478,7 +2487,7 @@ impl Backend for BrowserBackend {
                 });
                 continue;
             }
-            let map = match self.refresh_frames(page) {
+            let map = match frame_map(page) {
                 Ok(map) => map,
                 Err(_) if self.closing(&target.id, deadline) => {
                     pages.remove(&target.id);
@@ -2486,6 +2495,29 @@ impl Backend for BrowserBackend {
                 }
                 Err(e) => return Err(e),
             };
+            let Some(main) = ready_main_frame(&map) else {
+                let frame_id = map
+                    .iter()
+                    .find(|(_, entry)| entry.main())
+                    .map_or(target.id.as_str(), |(id, _)| id.as_str());
+                let selector = browser_selector(&target.id, frame_id);
+                resources.push(BackendResource {
+                    resource: Resource {
+                        resource_id: resource_id(PROVIDER, &selector),
+                        provider: PROVIDER.into(),
+                        kind: "browser".into(),
+                        name: target.title.clone(),
+                        capabilities: Vec::new(),
+                        metadata: json!({"page_id": target.id, "frame_id": frame_id, "url": "",
+                            "main_frame": true, "document_ready": false,
+                            "opener_page_id": opener.map(|pair| &pair.0)}),
+                    },
+                    selector,
+                });
+                continue;
+            };
+            self.refresh_frame_access(page, &map, main);
+            self.collect_network(page, &map, main);
             for (id, entry) in map.into_iter().take(64) {
                 let selector = browser_selector(&target.id, &id);
                 let main = entry.main();

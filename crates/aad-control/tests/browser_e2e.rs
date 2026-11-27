@@ -3180,6 +3180,64 @@ fn secret_child_fields_block_capture_only_while_they_remain_visible() {
 
 #[test]
 #[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn targets_keep_ready_pages_when_another_tab_has_not_committed() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (session, _) = session_for(&fixture);
+    let main = main_of(&session, &fixture.page_id);
+    let iframe = frame_of(&session, |meta| {
+        meta["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/frame"))
+    });
+    // Keep the HTTP connection open without answering it so the new tab's
+    // pending URL is discoverable while its main document stays uncommitted.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/pending-document", listener.local_addr().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut browser = aad_browser::cdp::Client::browser_until(fixture.port, deadline).unwrap();
+    let slow = browser
+        .command("Target.createTarget", json!({"url":url}))
+        .unwrap();
+    let target = loop {
+        if let Some(target) = aad_browser::cdp::Client::list_targets(fixture.port)
+            .unwrap()
+            .into_iter()
+            .find(|target| target.id == slow["targetId"] && target.url == url)
+        {
+            break target;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the pending navigation was not listed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut cdp = aad_browser::cdp::Client::attach_bare_until(&target, deadline).unwrap();
+    let tree = cdp.command("Page.getFrameTree", json!({})).unwrap();
+    assert_eq!(tree["frameTree"]["frame"]["url"], "", "{tree}");
+
+    let resources = targets(&session);
+    assert!(resources.iter().any(|item| item["resource_id"] == main));
+    assert!(resources
+        .iter()
+        .any(|item| item["resource_id"] == iframe["resource_id"]));
+    let pending = resources
+        .iter()
+        .find(|item| item["metadata"]["page_id"] == slow["targetId"])
+        .expect("the pending tab should still be listed");
+    assert_eq!(pending["metadata"]["url"], "", "{pending}");
+    assert_eq!(pending["capabilities"], json!([]), "{pending}");
+    assert_eq!(
+        session
+            .browser_network(&main, 1, false, Duration::from_secs(5))
+            .unwrap()["scope"],
+        "page"
+    );
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
 fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
     let _serial = serial();
     let fixture = Fixture::new();
