@@ -1370,7 +1370,7 @@ fn workflow_explanation(name: &str, path: &Path, document: Value) -> (Value, u8)
         .unwrap_or_default();
 
     let actions = logical_actions(&steps);
-    let guidance = inputs::describe(&document, Surface::Cli);
+    let guidance = inputs::describe(&document);
 
     let mut answer = json!({
         "kind": "WorkflowExplanation",
@@ -2318,6 +2318,11 @@ mod tests {
         );
         assert_eq!(entry("rec1_files")["required"], true);
         assert_eq!(entry("rec1_files")["upload"], true);
+        assert!(entry("rec1_files").get("hint").is_none());
+        assert!(answer["upload_hint"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-upload-dir"));
         assert_eq!(entry("limit")["required"], false);
         assert_eq!(entry("secret")["sensitive"], true);
         assert_eq!(

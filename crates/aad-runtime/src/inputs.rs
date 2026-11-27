@@ -37,8 +37,6 @@ pub struct InputGuidance {
     pub example: Value,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub upload: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
 }
 
 pub struct WorkflowInputsGuidance {
@@ -67,12 +65,12 @@ impl WorkflowInputsGuidance {
     }
 }
 
-pub fn describe(raw: &Value, surface: Surface) -> WorkflowInputsGuidance {
-    guidance(raw, |_| true, Some(surface))
+pub fn describe(raw: &Value) -> WorkflowInputsGuidance {
+    guidance(raw, |_| true)
 }
 
 pub fn template_for_keys(raw: &Value, keys: &[String]) -> WorkflowInputsGuidance {
-    guidance(raw, |name| keys.iter().any(|key| key == name), None)
+    guidance(raw, |name| keys.iter().any(|key| key == name))
 }
 
 pub fn attach_error_guidance(raw: &Value, error: AutomationError) -> AutomationError {
@@ -152,11 +150,7 @@ pub fn error_hint(surface: Surface, error: &AutomationError) -> Option<String> {
     Some(hint)
 }
 
-fn guidance(
-    raw: &Value,
-    include: impl Fn(&str) -> bool,
-    surface: Option<Surface>,
-) -> WorkflowInputsGuidance {
+fn guidance(raw: &Value, include: impl Fn(&str) -> bool) -> WorkflowInputsGuidance {
     let mut uploads = BTreeSet::new();
     collect_upload_inputs(raw, &mut uploads);
     let entries: Vec<_> = raw["inputs"]
@@ -180,7 +174,6 @@ fn guidance(
                 sensitive,
                 example,
                 upload,
-                hint: surface.filter(|_| upload).map(Surface::upload_hint),
             }
         })
         .collect();
@@ -304,7 +297,7 @@ mod tests {
             "token": {"schema":{"type":"string","enum":["secret_enum"],"const":"secret_const"}, "sensitive":true, "default":"secret_default"},
             "codes": {"schema":{"type":"array","items":{"type":"integer","enum":[34567]}}, "sensitive":true}
         }});
-        let guidance = describe(&raw, Surface::Cli);
+        let guidance = describe(&raw);
         assert_eq!(
             json!(guidance.template),
             json!({
@@ -356,7 +349,7 @@ mod tests {
                 {"uses":"browser.cdp.upload@1","with":{"files":"${{ inputs.other_files }}"}}
             ]}]}
         });
-        let cli = describe(&raw, Surface::Cli);
+        let cli = describe(&raw);
         assert_eq!(cli.upload_inputs, ["attachment", "other_files"]);
         assert_eq!(cli.template["tags"], json!(["<string>"]));
         assert_eq!(cli.template["destination"], json!("<string>"));
@@ -372,7 +365,7 @@ mod tests {
             .unwrap()
             .contains("--permission desktop.input"));
         let mut answer = json!({});
-        describe(&raw, Surface::Mcp).add_to_description(&mut answer, Surface::Mcp);
+        cli.add_to_description(&mut answer, Surface::Mcp);
         assert!(answer["upload_hint"]
             .as_str()
             .unwrap()

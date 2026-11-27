@@ -709,7 +709,7 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         // rather than from a refused run.
         "runnable": !uses_scripts(raw),
     });
-    inputs::describe(raw, Surface::Mcp).add_to_description(&mut answer, Surface::Mcp);
+    inputs::describe(raw).add_to_description(&mut answer, Surface::Mcp);
     Ok(answer)
 }
 
