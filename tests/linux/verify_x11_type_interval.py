@@ -138,6 +138,7 @@ def run(aad, helper, out, group):
 
         def replay_recipe(text, spec):
             typing = typing_step(dict(spec, text="${{ entry_text }}"))
+            typing["id"] = "type_window"
             app = typing.pop("app")
             source = root / "interval_recipe.yaml"
             source.write_text(json.dumps({
@@ -148,6 +149,7 @@ def run(aad, helper, out, group):
             cli("recipe", str(source), "--out", str(workflow))
             assignment, typed = json.loads(workflow.read_text())["steps"]
             assert assignment["type"] == "set" and typed["uses"] == "control.session.act@1"
+            assert typed["id"].endswith("_type_window"), typed
             result = mcp_call("run_workflow", name="interval_recipe")
             assert result["status"] == "succeeded" and "phase_timings" not in result, result
             steps = {step["id"]: step for step in result["steps"]}

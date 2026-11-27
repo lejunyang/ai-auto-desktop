@@ -9,6 +9,7 @@
 use aad_core::AutomationError;
 use aad_runtime::Provider;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// One callable tool.
@@ -836,11 +837,54 @@ fn uses_scripts(raw: &Value) -> bool {
     walk(raw)
 }
 
-/// Run a saved workflow and report its result.
-///
-/// Takes the driver because a recorded workflow is made of `action` steps that
-/// dispatch through the desktop provider. Running one without registering that
-/// provider would fail on the first step with a missing-provider error, which
+/// Map the snapshot and finds linked by each legacy recorded action.
+fn legacy_helper_steps(
+    descriptor: &aad_core::WorkflowDescriptor,
+) -> BTreeMap<&str, (&str, &'static str)> {
+    let steps: BTreeMap<_, _> = descriptor
+        .all_steps()
+        .into_iter()
+        .map(|step| (step.id.as_str(), step))
+        .collect();
+    let mut helpers = BTreeMap::new();
+    for (&id, step) in &steps {
+        if !step
+            .get_str("uses")
+            .is_some_and(|uses| uses.starts_with("desktop.windows_uia."))
+        {
+            continue;
+        }
+        let Some(args) = step.get("with") else {
+            continue;
+        };
+        let window_id = format!("{id}_window");
+        let Some(window) = steps.get(window_id.as_str()) else {
+            continue;
+        };
+        if window.get_str("uses") != Some("desktop.windows_uia.snapshot@1") {
+            continue;
+        }
+        let snapshot_ref = format!("${{{{ steps.{window_id}.output.snapshot_id }}}}");
+        let linked_find = |suffix, field| {
+            let find_id = format!("{id}_{suffix}");
+            let find = steps.get(find_id.as_str())?;
+            (find.get_str("uses") == Some("desktop.windows_uia.find@1")
+                && find.get("with")?["snapshot_id"] == snapshot_ref
+                && args[field] == format!("${{{{ steps.{find_id}.output.ref }}}}"))
+            .then_some(find.id.as_str())
+        };
+        let Some(element) = linked_find("element", "target") else {
+            continue;
+        };
+        helpers.insert(window.id.as_str(), (id, "locating the window"));
+        helpers.insert(element, (id, "finding the element"));
+        if let Some(destination) = linked_find("destination", "to") {
+            helpers.insert(destination, (id, "finding the drag destination"));
+        }
+    }
+    helpers
+}
+
 /// Fold the run's events into one entry per logical step.
 ///
 /// A saved action expands into snapshot/find/act, and an agent that saved one step
@@ -850,9 +894,10 @@ fn uses_scripts(raw: &Value) -> bool {
 /// Steps that never ran are reported as such rather than omitted. Leaving them out
 /// makes a run that stopped halfway look like a shorter workflow that finished,
 /// which is the reading that leads to a blind retry.
-fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
-    use std::collections::BTreeMap;
-
+fn walk_through(
+    descriptor: &aad_core::WorkflowDescriptor,
+    result: &aad_runtime::RunResult,
+) -> Vec<Value> {
     // id -> (status, error), in the order the engine reported them.
     let mut seen: Vec<String> = Vec::new();
     let mut states: BTreeMap<String, (String, Option<Value>)> = BTreeMap::new();
@@ -880,14 +925,13 @@ fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
     // Group the executed helper steps back under the action they came from. Most
     // actions expand to snapshot/find/act; drag has a second find for its
     // destination and therefore expands to four.
+    let helpers = legacy_helper_steps(descriptor);
     let mut order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, Vec<(String, String, Option<Value>)>> = BTreeMap::new();
     for id in &seen {
-        let logical = id
-            .strip_suffix("_window")
-            .or_else(|| id.strip_suffix("_element"))
-            .or_else(|| id.strip_suffix("_destination"))
-            .unwrap_or(id)
+        let logical = helpers
+            .get(id.as_str())
+            .map_or(id.as_str(), |(action, _)| action)
             .to_string();
         if !grouped.contains_key(&logical) {
             order.push(logical.clone());
@@ -915,15 +959,9 @@ fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
                 entry.insert("status".into(), json!("failed"));
                 entry.insert(
                     "phase".into(),
-                    json!(if id.ends_with("_window") {
-                        "locating the window"
-                    } else if id.ends_with("_element") {
-                        "finding the element"
-                    } else if id.ends_with("_destination") {
-                        "finding the drag destination"
-                    } else {
-                        "performing the action"
-                    }),
+                    json!(helpers
+                        .get(id.as_str())
+                        .map_or("performing the action", |(_, phase)| phase)),
                 );
                 if let Some(error) = error {
                     entry.insert("error".into(), error.clone());
@@ -934,7 +972,10 @@ fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
                 // own; an expanded action needs its helper steps and the action.
                 let expected = if parts.iter().all(|(id, _, _)| id == &logical) {
                     1
-                } else if parts.iter().any(|(id, _, _)| id.ends_with("_destination")) {
+                } else if parts
+                    .iter()
+                    .any(|(id, _, _)| id != &logical && id.ends_with("_destination"))
+                {
                     4
                 } else {
                     3
@@ -1315,7 +1356,7 @@ fn execute_compiled(
             .map(|event| event.payload.clone())
             .collect()
     } else {
-        walk_through(&result)
+        walk_through(&descriptor, &result)
     };
     for step in &mut progress {
         if step["status"] == "succeeded" {
@@ -1463,21 +1504,43 @@ pub(crate) mod tests {
         }
     }
 
+    fn legacy_summary(actions: &[&str], events: &[(&str, &str)]) -> Vec<Value> {
+        use aad_runtime::assemble::{assemble, PerformedStep};
+
+        let actions: Vec<_> = actions
+            .iter()
+            .map(|&action| PerformedStep {
+                action: action.into(),
+                locator: json!({"name": "Source"}),
+                window: json!({"title": "Fixture"}),
+                argument: None,
+                parameters: Default::default(),
+                destination: (action == "drag").then(|| json!({"name": "Destination"})),
+                protected: false,
+            })
+            .collect();
+        let raw = assemble("summary", &actions).unwrap();
+        let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+        walk_through(&descriptor, &run_with(events))
+    }
+
     #[test]
     fn a_run_that_stopped_halfway_says_which_step_did_it() {
         // The problem this solves: `executed_steps` alone cannot tell "all of them
         // succeeded" from "it reached the last one and failed there". An agent
         // reading the first meaning retries blindly, and a workflow that wrote a
         // value and failed to submit writes it twice.
-        let result = run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1", "succeeded"),
-            ("step_2_window", "succeeded"),
-            ("step_2_element", "succeeded"),
-            ("step_2", "failed"),
-        ]);
-        let steps = walk_through(&result);
+        let steps = legacy_summary(
+            &["invoke", "invoke"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1", "succeeded"),
+                ("step_2_window", "succeeded"),
+                ("step_2_element", "succeeded"),
+                ("step_2", "failed"),
+            ],
+        );
 
         assert_eq!(
             steps.len(),
@@ -1495,40 +1558,49 @@ pub(crate) mod tests {
         // "could not find the element" and "found it but the action was refused"
         // call for different next moves, and the error code alone does not
         // separate them.
-        let missing = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "failed"),
-        ]));
+        let missing = legacy_summary(
+            &["invoke"],
+            &[("step_1_window", "succeeded"), ("step_1_element", "failed")],
+        );
         assert_eq!(missing[0]["phase"], "finding the element");
 
-        let refused = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1", "failed"),
-        ]));
+        let refused = legacy_summary(
+            &["invoke"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1", "failed"),
+            ],
+        );
         assert_eq!(refused[0]["phase"], "performing the action");
 
-        let no_window = walk_through(&run_with(&[("step_1_window", "failed")]));
+        let no_window = legacy_summary(&["invoke"], &[("step_1_window", "failed")]);
         assert_eq!(no_window[0]["phase"], "locating the window");
     }
 
     #[test]
     fn a_drag_run_is_reported_as_one_four_phase_action() {
-        let steps = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1_destination", "succeeded"),
-            ("step_1", "succeeded"),
-        ]));
+        let steps = legacy_summary(
+            &["drag"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1_destination", "succeeded"),
+                ("step_1", "succeeded"),
+            ],
+        );
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0]["id"], "step_1");
         assert_eq!(steps[0]["status"], "succeeded");
 
-        let failed = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1_destination", "failed"),
-        ]));
+        let failed = legacy_summary(
+            &["drag"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1_destination", "failed"),
+            ],
+        );
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0]["phase"], "finding the drag destination");
     }
@@ -1537,11 +1609,24 @@ pub(crate) mod tests {
     fn a_control_step_that_ran_is_done() {
         // `aad record` and browser recordings save one control step per action,
         // with nothing expanded around it.
-        let steps = walk_through(&run_with(&[("rec1", "succeeded"), ("rec2", "succeeded")]));
+        let mut raw = pure_workflow();
+        raw["steps"] = json!([
+            {"id": "rec1_window", "type": "action", "uses": "control.session.act@1", "with": {}},
+            {"id": "rec2_element", "type": "action", "uses": "control.session.act@1", "with": {}},
+        ]);
+        raw["outputs"] = json!({});
+        let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+        let steps = walk_through(
+            &descriptor,
+            &run_with(&[("rec1_window", "succeeded"), ("rec2_element", "succeeded")]),
+        );
+        assert_eq!(steps[0]["id"], "rec1_window");
         assert_eq!(steps[0]["status"], "succeeded");
+        assert_eq!(steps[1]["id"], "rec2_element");
         assert_eq!(steps[1]["status"], "succeeded");
-        let failed = walk_through(&run_with(&[("rec1", "failed")]));
+        let failed = walk_through(&descriptor, &run_with(&[("rec1_window", "failed")]));
         assert_eq!(failed[0]["status"], "failed");
+        assert_eq!(failed[0]["phase"], "performing the action");
     }
 
     #[test]
@@ -1549,10 +1634,13 @@ pub(crate) mod tests {
         // A group missing its third entry means the run stopped before the action
         // itself. Calling that "succeeded" because nothing failed would be the
         // same false reassurance in a different shape.
-        let steps = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-        ]));
+        let steps = legacy_summary(
+            &["invoke"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+            ],
+        );
         assert_eq!(steps[0]["status"], "incomplete");
         assert!(
             steps[0].get("error").is_none(),
