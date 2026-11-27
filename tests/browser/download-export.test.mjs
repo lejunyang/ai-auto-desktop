@@ -236,9 +236,12 @@ test('download-export requires an independent digest when two tasks share a link
         if(code){
           assert.equal(ok,false,JSON.stringify(report));
           assert.equal(report.error?.code,code,JSON.stringify(report));
-          if(sha256===undefined) assert.match(report.error.message,/clicked once.*independent manifest/);
           assert.equal(report.result?.file?.path,undefined);
           assert.deepEqual(copies,[]);
+          if(code==='BROWSER.EXPORT_AMBIGUOUS'){
+            assert.match(report.error.message,/clicked once.*independent manifest/);
+            assert.equal(report.error.effect,'applied',JSON.stringify(report));
+          }
         }else{
           assert.equal(ok,true,JSON.stringify(report));
           assert.equal(report.result.verified,true);

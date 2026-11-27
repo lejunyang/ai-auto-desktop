@@ -180,7 +180,13 @@ impl Page {
                         }
                     },
                 )
-                .map_err(|err| err.to_json())?;
+                .map_err(|err| {
+                    if err.code == "BROWSER.EXPORT_AMBIGUOUS" {
+                        err.with_effect("applied").to_json()
+                    } else {
+                        err.to_json()
+                    }
+                })?;
             if let Some(file) = file {
                 return Ok(
                     json!({"verified":true,"task_id":spec.task_id,"scope":{"role":scope.role,"name":scope.name},
