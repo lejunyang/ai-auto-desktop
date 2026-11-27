@@ -20,6 +20,7 @@ mod run_recovery;
 mod run_review;
 mod table_data;
 
+use aad_runtime::inputs::{self, Surface};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1338,7 +1339,10 @@ fn explain_workflow(name: &str) -> (Value, u8) {
             return (payload, EXIT_USAGE);
         }
     };
+    workflow_explanation(name, &path, document)
+}
 
+fn workflow_explanation(name: &str, path: &Path, document: Value) -> (Value, u8) {
     // Compiled as well as read, so a workflow that would not run says so here
     // rather than at the moment someone relies on it.
     let compiled =
@@ -1366,22 +1370,7 @@ fn explain_workflow(name: &str) -> (Value, u8) {
         .unwrap_or_default();
 
     let actions = logical_actions(&steps);
-    let inputs = document
-        .get("inputs")
-        .and_then(Value::as_object)
-        .map(|inputs| {
-            inputs
-                .iter()
-                .map(|(key, spec)| {
-                    json!({
-                        "name": key,
-                        "required": spec.get("required").cloned().unwrap_or(json!(false)),
-                        "sensitive": spec.get("sensitive").cloned().unwrap_or(json!(false)),
-                    })
-                })
-                .collect::<Vec<Value>>()
-        })
-        .unwrap_or_default();
+    let guidance = inputs::describe(&document, Surface::Cli);
 
     let mut answer = json!({
         "kind": "WorkflowExplanation",
@@ -1389,8 +1378,9 @@ fn explain_workflow(name: &str) -> (Value, u8) {
         "path": path.to_string_lossy(),
         "actions": actions,
         "executed_steps": steps.len(),
-        "inputs": inputs,
+        "inputs": guidance.entries,
     });
+    guidance.add_to_description(&mut answer, Surface::Cli);
     if let Some(problem) = problem {
         // Reported alongside rather than instead of: seeing what a broken
         // workflow meant to do is how it gets repaired.
@@ -1640,7 +1630,8 @@ fn run_workflow(args: &RunArgs) -> (Value, u8) {
     };
     // `summary` is the shape meant for a caller reading the result, rather
     // than the full Run document, which nests outputs under `output`.
-    (result.summary(), code)
+    let payload = with_input_error_hint(result.summary(), result.error.as_ref());
+    (payload, code)
 }
 
 // ------------------------------------------------------------ durable runs
@@ -1687,6 +1678,13 @@ fn automation_failure(error: &aad_core::AutomationError) -> Value {
     });
     if !error.details.is_empty() {
         payload["error"]["details"] = Value::Object(error.details.clone());
+    }
+    with_input_error_hint(payload, Some(error))
+}
+
+fn with_input_error_hint(mut payload: Value, error: Option<&aad_core::AutomationError>) -> Value {
+    if let Some(hint) = error.and_then(|error| inputs::error_hint(Surface::Cli, error)) {
+        payload["error"]["hint"] = json!(hint);
     }
     payload
 }
@@ -1909,7 +1907,15 @@ fn start_run(args: &StartArgs) -> (Value, u8) {
     };
     let executor = aad_runtime::durable_exec::DurableExecutor::new(store);
     match executor.start(&descriptor, args.run_id.as_deref(), options) {
-        Ok(outcome) => (outcome.to_json(), durable_code(&outcome)),
+        Ok(outcome) => {
+            let error = outcome
+                .run
+                .error
+                .as_ref()
+                .and_then(aad_core::AutomationError::from_json);
+            let payload = with_input_error_hint(outcome.to_json(), error.as_ref());
+            (payload, durable_code(&outcome))
+        }
         Err(error) => (automation_failure(&error), EXIT_FAILED),
     }
 }
@@ -2286,6 +2292,51 @@ mod tests {
             names.contains(&"workflows".to_string()),
             "no way to see saved workflows: {names:?}"
         );
+    }
+
+    #[test]
+    fn workflow_explanation_shows_declared_schemas_and_examples() {
+        let step = serde_json::from_value(json!({
+            "id":"rec1", "app":{"provider":"browser.cdp"}, "locator":{"name":"Attachments"},
+            "action":{"type":"upload"}, "input":{"name":"rec1_files"}
+        }))
+        .unwrap();
+        let mut document = aad_control::steps::workflow("attachment-handoff", &[step]).unwrap();
+        document["inputs"]["label"] = json!({"schema":{"type":"string"},"required":true});
+        document["inputs"]["limit"] = json!({"schema":{"type":"number"}});
+        document["inputs"]["secret"] =
+            json!({"schema":{"type":"string"},"sensitive":true,"default":"private default"});
+        let path = Path::new("attachment-handoff.workflow.json");
+
+        let (answer, code) = workflow_explanation("attachment-handoff", path, document.clone());
+        assert_eq!(code, EXIT_OK, "{answer}");
+        let entries = answer["inputs"].as_array().unwrap();
+        let entry = |name: &str| entries.iter().find(|input| input["name"] == name).unwrap();
+        assert_eq!(
+            entry("rec1_files")["schema"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(entry("rec1_files")["required"], true);
+        assert_eq!(entry("rec1_files")["upload"], true);
+        assert_eq!(entry("limit")["required"], false);
+        assert_eq!(entry("secret")["sensitive"], true);
+        assert_eq!(
+            answer["inputs_template"],
+            json!({
+                "rec1_files":["/absolute/path/to/file"], "label":"<string>", "limit":0.0, "secret":"<secret>"
+            })
+        );
+        let cli_example = answer["cli_example"].as_str().unwrap();
+        assert!(cli_example.starts_with("--inputs '"));
+        assert!(cli_example.contains("--allow-upload-dir"));
+        assert!(cli_example.contains("--permission desktop.input"));
+        assert!(!answer.to_string().contains("private default"));
+
+        document["budgets"] = Value::Null;
+        let (broken, code) = workflow_explanation("attachment-handoff", path, document);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(broken["will_not_run"].is_object());
+        assert_eq!(broken["inputs_template"], answer["inputs_template"]);
     }
 
     #[test]
@@ -2701,6 +2752,33 @@ mod tests {
             temp.store().path().exists(),
             "the run store must exist on disk"
         );
+    }
+
+    #[test]
+    fn run_and_start_render_the_same_missing_input_guidance() {
+        let temp = TempDir::new("missing-input");
+        let args = start_args(&temp, "missing-input", None);
+        std::fs::write(
+            &args.file,
+            DURABLE_WORKFLOW.replace("default: hi", "required: true"),
+        )
+        .unwrap();
+        let run = Cli::try_parse_from(["aad", "run", args.file.to_str().unwrap()]).unwrap();
+        for command in [run.command, Command::Start(args)] {
+            let (payload, code) = dispatch(&command);
+            assert_eq!(code, EXIT_FAILED, "{payload}");
+            let error = &payload["error"];
+            assert_eq!(error["code"], "INPUT.MISSING");
+            assert_eq!(error["details"]["missing"], json!(["label"]));
+            assert_eq!(
+                error["details"]["inputs_template"],
+                json!({"label":"<string>"})
+            );
+            assert!(error["hint"]
+                .as_str()
+                .unwrap()
+                .contains(r#"--inputs '{"label":"<string>"}'"#));
+        }
     }
 
     #[test]
