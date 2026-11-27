@@ -37,11 +37,21 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
     std::fs::create_dir(&granted).unwrap();
     let parent = granted.join("parent.html");
     let child = granted.join("child.html");
+    let restored = granted.join("restored.html");
     let denied = fixture.root.join("denied.html");
     std::fs::write(&parent, "<iframe src='child.html'></iframe>").unwrap();
     std::fs::write(&child, "<p>granted</p>").unwrap();
+    std::fs::write(
+        granted.join("probe.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+    )
+    .unwrap();
+    let probe = granted.join("restored.js");
+    std::fs::write(&probe, "document.body.dataset.restored = 'yes'").unwrap();
+    std::fs::write(&restored, "<body><script src='restored.js'></script>").unwrap();
     std::fs::write(&denied, "<p>denied</p>").unwrap();
     let url = |path: &std::path::Path| url::Url::from_file_path(path).unwrap().to_string();
+    let recovery_probe = url(&probe);
     let mut cdp = fixture.client();
     cdp.command("Page.navigate", json!({"url":url(&parent)}))
         .unwrap();
@@ -51,10 +61,13 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
     let frame = frame_of(&session, |meta| meta["url"] == url(&child));
     let id = frame["metadata"]["frame_id"].as_str().unwrap();
     let resource = frame["resource_id"].as_str().unwrap();
-    let script = format!(
-        "fetch('{}api?scope=grant', {{mode:'no-cors'}}).then(r => r.type)",
-        fixture.url
-    );
+    let script = "new Promise(resolve => {
+        const image = new Image();
+        image.onload = () => resolve(true);
+        image.onerror = () => resolve(false);
+        image.src = 'probe.svg?scope=grant';
+        document.body.append(image);
+    })";
     let world = cdp
         .command("Page.createIsolatedWorld", json!({"frameId":id}))
         .unwrap();
@@ -64,7 +77,7 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
             json!({"expression":script,"contextId":world["executionContextId"],"awaitPromise":true}),
         )
         .unwrap();
-    assert_eq!(result["result"]["value"], "opaque", "{result}");
+    assert_eq!(result["result"]["value"], true, "{result}");
     let timeout = Duration::from_secs(5);
     let before = session
         .browser_network(resource, 50, false, timeout)
@@ -82,7 +95,7 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
         "Runtime.evaluate",
         json!({"expression":script.replace("scope=grant", "scope=main-granted"), "awaitPromise":true}),
     ).unwrap();
-    assert_eq!(main_probe["result"]["value"], "opaque", "{main_probe}");
+    assert_eq!(main_probe["result"]["value"], true, "{main_probe}");
     cdp.command("Page.enable", json!({})).unwrap();
     let denied_url = json!(url(&denied));
     // The page navigates its iframe and opens the dialog on load, without any
@@ -92,7 +105,10 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
         json!({"expression":format!(r#"
         setTimeout(() => {{
             const frame = document.querySelector('iframe');
-            frame.onload = () => prompt('Your name?');
+            frame.onload = () => {{
+                frame.onload = null;
+                prompt('Your name?');
+            }};
             frame.src = {denied_url};
         }}, 0)
     "#)}),
@@ -186,6 +202,71 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
             .all(|r| r["frame_id"] != id),
         "{after}"
     );
+
+    cdp.command("Network.enable", json!({})).unwrap();
+    cdp.drain_events();
+    let restored_url = url(&restored);
+    let navigation = cdp
+        .command("Page.navigate", json!({"frameId":id, "url":restored_url}))
+        .unwrap();
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    let probe_id = loop {
+        events.extend(cdp.drain_events().events);
+        if let Some(sent) = events.iter().find(|event| {
+            event["method"] == "Network.requestWillBeSent"
+                && event["params"]["request"]["url"] == recovery_probe
+        }) {
+            assert_eq!(sent["params"]["frameId"], id, "{sent}");
+            assert_eq!(sent["params"]["loaderId"], navigation["loaderId"], "{sent}");
+            let request_id = &sent["params"]["requestId"];
+            if events.iter().any(|event| {
+                event["method"] == "Network.loadingFinished"
+                    && event["params"]["requestId"] == *request_id
+            }) {
+                break request_id.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restored document did not load its probe: {events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The network request is the first aad call after the granted document
+    // loads, and collection stayed on in the shared renderer.
+    for (resource, scope) in [(main.as_str(), "page"), (resource, "frame")] {
+        let recovery = session
+            .browser_network(resource, 50, false, timeout)
+            .unwrap();
+        assert_eq!(recovery["scope"], scope);
+        assert_eq!(
+            recovery["timeline"]["generation"],
+            before["timeline"]["generation"]
+        );
+        let rows = recovery["requests"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|row| {
+                row["url"] == recovery_probe
+                    && row["frame_id"] == id
+                    && row["request_id"] == probe_id
+                    && row["status"] == 200
+            }),
+            "{recovery}"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row["url"] == restored_url
+                    && row["frame_id"] == id
+                    && row["resource_type"] == "Document"
+            }),
+            "{recovery}"
+        );
+        assert!(
+            rows.iter().all(|row| row["url"] != denied_url),
+            "{recovery}"
+        );
+    }
 }
 
 #[test]

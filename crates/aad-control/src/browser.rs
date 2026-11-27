@@ -207,8 +207,8 @@ struct Page {
     access: crate::browser_access::BrowserAccess,
     /// Last verified access to current frames and granted frames with retained requests.
     frame_access: BTreeMap<String, FrameAccess>,
-    /// Embedding relationships from the last verified frame tree.
-    frame_parents: BTreeMap<String, String>,
+    /// Committed document identities and the parent document that embeds them.
+    frame_documents: BTreeMap<String, FrameDocument>,
     /// Whether Network is enabled for a verified session (empty id for the page).
     network_sessions: BTreeMap<String, bool>,
     /// Recent requests of the page, for browser_network.
@@ -278,6 +278,12 @@ enum FrameAccess {
     Granted,
     Denied(AutomationError),
     Detached,
+}
+
+struct FrameDocument {
+    loader: String,
+    /// The parent frame and its loader when this embedding was established.
+    parent: Option<(String, String)>,
 }
 
 /// The session's root is useful for document checks, but a session can
@@ -437,19 +443,86 @@ impl Page {
 
     fn invalidate_frame_grants(&mut self, frame_id: &str) {
         let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (child, parent) in &self.frame_parents {
-            children.entry(parent).or_default().push(child);
+        for (child, document) in &self.frame_documents {
+            if let Some((parent, _)) = &document.parent {
+                children.entry(parent).or_default().push(child);
+            }
         }
         let mut pending = vec![frame_id];
         while let Some(id) = pending.pop() {
-            if matches!(
-                self.frame_access.get(id),
-                Some(FrameAccess::Granted | FrameAccess::Detached)
-            ) {
-                self.frame_access.remove(id);
-            }
+            self.frame_access.remove(id);
             pending.extend(children.remove(id).into_iter().flatten());
         }
+    }
+
+    fn granted_parent(&self, document: &FrameDocument) -> bool {
+        document.parent.as_ref().is_none_or(|(parent, loader)| {
+            !loader.is_empty()
+                && self
+                    .frame_documents
+                    .get(parent)
+                    .is_some_and(|doc| doc.loader == *loader)
+                && matches!(self.frame_access.get(parent), Some(FrameAccess::Granted))
+        })
+    }
+
+    fn update_navigated_document(&mut self, id: &str, frame: &Value, url: &str) {
+        self.invalidate_frame_grants(id);
+        let Some(document) = self.frame_documents.get_mut(id) else {
+            return;
+        };
+        if let Some(parent) = frame["parentId"].as_str() {
+            if document
+                .parent
+                .as_ref()
+                .is_none_or(|(known, _)| known != parent)
+            {
+                self.frame_documents.remove(id);
+                return;
+            }
+        }
+        if let Some(loader) = frame["loaderId"].as_str() {
+            document.loader = loader.to_owned();
+        }
+        let document = &self.frame_documents[id];
+        if !document.loader.is_empty() && self.granted_parent(document) {
+            let access = match self.access.check_document(url) {
+                Ok(()) => FrameAccess::Granted,
+                Err(denied) => FrameAccess::Denied(denied),
+            };
+            self.frame_access.insert(id.to_owned(), access);
+        }
+    }
+
+    fn request_document_granted(&self, params: &Value, child_frame: Option<&str>) -> bool {
+        if params["documentURL"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .is_some_and(|url| self.access.check_document(url).is_err())
+        {
+            return false;
+        }
+        let Some(id) = params["frameId"].as_str().filter(|id| !id.is_empty()) else {
+            // Preflights can have no frameId. Their initiator is verified
+            // separately against the retained requests in this session.
+            return child_frame
+                .is_none_or(|id| matches!(self.frame_access.get(id), Some(FrameAccess::Granted)));
+        };
+        let Some(document) = self.frame_documents.get(id) else {
+            return false;
+        };
+        let loader = params["loaderId"].as_str().unwrap_or_default();
+        if loader.is_empty() || !self.granted_parent(document) {
+            return false;
+        }
+        if params["type"] == "Document" {
+            // The navigation request precedes commit. Authorize its actual
+            // destination under the already verified embedding document.
+            return params["request"]["url"]
+                .as_str()
+                .is_some_and(|url| self.access.check_document(url).is_ok());
+        }
+        loader == document.loader && matches!(self.frame_access.get(id), Some(FrameAccess::Granted))
     }
 
     /// Follow nested out-of-process frames.
@@ -481,6 +554,7 @@ impl Page {
         self.network.dropped_events += batch.dropped;
         if batch.dropped > 0 {
             // A lost navigation event can make a live grant stale.
+            self.frame_documents.clear();
             self.frame_access
                 .retain(|_, access| !matches!(access, FrameAccess::Granted));
             self.history
@@ -509,7 +583,7 @@ impl Page {
                     .as_str()
                     .or_else(|| params["frame"]["id"].as_str());
                 if let Some(id) = frame_id {
-                    self.invalidate_frame_grants(id);
+                    self.update_navigated_document(id, &params["frame"], url);
                 }
                 let mut details = json!({"url":url,"frame_id":frame_id,
                     "method":event["method"]});
@@ -519,19 +593,8 @@ impl Page {
             let session = event["sessionId"].as_str().unwrap_or_default();
             if self.network_sessions.get(session) == Some(&true) {
                 let child_frame = self.children.get(session).map(String::as_str);
-                let document_granted = event["method"] != REQUEST_SENT || {
-                    let params = &event["params"];
-                    let source = params["frameId"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .or(child_frame);
-                    !source.is_some_and(|id| {
-                        matches!(self.frame_access.get(id), Some(FrameAccess::Denied(_)))
-                    }) && params["documentURL"]
-                        .as_str()
-                        .filter(|url| !url.is_empty())
-                        .is_none_or(|url| self.access.check_document(url).is_ok())
-                };
+                let document_granted = event["method"] != REQUEST_SENT
+                    || self.request_document_granted(&event["params"], child_frame);
                 if self
                     .network
                     .apply(session, child_frame, document_granted, &event)
@@ -556,6 +619,23 @@ impl Page {
                     }));
                 }
                 Some(DIALOG_CLOSED) => self.dialog = None,
+                Some("Page.frameAttached") => {
+                    let params = &event["params"];
+                    if let (Some(id), Some(parent)) =
+                        (params["frameId"].as_str(), params["parentFrameId"].as_str())
+                    {
+                        let loader = self
+                            .frame_documents
+                            .get(parent)
+                            .map_or_else(String::new, |doc| doc.loader.clone());
+                        self.frame_documents
+                            .entry(id.to_owned())
+                            .or_insert_with(|| FrameDocument {
+                                loader: String::new(),
+                                parent: Some((parent.to_owned(), loader)),
+                            });
+                    }
+                }
                 Some("Page.frameDetached") if event["params"]["reason"] == "swap" => {
                     if let Some(id) = event["params"]["frameId"].as_str() {
                         self.invalidate_frame_grants(id);
@@ -851,6 +931,7 @@ impl BrowserBackend {
                 &[
                     "Page.frameNavigated",
                     "Page.navigatedWithinDocument",
+                    "Page.frameAttached",
                     "Page.frameDetached",
                     DIALOG_OPENING,
                     DIALOG_CLOSED,
@@ -923,7 +1004,7 @@ impl BrowserBackend {
                     fresh: Vec::new(),
                     access: self.access.clone(),
                     frame_access: BTreeMap::new(),
-                    frame_parents: BTreeMap::new(),
+                    frame_documents: BTreeMap::new(),
                     network_sessions: BTreeMap::new(),
                     network: NetworkLog::default(),
                     history,
@@ -1068,13 +1149,30 @@ impl BrowserBackend {
             };
             page.frame_access.insert(id.clone(), access);
         }
-        page.frame_parents = frames
+        let loaders: BTreeMap<_, _> = frames
             .iter()
-            .filter_map(|(id, entry)| {
-                entry
-                    .parent
-                    .as_ref()
-                    .map(|parent| (id.clone(), parent.clone()))
+            .map(|(id, entry)| {
+                (
+                    id.as_str(),
+                    entry.frame["loaderId"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        page.frame_documents = frames
+            .iter()
+            .filter(|(_, entry)| entry.main() || entry.parent.is_some())
+            .map(|(id, entry)| {
+                let parent = entry.parent.as_ref().map(|parent| {
+                    let loader = loaders.get(parent.as_str()).copied().unwrap_or_default();
+                    (parent.clone(), loader.to_owned())
+                });
+                (
+                    id.clone(),
+                    FrameDocument {
+                        loader: loaders[id.as_str()].to_owned(),
+                        parent,
+                    },
+                )
             })
             .collect();
         page.main_frame = Some(main.to_owned());
