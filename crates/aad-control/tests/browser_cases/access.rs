@@ -38,7 +38,11 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
     let parent = granted.join("parent.html");
     let child = granted.join("child.html");
     let denied = fixture.root.join("denied.html");
-    std::fs::write(&parent, "<iframe src='child.html'></iframe>").unwrap();
+    std::fs::write(
+        &parent,
+        "<button onclick=\"prompt('Your name?')\">Ask</button><iframe src='child.html'></iframe>",
+    )
+    .unwrap();
     std::fs::write(&child, "<p>granted</p>").unwrap();
     std::fs::write(&denied, "<p>denied</p>").unwrap();
     let url = |path: &std::path::Path| url::Url::from_file_path(path).unwrap().to_string();
@@ -80,6 +84,47 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
 
     cdp.command("Page.navigate", json!({"frameId":id,"url":url(&denied)}))
         .unwrap();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let tree = cdp.command("Page.getFrameTree", json!({})).unwrap();
+        if tree["frameTree"]["childFrames"][0]["frame"]["url"] == url(&denied) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{tree}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Only observation and input may refresh the grants before the dialog blocks the tree.
+    let prompt = find(&session, &observe(&session, &main), "button", "Ask");
+    let clicked = act(&session, prompt, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    let during_dialog = session.browser_network(&main, 50, false, timeout).unwrap();
+    assert_eq!(during_dialog["scope"], "page");
+    assert_eq!(during_dialog["frame_access_checked"], false);
+    assert_eq!(
+        during_dialog["timeline"]["generation"],
+        before["timeline"]["generation"]
+    );
+    assert!(
+        during_dialog["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["frame_id"] != id),
+        "{during_dialog}"
+    );
+    assert!(
+        during_dialog["withheld_by_grant"].as_u64().unwrap() >= 1,
+        "{during_dialog}"
+    );
+    let dialog = find(
+        &session,
+        &observe(&session, &main),
+        "alertdialog",
+        "Your name?",
+    );
+    let dismissed = act(&session, dialog, Action::Dismiss {});
+    assert!(dismissed.error.is_none(), "{dismissed:?}");
+
     // Resolve the same enumerated resource against the live document each time.
     let blocked = frame_of(&session, |meta| meta["url"] == url(&denied));
     assert_eq!(blocked["resource_id"], resource);

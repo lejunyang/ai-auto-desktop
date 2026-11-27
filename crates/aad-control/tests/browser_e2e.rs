@@ -3173,7 +3173,11 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
     let fixture = Fixture::new();
     let (session, _) = session_for(&fixture);
     let main = main_of(&session, &fixture.page_id);
-    let same = frame_of(&session, |meta| meta["out_of_process"] == false);
+    let same = frame_of(&session, |meta| {
+        meta["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/frame"))
+    });
     let cross = frame_of(&session, |meta| meta["out_of_process"] == true);
     let same_id = same["metadata"]["frame_id"].as_str().unwrap();
     let cross_id = cross["metadata"]["frame_id"].as_str().unwrap();
