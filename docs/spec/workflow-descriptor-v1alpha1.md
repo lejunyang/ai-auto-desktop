@@ -108,6 +108,8 @@ script 必须运行在独立进程/容器中；Python `eval/exec`、Node `vm`、
 
 当前 v0 中，`assign` 是 `vars.<name>` 到 literal/expression 的非空映射，不支持 `vars.<name>.<field>` 这类嵌套写入。所有右值先在旧 context 中求值并校验，之后原子提交；不可变变量、未知变量或类型不匹配报错。
 
+编译时，右值中确定求值的 `vars.name` 和 `vars["name"]` 必须引用 `variables` 中已声明的变量，允许读取不可变变量。动态下标、可能被短路跳过的读取和局部绑定遮蔽后的 `vars` 由运行时求值。
+
 ### 5.4 `if` 和 `switch`
 
 `if` 需要 `condition` 与非空 `then`，可含 `else`。`switch.cases[]` 按顺序包含完整布尔表达式 `when` 和 `steps`；只执行第一个为 true 的 case，否则执行可选 `default`。不采用隐式 equals-only 语义。
