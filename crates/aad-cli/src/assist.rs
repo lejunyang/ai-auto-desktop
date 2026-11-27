@@ -1467,6 +1467,7 @@ fn not_pasted(report: &Value) -> (&'static str, &'static str) {
             "lost",
             "another program took the clipboard before the program in front read it",
         ),
+        Some("reader_refused") => ("reader_refused", "could not verify that the image reader belongs to the focused window"),
         _ => (
             "not_asked",
             "the program in front did not ask for the paste (is a text field or folder focused?)",

@@ -13,9 +13,11 @@
 //! presses the key only once it has kept it for a moment, and when it cannot
 //! keep it says so, so text can be typed instead.
 use aad_platform::clip::{Clip, Copied, Pasting, Press};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use x11rb::connection::{Connection, RequestConnection as _};
+use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
     SelectionNotifyEvent, SelectionRequestEvent, Window, WindowClass, SELECTION_NOTIFY_EVENT,
@@ -492,6 +494,102 @@ fn focused_clients(side: &Side) -> Vec<u32> {
     bases
 }
 
+/// The local PID for an X resource, as reported by the server.
+fn client_pid(side: &Side, window: Window) -> Option<u32> {
+    let reply = side
+        .conn
+        .res_query_client_ids(&[ClientIdSpec {
+            client: window,
+            mask: ClientIdMask::LOCAL_CLIENT_PID,
+        }])
+        .ok()?
+        .reply()
+        .ok()?;
+    match reply.ids.as_slice() {
+        [id] => match id.value.as_slice() {
+            [pid] => Some(*pid),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Only a terminal process with one pseudoterminal can identify its focused
+/// session this way. A multi-tab process needs a per-window mapping.
+fn single_pty(pid: u32) -> Option<u64> {
+    let mut tty = None;
+    for fd in std::fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()? {
+        let info = std::fs::read_to_string(fd.ok()?.path()).ok()?;
+        for index in info
+            .lines()
+            .filter_map(|line| line.strip_prefix("tty-index:"))
+        {
+            let index: u32 = index.trim().parse().ok()?;
+            let device = std::fs::metadata(format!("/dev/pts/{index}")).ok()?.rdev();
+            if tty.is_some_and(|previous| previous != device) {
+                return None;
+            }
+            tty = Some(device);
+        }
+    }
+    tty
+}
+
+fn foreground_job(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let group: i32 = fields.next()?.parse().ok()?;
+    let tty: u32 = fields.nth(1)?.parse().ok()?;
+    let foreground: i32 = fields.next()?.parse().ok()?;
+    (tty != 0 && group > 0 && group == foreground).then_some((parent, u64::from(tty)))
+}
+
+#[derive(PartialEq)]
+struct Terminal {
+    window: Window,
+    tty: u64,
+}
+
+impl Terminal {
+    fn focused(side: &Side) -> Option<Self> {
+        let window = side.conn.get_input_focus().ok()?.reply().ok()?.focus;
+        if window <= 1 || window == side.root {
+            return None;
+        }
+        Some(Self {
+            window,
+            tty: single_pty(client_pid(side, window)?)?,
+        })
+    }
+
+    fn owns_reader(&self, side: &Side, requestor: Window) -> bool {
+        if Self::focused(side).as_ref() != Some(self) {
+            return false;
+        }
+        let Some(mut pid) = client_pid(side, requestor) else {
+            return false;
+        };
+        // Walk foreground parents only. Crossing to a different tty requires
+        // its parent to own the nested master (e.g. a terminal recorder).
+        let mut child_tty = None;
+        for _ in 0..32 {
+            let Some((parent, tty)) = foreground_job(pid) else {
+                break;
+            };
+            if child_tty.is_some_and(|child| child != tty && single_pty(pid) != Some(child)) {
+                break;
+            }
+            if tty == self.tty {
+                return true;
+            }
+            child_tty = Some(tty);
+            pid = parent;
+        }
+        false
+    }
+}
+
 /// Owns CLIPBOARD with `saved` until another client takes it (or an hour
 /// passes), so what the person copied before the paste is still there.
 fn restore(saved: Vec<Item>) {
@@ -539,6 +637,9 @@ struct Owner<'a> {
     marker: Vec<Item>,
     clients: Vec<u32>,
     mask: u32,
+    image: Option<&'a Item>,
+    terminal: Option<Terminal>,
+    image_refused: bool,
     taken: Option<Instant>,
     takes: u32,
     refused: u32,
@@ -565,23 +666,40 @@ impl Owner<'_> {
     fn step(&mut self) -> Result<bool> {
         match self.side.conn.poll_for_event() {
             Ok(Some(Event::SelectionRequest(request))) => {
-                let from_target = self.clients.is_empty()
+                let from_target = (self.clients.is_empty() && self.image.is_none())
                     || self.clients.contains(&(request.requestor & !self.mask));
+                let helper = !from_target
+                    && self.image.is_some_and(|image| {
+                        (request.target == self.targets || request.target == image.target)
+                            && self.terminal.as_ref().is_some_and(|terminal| {
+                                terminal.owns_reader(self.side, request.requestor)
+                            })
+                    });
                 if self.asked.len() < 16 {
                     self.asked.push(format!(
                         "{} {} {}",
                         self.side.describe(request.requestor),
                         self.side.name(request.target),
-                        if from_target { "served" } else { "refused" }
+                        if from_target || helper {
+                            "served"
+                        } else {
+                            "refused"
+                        }
                     ));
                 }
-                if from_target {
-                    if serve(self.side, &request, self.items, self.targets) {
-                        self.taken = Some(Instant::now());
-                    }
+                let offered = if from_target {
+                    self.items
+                } else if let Some(image) = self.image.filter(|_| helper) {
+                    std::slice::from_ref(image)
                 } else {
                     self.refused += 1;
-                    serve(self.side, &request, &self.marker, self.targets);
+                    self.image_refused |= self
+                        .image
+                        .is_some_and(|image| request.target == image.target);
+                    &self.marker
+                };
+                if serve(self.side, &request, offered, self.targets) && (from_target || helper) {
+                    self.taken = Some(Instant::now());
                 }
                 Ok(false)
             }
@@ -664,6 +782,9 @@ pub fn paste(clip: Clip, press: Press) -> Pasting {
             save(&side, clipboard, SAVE_BUDGET)
         };
         let saved_ms = u64::try_from(saving.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let png = side.atom("image/png")?;
+        let image = items.iter().find(|item| item.target == png);
+        let terminal = image.and_then(|_| Terminal::focused(&side));
         let mut owner = Owner {
             side: &side,
             clipboard,
@@ -677,6 +798,9 @@ pub fn paste(clip: Clip, press: Press) -> Pasting {
             }],
             clients: focused_clients(&side),
             mask: side.conn.setup().resource_id_mask,
+            image,
+            terminal: None,
+            image_refused: false,
             taken: None,
             takes: 0,
             refused: 0,
@@ -689,6 +813,7 @@ pub fn paste(clip: Clip, press: Press) -> Pasting {
                 "takers": owner.takers, "asked": owner.asked, "saved_ms": saved_ms}));
         }
         let pressing = std::thread::spawn(press);
+        owner.terminal = terminal;
         let deadline = Instant::now() + Duration::from_secs(if files { 10 } else { 5 });
         let quiet = Duration::from_millis(if files { 1_500 } else { 400 });
         let mut lost = false;
@@ -728,7 +853,14 @@ pub fn paste(clip: Clip, press: Press) -> Pasting {
             "restored": !lost, "refused": owner.refused, "takes": owner.takes,
             "takers": owner.takers, "asked": owner.asked, "saved_ms": saved_ms});
         if !pasted {
-            report["reason"] = (if lost { "lost" } else { "not_asked" }).into();
+            report["reason"] = (if lost {
+                "lost"
+            } else if owner.image_refused {
+                "reader_refused"
+            } else {
+                "not_asked"
+            })
+            .into();
             report["type_instead"] = typeable.into();
         }
         Ok(report)
