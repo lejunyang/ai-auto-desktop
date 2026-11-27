@@ -453,14 +453,14 @@
       }
       return {viewport,text:full.slice(0,max),characters:full.length,text_truncated:full.length>max,tables,table_count:all.length,tables_truncated:cut||all.length>tables.length};
     },
-    act: args => {
+    act: (args, captureDownloadSource) => {
       const found=check(args); if(found.error) return found;
       const el=found.el;
       if(args.action==='click') {
         const result={submitted:true,native_operation:'HTMLElement.click',trusted_event:false};
-        if(el instanceof HTMLAnchorElement && el.getAttribute('href')?.trim() &&
+        if(captureDownloadSource && el instanceof HTMLAnchorElement && el.getAttribute('href')?.trim() &&
            ['http:','https:','blob:'].includes(el.protocol)) {
-          result.download_source={href:el.href,download_attribute:el.hasAttribute('download')};
+          result.download_source={href:el.href};
         }
         el.click();
         return result;

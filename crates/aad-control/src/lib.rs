@@ -1079,7 +1079,7 @@ impl Session {
         request: &Request,
         cancellation: aad_runtime::CancellationToken,
     ) -> Response {
-        let result = self.run(request, cancellation);
+        let result = self.run(request, cancellation, None);
         let applied = match request.operation {
             Operation::CollectTable { .. } => result
                 .as_ref()
@@ -1117,6 +1117,7 @@ impl Session {
         &self,
         request: &Request,
         cancellation: aad_runtime::CancellationToken,
+        download_source: Option<&mut Option<browser::export::DownloadSource>>,
     ) -> Result<Value> {
         if request.request_id.is_empty()
             || request.request_id.len() > 128
@@ -1228,7 +1229,7 @@ impl Session {
                 if self.closed.load(Ordering::SeqCst) {
                     return Err(error("CONTROL.SESSION_CLOSED", "session is closed"));
                 }
-                self.dispatch(&request.operation, &context)
+                self.dispatch(&request.operation, &context, download_source)
             });
             let tracked = track
                 .filter(|_| context.phase.load(Ordering::SeqCst) == 1)
@@ -1269,7 +1270,12 @@ impl Session {
             .is_none_or(|ids| ids.contains(id))
     }
 
-    fn dispatch(&self, operation: &Operation, context: &Context) -> Result<Value> {
+    fn dispatch(
+        &self,
+        operation: &Operation,
+        context: &Context,
+        download_source: Option<&mut Option<browser::export::DownloadSource>>,
+    ) -> Result<Value> {
         match operation {
             Operation::BrowserNetwork { resource_id, limit } => {
                 if *limit == 0 || *limit > 500 {
@@ -1674,7 +1680,13 @@ impl Session {
                             action,
                             context,
                         ),
-                        None => backend.act(&observation.raw, node, action, context),
+                        None => match download_source {
+                            Some(source) => self.browser.as_ref()
+                                .filter(|_| observation.provider == browser::PROVIDER)
+                                .ok_or_else(|| error("CONTROL.ACTION_UNSUPPORTED", "download export requires Chromium"))?
+                                .act_with_source(&observation.raw, node, action, context, Some(source)),
+                            None => backend.act(&observation.raw, node, action, context),
+                        },
                     },
                 };
                 self.state

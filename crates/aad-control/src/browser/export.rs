@@ -1,4 +1,4 @@
-use crate::{error, Result, Session};
+use crate::{error, Action, Operation, Request, Result, Session, Target};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,8 +20,10 @@ pub struct ExpectedFile {
     pub sha256: Option<String>,
 }
 
+/// The URL is kept inside export verification, where the comparison is exact.
+#[derive(Deserialize)]
 pub struct DownloadSource {
-    pub href: String,
+    href: String,
 }
 
 pub(super) fn safe_filename(name: &str) -> bool {
@@ -58,6 +60,26 @@ pub struct DownloadCursor {
 }
 
 impl Session {
+    pub fn click_for_export(
+        &self,
+        target: Target,
+        timeout_ms: u64,
+        cancellation: aad_runtime::CancellationToken,
+    ) -> Result<Option<DownloadSource>> {
+        let mut request = Request::new(
+            Some(self.id().to_owned()),
+            Operation::Act {
+                target,
+                action: Action::click(),
+                verify: None,
+            },
+        );
+        request.timeout_ms = timeout_ms;
+        let mut source = None;
+        self.run(&request, cancellation, Some(&mut source))?;
+        Ok(source)
+    }
+
     pub fn download_cursor(&self, timeout: Duration) -> Result<DownloadCursor> {
         let list = self.browser_downloads(timeout)?;
         if list["tracking"] != true {
