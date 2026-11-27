@@ -30,6 +30,86 @@ fn wait_for_url(fixture: &Fixture, url: &str) {
 
 #[test]
 #[ignore = "real sandboxed Chromium"]
+fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let granted = fixture.root.join("granted");
+    std::fs::create_dir(&granted).unwrap();
+    let parent = granted.join("parent.html");
+    let child = granted.join("child.html");
+    let denied = fixture.root.join("denied.html");
+    std::fs::write(&parent, "<iframe src='child.html'></iframe>").unwrap();
+    std::fs::write(&child, "<p>granted</p>").unwrap();
+    std::fs::write(&denied, "<p>denied</p>").unwrap();
+    let url = |path: &std::path::Path| url::Url::from_file_path(path).unwrap().to_string();
+    let mut cdp = fixture.client();
+    cdp.command("Page.navigate", json!({"url":url(&parent)}))
+        .unwrap();
+    wait_for_url(&fixture, &url(&parent));
+    let session = granted_session(&fixture, BrowserAccess::new(&[granted], &[]).unwrap());
+    let main = main_of(&session, &fixture.page_id);
+    let frame = frame_of(&session, |meta| meta["url"] == url(&child));
+    let id = frame["metadata"]["frame_id"].as_str().unwrap();
+    let resource = frame["resource_id"].as_str().unwrap();
+    let script = format!(
+        "fetch('{}api?scope=grant', {{mode:'no-cors'}}).then(r => r.type)",
+        fixture.url
+    );
+    let world = cdp
+        .command("Page.createIsolatedWorld", json!({"frameId":id}))
+        .unwrap();
+    let result = cdp
+        .command(
+            "Runtime.evaluate",
+            json!({"expression":script,"contextId":world["executionContextId"],"awaitPromise":true}),
+        )
+        .unwrap();
+    assert_eq!(result["result"]["value"], "opaque", "{result}");
+    let timeout = Duration::from_secs(5);
+    let before = session
+        .browser_network(resource, 50, false, timeout)
+        .unwrap();
+    assert!(
+        before["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| { r["frame_id"] == id && r["url"].as_str().unwrap().contains("scope=grant") }),
+        "{before}"
+    );
+
+    cdp.command("Page.navigate", json!({"frameId":id,"url":url(&denied)}))
+        .unwrap();
+    // Resolve the same enumerated resource against the live document each time.
+    let blocked = frame_of(&session, |meta| meta["url"] == url(&denied));
+    assert_eq!(blocked["resource_id"], resource);
+    assert_eq!(blocked["metadata"]["access_error"]["code"], "POLICY.DENIED");
+    assert_eq!(
+        session
+            .browser_network(resource, 50, false, timeout)
+            .unwrap_err()
+            .code,
+        "POLICY.DENIED"
+    );
+    let after = session.browser_network(&main, 50, false, timeout).unwrap();
+    assert_eq!(after["scope"], "page");
+    assert_eq!(
+        after["timeline"]["generation"],
+        before["timeline"]["generation"]
+    );
+    assert!(after["withheld_by_grant"].as_u64().unwrap() >= 1, "{after}");
+    assert!(
+        after["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["frame_id"] != id),
+        "{after}"
+    );
+}
+
+#[test]
+#[ignore = "real sandboxed Chromium"]
 fn file_document_grants_cover_navigation_actual_click_and_fresh_access_checks() {
     let _serial = serial();
     let fixture = Fixture::with_automation(true);

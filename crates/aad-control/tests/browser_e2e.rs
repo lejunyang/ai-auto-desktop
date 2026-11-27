@@ -3168,6 +3168,156 @@ fn secret_child_fields_block_capture_only_while_they_remain_visible() {
 
 #[test]
 #[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (session, _) = session_for(&fixture);
+    let main = main_of(&session, &fixture.page_id);
+    let same = frame_of(&session, |meta| meta["out_of_process"] == false);
+    let cross = frame_of(&session, |meta| meta["out_of_process"] == true);
+    let same_id = same["metadata"]["frame_id"].as_str().unwrap();
+    let cross_id = cross["metadata"]["frame_id"].as_str().unwrap();
+    let timeout = Duration::from_secs(5);
+    let read = |resource, limit| session.browser_network(resource, limit, false, timeout);
+
+    // The independent CDP connection identifies the renderer that emitted each request.
+    let mut cdp = fixture.client();
+    cdp.command(
+        "Target.setAutoAttach",
+        json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}),
+    )
+    .unwrap();
+    cdp.command("Network.enable", json!({})).unwrap();
+    let child = cdp
+        .drain_events()
+        .events
+        .into_iter()
+        .find(|event| {
+            event["method"] == "Target.attachedToTarget"
+                && event["params"]["targetInfo"]["targetId"] == cross_id
+        })
+        .unwrap();
+    let child_session = child["params"]["sessionId"].as_str().unwrap();
+    cdp.session_command(Some(child_session), "Network.enable", json!({}))
+        .unwrap();
+    let evaluate = |cdp: &mut aad_browser::cdp::Client, session, expression| {
+        let result = cdp
+            .session_command(
+                session,
+                "Runtime.evaluate",
+                json!({"expression":expression,"awaitPromise":true,"returnByValue":true}),
+            )
+            .unwrap();
+        assert_eq!(result["result"]["value"], 200, "{result}");
+    };
+    evaluate(
+        &mut cdp,
+        None,
+        "frames[0].fetch('/api?scope=same').then(async r => { await r.text(); return r.status })",
+    );
+    evaluate(
+        &mut cdp,
+        Some(child_session),
+        "fetch('/api?scope=cross').then(async r => { await r.text(); return r.status })",
+    );
+    evaluate(
+        &mut cdp,
+        None,
+        "fetch('/api?scope=main').then(async r => { await r.text(); return r.status })",
+    );
+    let events = cdp.drain_events().events;
+    let probes = |url: &str| url.contains("/api?scope=");
+    let page = read(&main, 50).unwrap();
+    assert_eq!(page["scope"], "page");
+    assert!(page["frame_id"].is_null());
+    assert_eq!(page["summary"]["counts_over"], "returned requests only");
+    let requests = page["requests"].as_array().unwrap();
+    let samples: Vec<_> = requests
+        .iter()
+        .filter(|row| probes(row["url"].as_str().unwrap()))
+        .collect();
+    assert_eq!(samples.len(), 3, "{page}");
+    for sample in samples {
+        let sent = events
+            .iter()
+            .find(|event| {
+                event["method"] == "Network.requestWillBeSent"
+                    && event["params"]["request"]["url"] == sample["url"]
+            })
+            .unwrap();
+        assert_eq!(sample["frame_id"], sent["params"]["frameId"]);
+        assert_eq!(sample["request_id"], sent["params"]["requestId"]);
+        assert_eq!(sample["frame_state"], "live");
+        assert_eq!(sample["status"], 200);
+        assert_eq!(sample["state"], "finished");
+        assert!(sample.get("body").is_none());
+    }
+    for (resource, id, marker) in [(&same, same_id, "same"), (&cross, cross_id, "cross")] {
+        let resource = resource["resource_id"].as_str().unwrap();
+        let response = read(resource, 1).unwrap();
+        assert_eq!(response["scope"], "frame");
+        assert_eq!(response["frame_id"], id);
+        assert_eq!(response["held"], page["held"]);
+        let rows = response["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["frame_id"], id);
+        assert!(
+            rows[0]["url"].as_str().unwrap().ends_with(marker),
+            "{response}"
+        );
+    }
+    let last = read(&main, 1).unwrap();
+    assert!(last["requests"][0]["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("scope=main"));
+    assert_eq!(last["omitted_by_limit"], requests.len() - 1);
+
+    let prompt = find(&session, &observe(&session, &main), "button", "Ask");
+    let clicked = act(&session, prompt, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    let blocked_page = read(&main, 50).unwrap();
+    assert_eq!(blocked_page["scope"], "page");
+    assert_eq!(blocked_page["frame_access_checked"], false);
+    assert!(blocked_page["frame_scope_unavailable"].is_null());
+    let blocked_frame = read(cross["resource_id"].as_str().unwrap(), 50).unwrap();
+    assert_eq!(blocked_frame["scope"], "page");
+    assert_eq!(blocked_frame["requests"], blocked_page["requests"]);
+    assert!(blocked_frame["frame_scope_unavailable"].is_string());
+    let dialog = find(
+        &session,
+        &observe(&session, &main),
+        "alertdialog",
+        "Your name?",
+    );
+    let dismissed = act(&session, dialog, Action::Dismiss {});
+    assert!(dismissed.error.is_none(), "{dismissed:?}");
+
+    page_value(
+        &fixture,
+        "document.querySelectorAll('iframe').forEach(f => f.remove())",
+    );
+    assert_eq!(
+        read(same["resource_id"].as_str().unwrap(), 50)
+            .unwrap_err()
+            .code,
+        "CONTROL.STALE_TARGET",
+    );
+    let page = read(&main, 50).unwrap();
+    for frame in [same_id, cross_id] {
+        assert!(
+            page["requests"].as_array().unwrap().iter().any(|row| {
+                row["frame_id"] == frame
+                    && row["frame_state"] == "detached"
+                    && probes(row["url"].as_str().unwrap())
+            }),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
 fn pages_emulate_devices_list_storage_and_requests_and_clear_site_data() {
     let _serial = serial();
     let fixture = Fixture::new();

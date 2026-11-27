@@ -203,18 +203,12 @@ struct Page {
     drag: Option<Value>,
     /// Out-of-process frames attached to this connection: CDP session id to frame id.
     children: BTreeMap<String, String>,
-    fresh: Vec<FrameAttachment>,
-    /// Child sessions with Network collection enabled.
-    network_sessions: BTreeSet<String>,
+    fresh: Vec<String>,
+    /// Whether Network is enabled for each child with a verified document.
+    network_sessions: BTreeMap<String, bool>,
     /// Recent requests of the page, for browser_network.
     network: NetworkLog,
     history: std::sync::Arc<Mutex<DiagnosticHistory>>,
-}
-
-struct FrameAttachment {
-    session: String,
-    parent_session: Option<String>,
-    url: String,
 }
 
 /// Bounded history survives page connection replacement within this backend.
@@ -268,6 +262,9 @@ impl DiagnosticHistory {
 #[derive(Default)]
 struct NetworkLog {
     entries: std::collections::VecDeque<Value>,
+    access: crate::browser_access::BrowserAccess,
+    /// Last verified grants for live frames and retained requests.
+    readable_frames: BTreeMap<String, FramePresence>,
     /// Requests evicted from the bounded request cache.
     dropped: u64,
     /// Raw CDP events lost before consumption; not a request count.
@@ -275,7 +272,36 @@ struct NetworkLog {
     seen: u64,
 }
 
+#[derive(Clone, Copy)]
+enum FramePresence {
+    Live,
+    Detached,
+}
+
 impl NetworkLog {
+    fn remember_frame_grants(
+        &mut self,
+        frames: &[(String, FrameEntry)],
+        denied: &BTreeMap<String, AutomationError>,
+    ) {
+        let retained: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry["frame_id"].as_str())
+            .collect();
+        self.readable_frames.retain(|id, presence| {
+            *presence = FramePresence::Detached;
+            retained.contains(id.as_str())
+        });
+        for (id, _) in frames {
+            if denied.contains_key(id) {
+                self.readable_frames.remove(id);
+            } else {
+                self.readable_frames.insert(id.clone(), FramePresence::Live);
+            }
+        }
+    }
+
     /// Fold one event in; false if it is not a network event.
     fn apply(&mut self, session: &str, child_frame: Option<&str>, event: &Value) -> bool {
         let params = &event["params"];
@@ -304,10 +330,15 @@ impl NetworkLog {
                 }
                 self.seen += 1;
                 let url = params["request"]["url"].as_str().unwrap_or_default();
+                let document_granted = params["documentURL"]
+                    .as_str()
+                    .filter(|url| !url.is_empty())
+                    .is_none_or(|url| self.access.check_document(url).is_ok());
                 self.entries.push_back(json!({
                     "request_id": id,
                     "session": session,
                     "frame_id": params["frameId"].as_str().filter(|id| !id.is_empty()).or(child_frame),
+                    "document_granted": document_granted,
                     "method": params["request"]["method"],
                     "url": aad_browser::recording::network::redact_url(url).chars().take(2048).collect::<String>(),
                     "resource_type": params["type"],
@@ -365,39 +396,20 @@ static NETWORK_BUFFERS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
 );
 
 impl Page {
-    /// Follow nested out-of-process frames and start their request journals.
+    /// Follow nested out-of-process frames.
     /// A frame that went away meanwhile is dropped by its detach event.
-    fn adopt(&mut self, access: &crate::browser_access::BrowserAccess) {
+    fn adopt(&mut self) {
         self.sync_dialog();
         while self.dialog.is_none() && !self.fresh.is_empty() {
-            for attachment in std::mem::take(&mut self.fresh) {
-                let session = attachment.session;
-                let Some(frame) = self.children.get(&session) else {
+            for session in std::mem::take(&mut self.fresh) {
+                if !self.children.contains_key(&session) {
                     continue;
-                };
+                }
                 let _ = self.client.session_command(
                     Some(&session),
                     "Target.setAutoAttach",
                     AUTO_ATTACH.clone(),
                 );
-                let parent_collected = attachment
-                    .parent_session
-                    .as_ref()
-                    .is_none_or(|parent| self.network_sessions.contains(parent));
-                if !parent_collected || access.check_document(&attachment.url).is_err() {
-                    self.history.lock().unwrap().record(
-                        "frame_not_collected",
-                        json!({"frame_id":frame,"reason":"frame document or ancestor is outside the grant"}),
-                    );
-                    continue;
-                }
-                if self
-                    .client
-                    .session_command(Some(&session), "Network.enable", NETWORK_BUFFERS.clone())
-                    .is_ok()
-                {
-                    self.network_sessions.insert(session);
-                }
             }
             self.sync_dialog();
         }
@@ -437,7 +449,7 @@ impl Page {
                 self.history.lock().unwrap().record("navigation", details);
             }
             let session = event["sessionId"].as_str().unwrap_or_default();
-            if (session.is_empty() || self.network_sessions.contains(session))
+            if (session.is_empty() || self.network_sessions.get(session) == Some(&true))
                 && self.network.apply(
                     session,
                     self.children.get(session).map(String::as_str),
@@ -472,14 +484,7 @@ impl Page {
                     ) {
                         if self.children.len() < MAX_CHILD_FRAMES {
                             self.children.insert(session.into(), frame.into());
-                            self.fresh.push(FrameAttachment {
-                                session: session.into(),
-                                parent_session: event["sessionId"].as_str().map(str::to_owned),
-                                url: params["targetInfo"]["url"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .into(),
-                            });
+                            self.fresh.push(session.into());
                         }
                     }
                 }
@@ -832,15 +837,18 @@ impl BrowserBackend {
                     drag: None,
                     children: BTreeMap::new(),
                     fresh: Vec::new(),
-                    network_sessions: BTreeSet::new(),
-                    network: NetworkLog::default(),
+                    network_sessions: BTreeMap::new(),
+                    network: NetworkLog {
+                        access: self.access.clone(),
+                        ..Default::default()
+                    },
                     history,
                 },
             );
         }
         let page = pages.get_mut(&target.id).unwrap();
         page.client.set_deadline(deadline);
-        page.adopt(&self.access);
+        page.adopt();
         Ok(page)
     }
 
@@ -850,6 +858,15 @@ impl BrowserBackend {
         page_id: &str,
         timeout: Duration,
         f: impl FnOnce(&mut Page) -> Result<T>,
+    ) -> Result<T> {
+        self.with_page_frames(page_id, timeout, |page, _| f(page))
+    }
+
+    fn with_page_frames<T>(
+        &self,
+        page_id: &str,
+        timeout: Duration,
+        f: impl FnOnce(&mut Page, Option<&[(String, FrameEntry)]>) -> Result<T>,
     ) -> Result<T> {
         let deadline = Instant::now() + timeout;
         if self.closed.load(Ordering::SeqCst) {
@@ -872,20 +889,25 @@ impl BrowserBackend {
         }
         pages.retain(|id, _| targets.iter().any(|target| target.id == *id));
         let page = self.page(&mut pages, target, deadline)?;
-        if let Some(dialog) = &page.dialog {
-            self.access
-                .check_document(dialog["url"].as_str().unwrap_or_default())?;
-        } else {
-            let frames = self.access_frames(page)?;
-            let (id, _) = frames
-                .iter()
-                .find(|(_, entry)| entry.main())
-                .ok_or_else(|| {
-                    error("CONTROL.STALE_TARGET", "browser main frame is unavailable")
-                })?;
-            self.check_frame_access(&frames, id)?;
-        }
-        let result = f(page);
+        let result = (|| {
+            if let Some(dialog) = &page.dialog {
+                self.access
+                    .check_document(dialog["url"].as_str().unwrap_or_default())?;
+                f(page, None)
+            } else {
+                let frames = self.access_frames(page)?;
+                let (id, _) = frames
+                    .iter()
+                    .find(|(_, entry)| entry.main())
+                    .ok_or_else(|| {
+                        error("CONTROL.STALE_TARGET", "browser main frame is unavailable")
+                    })?;
+                self.check_frame_access(&frames, id)?;
+                page.main_frame = Some(id.clone());
+                self.collect_child_network(page, &frames);
+                f(page, Some(&frames))
+            }
+        })();
         if self.closed.load(Ordering::SeqCst) {
             self.clear_context(&mut pages, Instant::now() + Duration::from_millis(100));
         }
@@ -987,6 +1009,56 @@ impl BrowserBackend {
                         "browser frame has no verified main document",
                     ))
                 }
+            }
+        }
+    }
+
+    fn denied_frames(&self, frames: &[(String, FrameEntry)]) -> BTreeMap<String, AutomationError> {
+        frames
+            .iter()
+            .filter_map(|(id, _)| {
+                self.check_frame_access(frames, id)
+                    .err()
+                    .map(|error| (id.clone(), error))
+            })
+            .collect()
+    }
+
+    fn collect_child_network(&self, page: &mut Page, frames: &[(String, FrameEntry)]) {
+        // An attaching OOPIF can announce an empty target URL. Use the
+        // renderer's current frame tree and verify every embedding document.
+        for (session, frame) in &page.children {
+            if !frames.iter().any(|(id, entry)| {
+                id == frame
+                    && entry.session.as_deref() == Some(session)
+                    && entry.frame["url"]
+                        .as_str()
+                        .is_some_and(|url| !url.is_empty())
+            }) {
+                continue;
+            }
+            let granted = self.check_frame_access(frames, frame).is_ok();
+            let previous = page.network_sessions.get(session).copied();
+            if previous == Some(granted) {
+                continue;
+            }
+            if granted {
+                if page
+                    .client
+                    .session_command(Some(session), "Network.enable", NETWORK_BUFFERS.clone())
+                    .is_ok()
+                {
+                    page.network_sessions.insert(session.clone(), true);
+                }
+            } else {
+                page.network_sessions.insert(session.clone(), false);
+                if previous == Some(true) {
+                    let _ =
+                        page.client
+                            .session_command(Some(session), "Network.disable", json!({}));
+                }
+                page.history.lock().unwrap().record("frame_not_collected",
+                    json!({"frame_id":frame,"reason":"frame document or ancestor is outside the grant"}));
             }
         }
     }
@@ -2355,14 +2427,9 @@ impl Backend for BrowserBackend {
                 .map(|(id, _)| id.clone())
                 .ok_or_else(|| error("BROWSER.BAD_RESULT", "missing main frame"))?;
             page.main_frame = Some(root.clone());
-            let denied: BTreeMap<String, AutomationError> = map
-                .iter()
-                .filter_map(|(id, _)| {
-                    self.check_frame_access(&map, id)
-                        .err()
-                        .map(|error| (id.clone(), error))
-                })
-                .collect();
+            let denied = self.denied_frames(&map);
+            page.network.remember_frame_grants(&map, &denied);
+            self.collect_child_network(page, &map);
             for (id, entry) in map.into_iter().take(64) {
                 let selector = json!({"page_id": target.id, "frame_id": id});
                 let main = id == root;
@@ -3039,7 +3106,7 @@ impl BrowserBackend {
         })
     }
 
-    /// The page's most recent requests since this session attached to it,
+    /// The selected page or frame's recent requests since collection started,
     /// newest last. With `bodies`, finished text responses carry up to 4096
     /// characters of their body, sensitive JSON fields redacted.
     pub fn read_network(
@@ -3050,11 +3117,56 @@ impl BrowserBackend {
         timeout: Duration,
     ) -> Result<Value> {
         let page_id = selector["page_id"].as_str().unwrap_or_default();
-        self.with_page_state(page_id, timeout, |page| {
-            page.adopt(&self.access);
+        let frame_id = selector["frame_id"].as_str().unwrap_or_default();
+        self.with_page_frames(page_id, timeout, |page, frames| {
+            page.sync_dialog();
+            let main = page.main_frame.as_deref().unwrap_or(page_id);
+            let page_selected = frame_id == page_id || frame_id == main;
+            let frame_access_checked = frames.is_some() && page.dialog.is_none();
+            let frame_scope = (!page_selected && frame_access_checked).then_some(frame_id);
+            let frame_scope_unavailable = (!page_selected && frame_scope.is_none())
+                .then_some("a JavaScript dialog blocks frame verification");
+            if let Some(frames) = frames {
+                let denied = self.denied_frames(frames);
+                page.network.remember_frame_grants(frames, &denied);
+                // A refused selector does not make the page connection or its log stale.
+                if let Some(frame) = frame_scope {
+                    if !frames.iter().any(|(id, _)| id == frame) {
+                        return Ok(Err(error("CONTROL.STALE_TARGET", "browser frame was detached")));
+                    }
+                    if let Some(denied) = denied.get(frame) {
+                        return Ok(Err(denied.clone()));
+                    }
+                }
+            }
             let log = &page.network;
-            let skip = log.entries.len().saturating_sub(limit);
-            let mut requests: Vec<Value> = log.entries.iter().skip(skip).cloned().collect();
+            let mut withheld_by_grant = 0;
+            let visible: Vec<_> = log.entries.iter().filter_map(|request| {
+                let source = request["frame_id"].as_str();
+                if frame_scope.is_some() && frame_scope != source {
+                    return None;
+                }
+                let state = match source {
+                    None => Some("unknown"),
+                    Some(id) if !frame_access_checked && id == main => Some("live"),
+                    Some(id) => log.readable_frames.get(id).map(|presence| match presence {
+                        FramePresence::Live => "live",
+                        FramePresence::Detached => "detached",
+                    }),
+                };
+                if let Some(state) = state.filter(|_| request["document_granted"] == true) {
+                    Some((request, state))
+                } else {
+                    withheld_by_grant += 1;
+                    None
+                }
+            }).collect();
+            let skip = visible.len().saturating_sub(limit);
+            let mut requests: Vec<Value> = visible.into_iter().skip(skip).map(|(entry, state)| {
+                let mut request = entry.clone();
+                request["frame_state"] = json!(state);
+                request
+            }).collect();
             let (dropped, seen, held) = (log.dropped, log.seen, log.entries.len());
             if bodies && page.dialog.is_none() {
                 for request in requests.iter_mut().filter(|r| {
@@ -3097,6 +3209,7 @@ impl BrowserBackend {
                 if let Some(object) = request.as_object_mut() {
                     object.remove("started");
                     object.remove("session");
+                    object.remove("document_granted");
                 }
             }
             // Summarize only the returned window; never infer authentication
@@ -3109,10 +3222,15 @@ impl BrowserBackend {
                 }
             }
             let summary = network_summary(&requests);
-            Ok(json!({
+            Ok(Ok(json!({
                 "requests": requests,
                 "summary": summary,
                 "page_id": page_id,
+                "scope": if frame_scope.is_some() { "frame" } else { "page" },
+                "frame_id": frame_scope,
+                "frame_access_checked": frame_access_checked,
+                "frame_scope_unavailable": frame_scope_unavailable,
+                "withheld_by_grant": withheld_by_grant,
                 "omitted_by_limit": skip,
                 "held": held,
                 "seen": seen,
@@ -3121,16 +3239,24 @@ impl BrowserBackend {
                 "evicted_requests": dropped,
                 "dropped_events": page.network.dropped_events,
                 "event_collection_gap": page.network.dropped_events > 0,
+                "counts_unit": {
+                    "held": "page", "seen": "page", "evicted_requests": "page",
+                    "dropped_events": "page", "omitted_by_limit": "scope",
+                },
+                "collection": {
+                    "page": "the page session's Network.enable in the current connection generation",
+                    "frames": "in-process frames use their parent session; each out-of-process frame starts at its own Network.enable after attachment",
+                },
                 "since": "current connection generation; earlier connection gaps are in timeline",
                 "timeline":page.history.lock().unwrap().snapshot(page_id),
-            }))
-        })
+            })))
+        })?
     }
 }
 
 fn network_summary(requests: &[Value]) -> Value {
     json!({
-        "scope": "returned requests only",
+        "counts_over": "returned requests only",
         "document_requests": requests.iter().filter(|r| r["resource_type"] == "Document").count(),
         "redirects": requests.iter().filter(|r| r["state"] == "redirected").count(),
         "http_401": requests.iter().filter(|r| r["status"].as_f64() == Some(401.0)).count(),
