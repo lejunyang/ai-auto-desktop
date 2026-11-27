@@ -3272,6 +3272,16 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
         .unwrap()
         .ends_with("scope=main"));
     assert_eq!(last["omitted_by_limit"], requests.len() - 1);
+    let cross_resource = cross["resource_id"].as_str().unwrap();
+    let bodies = session
+        .browser_network(cross_resource, 1, true, timeout)
+        .unwrap();
+    let body = &bodies["requests"][0]["body"];
+    let text = body["text"].as_str().expect("OOPIF response body");
+    assert!(
+        text.contains("\"ok\":true") && !text.contains("hunter2"),
+        "{body}"
+    );
 
     let prompt = find(&session, &observe(&session, &main), "button", "Ask");
     let clicked = act(&session, prompt, Action::click());
@@ -3314,6 +3324,17 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
             "{page}"
         );
     }
+    let bodies = session.browser_network(&main, 50, true, timeout).unwrap();
+    let detached = bodies["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["frame_id"] == cross_id && row["url"].as_str().unwrap().ends_with("scope=cross")
+        })
+        .unwrap();
+    assert!(detached["body"].is_null());
+    assert_eq!(detached["body_unavailable"], "frame detached");
 }
 
 #[test]

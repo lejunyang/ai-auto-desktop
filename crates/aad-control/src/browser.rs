@@ -3179,8 +3179,15 @@ impl BrowserBackend {
                                 || mime.contains("javascript")
                         })
                 }) {
-                    let body = command(
+                    let session = request["session"].as_str().filter(|id| !id.is_empty());
+                    if session.is_some_and(|id| !page.children.contains_key(id)) {
+                        request["body"] = Value::Null;
+                        request["body_unavailable"] = json!("frame detached");
+                        continue;
+                    }
+                    let body = run(
                         &mut page.client,
+                        session,
                         "Network.getResponseBody",
                         json!({"requestId": request["request_id"]}),
                     );
@@ -3201,7 +3208,10 @@ impl BrowserBackend {
                             json!({"text": shown, "characters": total, "truncated": total > MAX_BODY})
                         }
                         // Evicted from the browser's buffer, or binary.
-                        _ => Value::Null,
+                        _ => {
+                            request["body_unavailable"] = json!("evicted_or_binary");
+                            Value::Null
+                        }
                     };
                 }
             }
@@ -3214,10 +3224,15 @@ impl BrowserBackend {
             }
             // Summarize only the returned window; never infer authentication
             // failure from a URL containing "login" or from a redirect alone.
-            if let Some(gate)=self.current_gate()?{
-                for blocked in gate.records(page_id,0){
-                    if let Some(entry)=requests.iter_mut().rev().find(|r|r["request_id"]==blocked["request_id"] && r["state"]=="failed"){
-                        entry["request_gate"]=blocked;
+            if let Some(gate) = self.current_gate()? {
+                // Gate records come from a separate CDP connection and have
+                // no session identity that can be compared with this log.
+                for mut blocked in gate.records(page_id, 0) {
+                    if let Some(entry) = requests.iter_mut().rev().find(|request| {
+                        request["request_id"] == blocked["request_id"] && request["state"] == "failed"
+                    }) {
+                        blocked["match"] = json!("page_and_request_id");
+                        entry["request_gate"] = blocked;
                     }
                 }
             }
