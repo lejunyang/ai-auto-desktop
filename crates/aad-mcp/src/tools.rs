@@ -1770,41 +1770,82 @@ pub(crate) mod tests {
         assert_eq!(names.len(), count);
     }
 
-    #[test]
-    fn nested_selectors_cannot_smuggle_in_a_coordinate() {
-        // `near.anchor` and `within` accept a nested locator, so they are
-        // deliberately open-ended. That must not become a way around the rule
-        // that an agent never names a point on the screen: the check above only
-        // reads top-level properties.
-        fn walk(schema: &Value, path: &str) {
-            if let Some(properties) = schema["properties"].as_object() {
-                for (key, value) in properties {
-                    for forbidden in ["x", "y", "point", "coordinates", "position"] {
-                        assert_ne!(key, forbidden, "{path} must not accept {forbidden}");
+    fn raw_coordinate_property(schema: &Value, path: &str) -> Option<String> {
+        if let Some(entries) = schema.as_array() {
+            return entries.iter().enumerate().find_map(|(index, entry)| {
+                raw_coordinate_property(entry, &format!("{path}[{index}]"))
+            });
+        }
+        for keyword in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            if let Some(children) = schema[keyword].as_object() {
+                for (name, child) in children {
+                    let child_path = format!("{path}.{keyword}.{name}");
+                    if keyword == "properties"
+                        && ["x", "y", "point", "coordinates", "position"].contains(&name.as_str())
+                    {
+                        return Some(child_path);
                     }
-                    walk(value, &format!("{path}.{key}"));
+                    if let Some(found) = raw_coordinate_property(child, &child_path) {
+                        return Some(found);
+                    }
                 }
             }
         }
+        [
+            "additionalProperties",
+            "items",
+            "prefixItems",
+            "oneOf",
+            "anyOf",
+            "allOf",
+            "not",
+            "if",
+            "then",
+            "else",
+            "contains",
+        ]
+        .into_iter()
+        .find_map(|keyword| {
+            schema
+                .get(keyword)
+                .and_then(|child| raw_coordinate_property(child, &format!("{path}.{keyword}")))
+        })
+    }
 
-        for tool in catalogue() {
-            walk(&tool.schema, tool.name);
+    #[test]
+    fn nested_selectors_cannot_smuggle_in_a_coordinate() {
+        for tool in list_payload()["tools"].as_array().unwrap() {
+            let found =
+                raw_coordinate_property(&tool["inputSchema"], tool["name"].as_str().unwrap());
+            assert!(found.is_none(), "raw screen coordinate at {found:?}");
         }
     }
 
     #[test]
-    fn no_tool_accepts_raw_screen_coordinates() {
-        // Clicking a coordinate an agent invented is precisely the failure mode
-        // the snapshot discipline exists to prevent.
-        for tool in catalogue() {
-            let properties = tool.schema["properties"].as_object().unwrap();
-            for forbidden in ["x", "y", "point", "coordinates", "position"] {
-                assert!(
-                    !properties.contains_key(forbidden),
-                    "{} must not accept {forbidden}",
-                    tool.name
-                );
-            }
+    fn coordinate_guard_reaches_deep_schema_branches() {
+        for keyword in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+            let schema = json!({"properties":{"action":{(keyword):[
+                {"items":{"properties":{"input_timing":{"properties":{"coordinates":{"type":"array"}}}}}}
+            ]}}});
+            assert_eq!(raw_coordinate_property(&schema, "tool"), Some(format!(
+                "tool.properties.action.{keyword}[0].items.properties.input_timing.properties.coordinates"
+            )));
+        }
+        for keyword in ["$defs", "definitions", "patternProperties"] {
+            let schema =
+                json!({(keyword):{"nested": {"additionalProperties":{"properties":{"point":{}}}}}});
+            assert_eq!(
+                raw_coordinate_property(&schema, "tool"),
+                Some(format!(
+                    "tool.{keyword}.nested.additionalProperties.properties.point"
+                ))
+            );
         }
     }
 
