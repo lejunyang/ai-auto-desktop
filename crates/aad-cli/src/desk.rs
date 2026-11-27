@@ -185,6 +185,9 @@ pub struct TextArgs {
     /// Input encoding: unicode (default) or layout-aware keys.
     #[arg(long, value_parser = ["unicode", "keys"], default_value = "unicode")]
     mode: String,
+    /// Fixed milliseconds between character keystrokes (Linux X11 only).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(i64::from(aad_control::MIN_TYPE_INTERVAL_MS)..=i64::from(aad_control::MAX_TYPE_INTERVAL_MS)))]
+    interval_ms: Option<u32>,
 }
 
 #[derive(Args)]
@@ -719,11 +722,13 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
             json!({"type": "fill", "value": args.value}),
             None,
         ),
-        DoCommand::TypeText(args) => (
-            &args.pick,
-            json!({"type": "type_text", "text": args.text, "mode": args.mode}),
-            None,
-        ),
+        DoCommand::TypeText(args) => {
+            let mut action = json!({"type": "type_text", "text": args.text, "mode": args.mode});
+            if let Some(interval_ms) = args.interval_ms {
+                action["input_timing"] = json!({"interval_ms": interval_ms});
+            }
+            (&args.pick, action, None)
+        }
         DoCommand::Key(args) => {
             // Empty segments are dropped so a stray comma is not a blank key.
             let keys: Vec<&str> = args
@@ -1103,6 +1108,23 @@ mod tests {
         let (_, key, _) =
             plan(&parse(&["key", "w", "--name", "x", "--keys", "ctrl, a,"]).unwrap()).unwrap();
         assert_eq!(key["keys"], json!(["ctrl", "a"]));
+    }
+
+    #[test]
+    fn type_text_interval_is_an_explicit_bounded_action_option() {
+        let mut args = vec!["type-text", "window", "--name", "Entry", "--text", "abc"];
+        let command = parse(&args).unwrap();
+        assert!(plan(&command).unwrap().1.get("input_timing").is_none());
+        args.extend(["--interval-ms", "150"]);
+        let command = parse(&args).unwrap();
+        assert_eq!(
+            plan(&command).unwrap().1["input_timing"],
+            json!({"interval_ms":150})
+        );
+        for invalid in ["0", "2001", "1.5"] {
+            args[7] = invalid;
+            assert!(parse(&args).is_err());
+        }
     }
 
     #[test]

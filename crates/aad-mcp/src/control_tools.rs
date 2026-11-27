@@ -128,6 +128,11 @@ fn action_schema() -> Value {
     input to the focused field, one character at a time: unicode inserts text (input events, \
     no key events); keys sends keydown/keypress/keyup with key and code on a US layout and \
     rejects other characters. Typing stops with CONTROL.FOCUS_LOST if focus moves away."
+            },
+            "input_timing": {
+                "type": "object", "additionalProperties": false, "required": ["interval_ms"],
+                "description": "Optional fixed interval between character keystrokes on Linux X11.",
+                "properties": {"interval_ms": {"type": "integer", "minimum": aad_control::MIN_TYPE_INTERVAL_MS, "maximum": aad_control::MAX_TYPE_INTERVAL_MS}}
             }
         }), &["text"]),
         variant("key", "Press a key combination on the element after focusing it: \
@@ -1220,6 +1225,50 @@ mod tests {
             variant("type_text")["properties"]["mode"]["enum"],
             json!(["unicode", "keys"])
         );
+    }
+
+    #[test]
+    fn type_interval_contract_matches_immediate_and_saved_action_schemas() {
+        let immediate = variant("type_text");
+        let saved = saved_action_schema();
+        let saved_type = saved["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["type"]["const"] == "type_text")
+            .unwrap();
+        let timing = &immediate["properties"]["input_timing"];
+        assert_eq!(timing, &saved_type["properties"]["input_timing"]);
+        assert_eq!(timing["required"], json!(["interval_ms"]));
+        assert_eq!(timing["additionalProperties"], false);
+        assert_eq!(timing["properties"]["interval_ms"]["minimum"], 1);
+        assert_eq!(timing["properties"]["interval_ms"]["maximum"], 2000);
+        for interval in [1, 2000] {
+            let value =
+                json!({"type":"type_text", "text":"abc", "input_timing":{"interval_ms":interval}});
+            let action: aad_control::Action = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), value);
+        }
+        for options in [
+            Value::Null,
+            json!({}),
+            json!({"interval_ms":0}),
+            json!({"interval_ms":2001}),
+            json!({"interval_ms":1.5}),
+            json!({"interval_ms":50,"seed":42}),
+        ] {
+            assert!(serde_json::from_value::<aad_control::Action>(
+                json!({"type":"type_text", "text":"abc", "input_timing":options})
+            )
+            .is_err());
+        }
+        assert!(serde_json::from_value::<aad_control::Action>(
+            json!({"type":"click", "input_timing":{"interval_ms":50}})
+        )
+        .is_err());
+        let default = json!({"type":"type_text", "text":"abc"});
+        let action: aad_control::Action = serde_json::from_value(default.clone()).unwrap();
+        assert_eq!(serde_json::to_value(action).unwrap(), default);
     }
 
     fn failure_response(code: &str) -> Response {

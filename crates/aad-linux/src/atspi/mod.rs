@@ -331,6 +331,7 @@ pub trait AtspiBackend: Send + Sync {
         _text: &str,
         _process_id: u32,
         _deadline: Instant,
+        _interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
         Err(driver_error(
             "DRIVER.ACTION_UNSUPPORTED",
@@ -346,6 +347,7 @@ pub trait AtspiBackend: Send + Sync {
         _text: &str,
         _process_id: u32,
         _deadline: Instant,
+        _interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
         Err(driver_error(
             "DRIVER.ACTION_UNSUPPORTED",
@@ -1397,7 +1399,7 @@ impl AtspiProvider {
             allowed.push("text");
         }
         match action {
-            "type_text" => allowed.push("mode"),
+            "type_text" => allowed.extend(["mode", "input_timing"]),
             "pointer_click" => allowed.extend(["button", "position"]),
             "pointer_gesture" => allowed.extend([
                 "button",
@@ -1422,6 +1424,7 @@ impl AtspiProvider {
             _ => {}
         }
         only_keys(args, &allowed)?;
+        let interval = args.get("input_timing").map(type_interval).transpose()?;
         let type_keys = if action == "type_text" {
             match args.get("mode") {
                 None | Some(Value::Null) => false,
@@ -1716,10 +1719,17 @@ impl AtspiProvider {
                             text,
                             process,
                             deadline,
+                            interval,
                         )
                     } else {
-                        self.backend
-                            .type_text(&native, window.as_ref(), text, process, deadline)
+                        self.backend.type_text(
+                            &native,
+                            window.as_ref(),
+                            text,
+                            process,
+                            deadline,
+                            interval,
+                        )
                     }
                 }
                 "pointer_click" => {
@@ -1877,16 +1887,21 @@ impl AtspiProvider {
             }
         })();
         match result {
-            Ok(backend_result) => {
+            Ok(mut backend_result) => {
                 if let Ok(mut state) = self.state.lock() {
                     if let Some(record) = state.current.as_mut() {
                         record.valid = false;
                     }
                 }
                 remaining(deadline, true)?;
-                Ok(
-                    json!({"ok": true, "action": action, "resolved": target(&fresh, &fresh_id), "backend_result": backend_result}),
-                )
+                let input_timing = backend_result
+                    .as_object_mut()
+                    .and_then(|result| result.remove("input_timing"));
+                let mut result = json!({"ok": true, "action": action, "resolved": target(&fresh, &fresh_id), "backend_result": backend_result});
+                if let Some(timing) = input_timing {
+                    result["input_timing"] = timing;
+                }
+                Ok(result)
             }
             Err(error) if error.effect == "unknown" => {
                 if let Ok(mut state) = self.state.lock() {
@@ -2655,6 +2670,18 @@ fn redact_secret_error(error: AutomationError) -> AutomationError {
             },
         )
         .with_detail("redacted", json!(true))
+}
+
+fn type_interval(value: &Value) -> Result<Duration, AutomationError> {
+    let fields = value
+        .as_object()
+        .ok_or_else(|| invalid("input_timing must be an object"))?;
+    only_keys(fields, &["interval_ms"])?;
+    value["interval_ms"]
+        .as_u64()
+        .filter(|ms| (1..=2_000).contains(ms))
+        .map(Duration::from_millis)
+        .ok_or_else(|| invalid("interval_ms must be 1..=2000"))
 }
 
 fn ordinary_text(value: Option<&Value>) -> Result<&str, AutomationError> {
@@ -3598,6 +3625,12 @@ fn manifest_document() -> Value {
         } else {
             actions[name]["input_schema"]["properties"]["mode"] =
                 json!({"type": ["string", "null"], "enum": ["unicode", "keys", null]});
+            actions[name]["input_schema"]["properties"]["input_timing"] = json!({
+                "type": "object", "additionalProperties": false, "required": ["interval_ms"],
+                "properties": {"interval_ms": {"type": "integer", "minimum": 1, "maximum": 2000}}
+            });
+            actions[name]["output_schema"]["properties"]["input_timing"] =
+                json!({"type": "object"});
             actions[name]["description"] = json!(
                 "重新验证并聚焦目标后输入；unicode 为默认普通文本路径，keys 使用现有布局键位参与输入法组合，不保证提交文本等于键串。"
             );
@@ -4206,6 +4239,7 @@ mod tests {
             _text: &str,
             _process_id: u32,
             _deadline: Instant,
+            _interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"mode": "unicode"}))
@@ -4217,6 +4251,7 @@ mod tests {
             _text: &str,
             _process_id: u32,
             _deadline: Instant,
+            _interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"mode": "keys"}))

@@ -1441,8 +1441,9 @@ impl AtspiBackend for LinuxBackend {
         text: &str,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
-        self.type_text_mode(target, window, text, false, process_id, deadline, None)
+        self.type_text_mode(target, window, text, false, process_id, deadline, interval)
     }
 
     fn type_text_keys(
@@ -1452,8 +1453,9 @@ impl AtspiBackend for LinuxBackend {
         text: &str,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
-        self.type_text_mode(target, window, text, true, process_id, deadline, None)
+        self.type_text_mode(target, window, text, true, process_id, deadline, interval)
     }
     fn pointer_click_in_window(
         &self,

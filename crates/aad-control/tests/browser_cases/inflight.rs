@@ -217,6 +217,7 @@ fn in_flight_file_grants_stop_keys_clicks_paths_typing_and_ancestor_input() {
                 } else {
                     TypeMode::Unicode
                 }),
+                input_timing: None,
             },
             _ => unreachable!(),
         };

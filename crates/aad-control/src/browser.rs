@@ -4558,7 +4558,7 @@ fn keyboard(
     hold_preflight(action_context, hold_ms)?;
     let strokes = match action {
         Action::Key { keys, .. } => Keystrokes::Presses(vec![key_chord(keys)?]),
-        Action::TypeText { text, mode } => keystrokes(text, *mode)?,
+        Action::TypeText { text, mode, .. } => keystrokes(text, *mode)?,
         _ => unreachable!("only keyboard actions reach here"),
     };
     context.check_input(client)?;
