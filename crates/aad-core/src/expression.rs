@@ -1325,6 +1325,22 @@ impl CompiledExpression {
         self.references_to("inputs")
     }
 
+    /// The workflow input supplied unchanged by this expression, if any.
+    pub fn direct_input_reference(&self) -> Option<&str> {
+        match &self.tree {
+            Node::Attribute(target, key, _) if matches!(target.as_ref(), Node::Name(name, _) if name == "inputs") => {
+                Some(key)
+            }
+            Node::Subscript(target, index, _) if matches!(target.as_ref(), Node::Name(name, _) if name == "inputs") => {
+                match index.as_ref() {
+                    Node::Constant(Value::String(key)) => Some(key),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The attribute and constant-subscript names read off one scope root.
     ///
     /// Only `steps` and `inputs` are worth asking about. The other roots the

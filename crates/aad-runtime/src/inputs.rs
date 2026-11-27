@@ -1,0 +1,300 @@
+//! Describe declared workflow inputs without evaluating them or using run values.
+
+use aad_core::expression::compile_expression;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy)]
+pub enum Surface {
+    Cli,
+    Mcp,
+}
+
+const UPLOAD_PATHS: &str =
+    "Supply one or more absolute file paths in authorized directories as a JSON array.";
+
+impl Surface {
+    fn upload_hint(self) -> String {
+        let grant = match self {
+            Self::Cli => "Pass --allow-upload-dir <DIR> along with --permission desktop.input.",
+            Self::Mcp => {
+                "The server operator grants directories at startup with aad mcp --allow-input --allow-upload-dir <DIR>. See control_capabilities.upload_dirs."
+            }
+        };
+        format!("{UPLOAD_PATHS} {grant}")
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct InputGuidance {
+    pub name: String,
+    pub schema: Value,
+    pub required: bool,
+    pub sensitive: bool,
+    pub example: Value,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub upload: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+pub struct WorkflowInputsGuidance {
+    pub entries: Vec<InputGuidance>,
+    pub template: Map<String, Value>,
+    pub template_json: String,
+    pub upload_inputs: Vec<String>,
+}
+
+impl WorkflowInputsGuidance {
+    /// Add the fields shared by workflow descriptions on both surfaces.
+    pub fn add_to_description(&self, answer: &mut Value, surface: Surface) {
+        if self.template.is_empty() {
+            return;
+        }
+        answer["inputs_template"] = json!(self.template);
+        answer["inputs_json"] = json!(self.template_json);
+        let has_upload = !self.upload_inputs.is_empty();
+        if has_upload {
+            answer["upload_inputs"] = json!(self.upload_inputs);
+            answer["upload_hint"] = json!(surface.upload_hint());
+        }
+        if matches!(surface, Surface::Cli) {
+            answer["cli_example"] = json!(cli_inputs_option(&self.template_json, has_upload));
+        }
+    }
+}
+
+pub fn describe(raw: &Value, surface: Surface) -> WorkflowInputsGuidance {
+    guidance(raw, |_| true, Some(surface))
+}
+
+pub fn template_for_keys(raw: &Value, keys: &[String]) -> WorkflowInputsGuidance {
+    guidance(raw, |name| keys.iter().any(|key| key == name), None)
+}
+
+fn guidance(
+    raw: &Value,
+    include: impl Fn(&str) -> bool,
+    surface: Option<Surface>,
+) -> WorkflowInputsGuidance {
+    let mut uploads = BTreeSet::new();
+    collect_upload_inputs(raw, &mut uploads);
+    let entries: Vec<_> = raw["inputs"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| include(name))
+        .map(|(name, definition)| {
+            let sensitive = definition["sensitive"] == true;
+            let schema = &definition["schema"];
+            let upload = uploads.contains(name);
+            let example = if upload {
+                json!(["/absolute/path/to/file"])
+            } else {
+                placeholder(schema, sensitive)
+            };
+            InputGuidance {
+                name: name.clone(),
+                schema: schema.clone(),
+                required: definition["required"] == true,
+                sensitive,
+                example,
+                upload,
+                hint: surface.filter(|_| upload).map(Surface::upload_hint),
+            }
+        })
+        .collect();
+    let template: Map<String, Value> = entries
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.example.clone()))
+        .collect();
+    WorkflowInputsGuidance {
+        upload_inputs: entries
+            .iter()
+            .filter(|entry| entry.upload)
+            .map(|entry| entry.name.clone())
+            .collect(),
+        template_json: Value::Object(template.clone()).to_string(),
+        entries,
+        template,
+    }
+}
+
+fn placeholder(schema: &Value, sensitive: bool) -> Value {
+    if !sensitive {
+        if let Some(first) = schema["enum"].get(0) {
+            return first.clone();
+        }
+    }
+    let declared_type = &schema["type"];
+    let schema_type = declared_type.as_str().or_else(|| {
+        let types = declared_type.as_array()?;
+        let mut names = types.iter().filter_map(Value::as_str);
+        names
+            .find(|kind| *kind != "null")
+            .or_else(|| types.first().and_then(Value::as_str))
+    });
+    match schema_type {
+        Some("string") if !sensitive => json!("<string>"),
+        Some("number") => json!(0.0),
+        Some("integer") if !sensitive => json!(schema["minimum"].as_u64().unwrap_or(0)),
+        Some("integer") => json!(0),
+        Some("boolean") => json!(false),
+        Some("array") => json!([placeholder(&schema["items"], sensitive)]),
+        Some("object") => json!({}),
+        Some("null") => Value::Null,
+        _ if sensitive => json!("<secret>"),
+        _ => json!("<value>"),
+    }
+}
+
+/// Read the binding from an action argument before interpolation.
+pub(crate) fn bound_input(value: &Value) -> Option<String> {
+    let expression = crate::template::whole(value.as_str()?)?;
+    Some(
+        compile_expression(expression)
+            .ok()?
+            .direct_input_reference()?
+            .to_owned(),
+    )
+}
+
+fn collect_upload_inputs(node: &Value, uploads: &mut BTreeSet<String>) {
+    let action = node["uses"]
+        .as_str()
+        .and_then(|uses| uses.split('@').next());
+    let args = &node["with"];
+    let binding = match action {
+        Some("control.session.act")
+            if matches!(
+                args["step"]["action"]["type"].as_str(),
+                Some("upload" | "choose_files")
+            ) =>
+        {
+            args["step"]["input"]["name"]
+                .as_str()
+                .and_then(|name| args["inputs"].get(name))
+        }
+        Some("browser.cdp.upload" | "browser.cdp.choose_files") => args.get("files"),
+        _ => None,
+    };
+    if let Some(key) = binding.and_then(bound_input) {
+        uploads.insert(key);
+    }
+    for child in ["steps", "then", "else", "cases", "default", "finally"]
+        .into_iter()
+        .filter_map(|key| node[key].as_array())
+        .flatten()
+    {
+        collect_upload_inputs(child, uploads);
+    }
+    if let Some(handler) = node.get("on_error") {
+        collect_upload_inputs(handler, uploads);
+    }
+}
+
+fn cli_inputs_option(template_json: &str, upload: bool) -> String {
+    // A JSON apostrophe escape keeps the argument single-quoted in PowerShell
+    // and POSIX shells, including when a declared enum contains apostrophes.
+    let template = template_json.replace('\'', "\\u0027");
+    let mut option = format!("--inputs '{template}'");
+    if upload {
+        option.push_str(" --allow-upload-dir '<DIR>' --permission desktop.input");
+    }
+    option
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guidance_uses_declared_types_without_using_sensitive_values() {
+        let raw = json!({"inputs": {
+            "user": {"schema":{"type":"string"}, "required":true},
+            "amount": {"schema":{"type":"number"}, "required":true},
+            "count": {"schema":{"type":"integer","minimum":2}},
+            "options": {"schema":{"type":"object"}, "default":{"from_default":true}},
+            "mode": {"schema":{"type":"string","enum":["don't","do"]}},
+            "enabled": {"schema":{"type":"boolean"}},
+            "list": {"schema":{"type":"array","items":{"type":"integer"}}},
+            "extra": {"schema":true},
+            "token": {"schema":{"type":"string","enum":["secret_enum"],"const":"secret_const"}, "sensitive":true, "default":"secret_default"},
+            "codes": {"schema":{"type":"array","items":{"type":"integer","enum":[34567]}}, "sensitive":true}
+        }});
+        let guidance = describe(&raw, Surface::Cli);
+        assert_eq!(
+            json!(guidance.template),
+            json!({
+                "user":"<string>", "amount":0.0, "count":2, "options":{},
+                "mode":"don't", "enabled":false, "list":[0], "extra":"<value>",
+                "token":"<secret>", "codes":[0]
+            })
+        );
+        let token = guidance
+            .entries
+            .iter()
+            .find(|entry| entry.name == "token")
+            .unwrap();
+        assert_eq!(token.schema, raw["inputs"]["token"]["schema"]);
+        assert!(token.sensitive);
+        assert!(!token.required);
+        let option = cli_inputs_option(&guidance.template_json, false);
+        let json_arg = option
+            .strip_prefix("--inputs '")
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap();
+        assert!(!json_arg.contains('\''));
+        assert_eq!(
+            serde_json::from_str::<Value>(json_arg).unwrap(),
+            json!(guidance.template)
+        );
+    }
+
+    #[test]
+    fn only_file_bindings_in_workflow_steps_get_upload_guidance() {
+        let raw = json!({
+            "inputs":{
+                "attachment":{"schema":{"type":"array","items":{"type":"string"}},"required":true},
+                "other_files":{"schema":{"type":"array","items":{"type":"string"}}},
+                "destination":{"schema":{"type":"string"}},
+                "tags":{"schema":{"type":"array","items":{"type":"string"}}}
+            },
+            "steps":[{"type":"switch","cases":[{"steps":[
+                {"uses":"control.session.act@1","with":{
+                    "step":{"action":{"type":"choose_files"},"input":{"name":"files"}},
+                    "inputs":{"files":"${{ inputs['attachment'] }}"}
+                }}
+            ]}],"default":[{"uses":"control.session.act@1","with":{
+                "step":{"action":{"type":"save_as"},"input":{"name":"destination"}},
+                "inputs":{"destination":"${{ inputs.destination }}"}
+            }}]}],
+            "on_error":{"steps":[{"finally":[
+                {"uses":"browser.cdp.upload@1","with":{"files":"${{ inputs.other_files }}"}}
+            ]}]}
+        });
+        let cli = describe(&raw, Surface::Cli);
+        assert_eq!(cli.upload_inputs, ["attachment", "other_files"]);
+        assert_eq!(cli.template["tags"], json!(["<string>"]));
+        assert_eq!(cli.template["destination"], json!("<string>"));
+        let files = template_for_keys(&raw, &["attachment".to_owned()]);
+        assert_eq!(
+            files.template_json,
+            r#"{"attachment":["/absolute/path/to/file"]}"#
+        );
+        let mut answer = json!({});
+        cli.add_to_description(&mut answer, Surface::Cli);
+        assert!(answer["upload_hint"]
+            .as_str()
+            .unwrap()
+            .contains("--permission desktop.input"));
+        let mut answer = json!({});
+        describe(&raw, Surface::Mcp).add_to_description(&mut answer, Surface::Mcp);
+        assert!(answer["upload_hint"]
+            .as_str()
+            .unwrap()
+            .contains("control_capabilities.upload_dirs"));
+        assert!(answer.get("cli_example").is_none());
+    }
+}
