@@ -591,7 +591,6 @@ fn a_recorded_file_selection_requires_paths_from_the_run() {
         assert_eq!(error.code, "STEP.INVALID");
         assert!(error.message.contains("rec1_files"));
         assert_eq!(error.details["input"], "rec1_files");
-        assert_eq!(error.details["expected_type"], "array<string>");
     }
     assert!(backend.acted.lock().unwrap().is_empty());
     let mut text = step.clone();
@@ -635,7 +634,6 @@ fn invalid_text_input_guidance_names_the_bound_workflow_key() {
     assert_eq!(error.code, "STEP.INVALID");
     assert_eq!(error.message, "input step_text must be a string");
     assert_eq!(error.details["input"], "password");
-    assert_eq!(error.details["expected_type"], "string");
     assert_eq!(
         error.details["inputs_template"],
         json!({"password":"<secret>"})

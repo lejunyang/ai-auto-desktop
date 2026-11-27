@@ -588,17 +588,11 @@ fn perform_step(
     }
     let value = match &step.input {
         Some(input) => {
-            let files = step.input_field() == Some("files");
-            let expected = if files { "array<string>" } else { "string" };
-            let invalid_input = |message| {
-                invalid(message)
-                    .with_detail("input", json!(input.name))
-                    .with_detail("expected_type", json!(expected))
-            };
+            let invalid_input = |message| invalid(message).with_detail("input", json!(input.name));
             let value = inputs
                 .get(&input.name)
                 .ok_or_else(|| invalid_input(format!("input {} is required", input.name)))?;
-            if files {
+            if step.input_field() == Some("files") {
                 if !value.as_array().is_some_and(|files| {
                     !files.is_empty()
                         && files
