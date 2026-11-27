@@ -1,0 +1,289 @@
+"""Read real GTK key events and AT-SPI text in a private Xvfb/D-Bus session."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+import sys
+import tempfile
+
+from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, read_rows, stop, until
+
+TARGET = "Target entry"
+SIBLING = "Sibling entry"
+SAMPLES = ("AaLLoo!!, .? Zz", "你好，世界！你好。")
+
+
+def action(text, mode, interval):
+    result = dict(type="type_text", text=text)
+    if mode == "keys":
+        result["mode"] = mode
+    if interval is not None:
+        result["input_timing"] = dict(interval_ms=interval)
+    return result
+
+
+def strokes(rows):
+    return [row for row in rows if row["kind"] in {"key_down", "key_up"}
+            and row["key"] not in {"Shift_L", "Shift_R"}]
+
+
+def measure(rows, text):
+    keys = strokes(rows)
+    assert len(keys) == 2 * len(text), keys
+    down, up = keys[::2], keys[1::2]
+    for press, release in zip(down, up):
+        assert press["kind"] == "key_down" and release["kind"] == "key_up", keys
+        assert press["keycode"] == release["keycode"] and press["key"] == release["key"], keys
+        assert press["target"] == release["target"] == TARGET, keys
+    assert [row["value"] for row in rows if row["kind"] == "text"] == [
+        text[:index] for index in range(1, len(text) + 1)
+    ], rows
+    holds = [release["x_time_ms"] - press["x_time_ms"] for press, release in zip(down, up)]
+    gaps = [later["x_time_ms"] - earlier["x_time_ms"] for earlier, later in zip(down, down[1:])]
+    assert all(1 <= hold <= 2 for hold in holds), holds
+    return holds, gaps
+
+
+def run(aad, helper, out, group):
+    with tempfile.TemporaryDirectory(prefix="aad-type-interval-") as scratch, ExitStack() as stack:
+        root = Path(scratch)
+        for key in ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+                    "XDG_STATE_HOME", "AAD_CONTROL_LEASE_DIR", "AAD_RECORDINGS_DIR"):
+            private = root / key
+            private.mkdir(mode=0o700)
+            os.environ[key] = str(private)
+        os.environ.update(GDK_BACKEND="x11", XDG_SESSION_TYPE="x11", GTK_IM_MODULE="simple",
+                          AAD_LINUX_XTEST_HELPER=helper)
+        for key in ("AT_SPI_BUS_ADDRESS", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "NO_AT_BRIDGE",
+                    "GTK_A11Y", "GTK_MODULES", "QT_IM_MODULE", "XMODIFIERS", "AAD_CDP_PORT"):
+            os.environ.pop(key, None)
+        state = root / "case.json"
+        logs = {role: out / f"gtk-{role}.ndjson" for role in ("owner", "sink")}
+        checks = stack.enter_context((out / "checks.ndjson").open("w"))
+        rpc = stack.enter_context((out / "mcp.ndjson").open("w"))
+        diagnostics = stack.enter_context((out / "diagnostics.log").open("w"))
+
+        def set_case(case, **options):
+            replacement = state.with_suffix(".tmp")
+            replacement.write_text(json.dumps(dict(case=case, **options)))
+            replacement.replace(state)
+
+        def rows(role, case):
+            return [row for row in read_rows(logs[role]) if row.get("case") == case]
+
+        def start(args, stdout=subprocess.PIPE, stdin=subprocess.PIPE):
+            process = subprocess.Popen(args, stdin=stdin, stdout=stdout, stderr=diagnostics, text=True)
+            stack.callback(stop, process)
+            return process
+
+        set_case("startup")
+        windows = {}
+        for role, path in logs.items():
+            stream = stack.enter_context(path.open("w"))
+            start([sys.executable, __file__, "fixture", role, str(state)], stdout=stream, stdin=None)
+            windows[role] = until(lambda: next((row for row in read_rows(path) if row["kind"] == "ready"), None), role)
+
+        x11 = X11()
+        x11.focus(windows["owner"]["xid"])
+        original_keymap = x11.keyboard_mapping()
+        mcp = MCP(start([aad, "mcp", "--provider", PROVIDER, "--allow-input"]), rpc)
+        mcp.recv(mcp.send("initialize", dict(protocolVersion="2025-03-26", capabilities={},
+                                            clientInfo=dict(name="aad-x11-type-interval", version="1"))))
+        mcp.send("notifications/initialized", {}, notification=True)
+
+        def owner_resource():
+            reply = mcp.tool("targets", provider=PROVIDER)
+            return next((item["resource_id"] for item in reply["data"]["resources"]
+                         if item["metadata"].get("process_id") == windows["owner"]["pid"]), None)
+
+        resource = until(owner_resource, "fixture's AT-SPI resource")
+        emit(checks, "fixture", display=os.environ["DISPLAY"], windows=windows, resource=resource)
+
+        def cli(*args):
+            result = subprocess.run([aad, *args], stdout=subprocess.PIPE, stderr=diagnostics,
+                                    text=True, timeout=35)
+            value = json.loads(result.stdout)
+            emit(checks, "cli", args=args, status=result.returncode, response=value)
+            assert result.returncode == 0, value
+            return value
+
+        def prepare(case, **options):
+            x11.focus(windows["owner"]["xid"])
+            set_case(case, **options)
+            until(lambda: all(any(row["kind"] == "reset" for row in rows(role, case)) for role in logs), case)
+
+        def mcp_call(name, **arguments):
+            return mcp.recv(mcp.send("tools/call", dict(name=name, arguments=arguments)))
+
+        def observe():
+            reply = mcp.tool("observe", resource_id=resource, view={"mode": "nodes"})
+            return next(node["target"] for node in reply["data"]["nodes"] if node.get("name") == TARGET)
+
+        def observed_values(case, expected):
+            def after_reset(role):
+                events = rows(role, case)
+                reset = next(index for index, row in enumerate(events) if row["kind"] == "reset")
+                return events[reset + 1:]
+
+            owner, sink = (after_reset(role) for role in ("owner", "sink"))
+            actual = {name: cli("find", resource, "--name", name)["node"].get("value") or ""
+                      for name in (TARGET, SIBLING)}
+            emit(checks, "readback", case=case, values=actual, keys_down=x11.keys_down())
+            assert actual == {TARGET: expected, SIBLING: ""}, actual
+            assert not any(row["kind"].startswith("key_") or row["kind"] == "text" for row in sink), sink
+            assert all(row["target"] == TARGET for row in owner if row["kind"].startswith("key_")), owner
+            assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
+            return owner
+
+        def control_act(spec, case):
+            with subprocess.Popen([aad, "control", "serve", "--provider", PROVIDER, "--allow-input"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics, text=True) as control:
+                session_id = None
+
+                def request(request_id, operation):
+                    nonlocal session_id
+                    call = dict(request_id=request_id, operation=operation)
+                    if session_id is not None:
+                        call["session_id"] = session_id
+                    print(json.dumps(call), file=control.stdin, flush=True)
+                    reply = json.loads(control.stdout.readline())
+                    emit(checks, "control", request=call, response=reply)
+                    assert reply["request_id"] == request_id and not reply.get("error"), reply
+                    session_id = reply["session_id"]
+                    return reply["data"]
+
+                request(f"{case}-capabilities", dict(method="capabilities"))
+                request(f"{case}-targets", dict(method="targets", provider=PROVIDER))
+                observed = request(f"{case}-observe", dict(method="observe", resource_id=resource))
+                target = next(node["target"] for node in observed["nodes"] if node.get("name") == TARGET)
+                return request(case, dict(method="act", target=target, action=spec))["backend_result"]
+
+        def normal(case, text, mode, interval, via="mcp"):
+            prepare(case)
+            spec = action(text, mode, interval)
+            if via == "cli":
+                flags = ["--mode", "keys"] if mode == "keys" else []
+                if interval is not None:
+                    flags += ["--interval-ms", str(interval)]
+                result = cli("do", "type-text", resource, "--name", TARGET, "--text", text, *flags)
+                backend = result["result"]["backend_result"]
+            elif via == "control":
+                backend = control_act(spec, case)
+            elif via in {"steps", "saved"}:
+                step = dict(id="type", app=dict(provider=PROVIDER, title="Interrupted input target"),
+                            locator=dict(name=TARGET), action=spec)
+                if via == "saved":
+                    saved = mcp_call("save_workflow", name="interval-test", steps=[step])
+                    workflow = Path(saved["path"]).read_text()
+                    assert "input_timing" in workflow and "observation_id" not in workflow, workflow
+                    result = mcp_call("run_workflow", name="interval-test")
+                else:
+                    result = mcp_call("run_steps", steps=[step])
+                assert result["status"] == "succeeded", result
+                backend = None
+            else:
+                reply = mcp.tool("act", request_id=case, target=observe(), action=spec)
+                assert reply["effect"] == "applied", reply
+                backend = reply["data"]["backend_result"]
+            held, gaps = measure(observed_values(case, text), text)
+            timing = backend.get("input_timing") if backend is not None else None
+            if interval is None:
+                assert timing is None, backend
+                assert all(gap > 0 for gap in gaps) and median(gaps) < 30, gaps
+            else:
+                assert all(interval - 5 <= gap <= interval + 15 for gap in gaps), gaps
+                if backend is not None:
+                    plan = {"schedule": "fixed_interval_v1", "interval_ms": interval,
+                            "strokes": len(text), "planned_ms": (len(text) - 1) * interval}
+                    assert {key: timing[key] for key in plan} == plan, timing
+                    assert abs(timing["actual_ms"] - sum(gaps)) <= 15, (timing, gaps)
+            emit(checks, "sample", case=case, via=via, interval_ms=interval,
+                 holds_ms=held, gaps_ms=gaps, timing=timing)
+            print(f"PASS {case}: {via}, hold {min(held)}–{max(held)} ms, gap {min(gaps)}–{max(gaps)} ms", flush=True)
+
+        if group == "default":
+            for mode, text in zip(("keys", "unicode"), SAMPLES):
+                for index in range(3):
+                    normal(f"default-{mode}-{index + 1}", text, mode, None)
+            return
+
+        for index, via in enumerate(("cli", "control", "mcp")):
+            for mode, text in zip(("keys", "unicode"), SAMPLES):
+                for interval in (50, 150):
+                    normal(f"fixed-{mode}-{interval}-{index + 1}", text, mode, interval, via)
+        normal("fixed-inline-steps", SAMPLES[0], "keys", 150, "steps")
+        normal("fixed-saved-workflow", SAMPLES[1], "unicode", 50, "saved")
+
+        text = "a汉b"
+        for case in ("sibling", "other-window", "cancel", "budget"):
+            options = {"switch": "sibling" if case == "sibling" else "sink",
+                       "sink_xid": windows["sink"]["xid"]} if case in {"sibling", "other-window"} else {}
+            prepare(case, **options)
+            pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
+                               action=action(text, "unicode", 750), timeout_ms=700 if case == "budget" else 5000)
+            if case == "cancel":
+                until(lambda: any(row["kind"] == "key_up" for row in rows("owner", case)), "first release")
+                assert x11.keyboard_mapping() != original_keymap
+                mcp.send("notifications/cancelled", {"requestId": pending}, notification=True)
+            reply = mcp.recv(pending)
+            details = reply["error"]["details"]
+            if case == "budget":
+                assert reply["effect"] == "not_applied" and reply["error"]["code"] == "DRIVER.TIMEOUT", reply
+                assert details["required_ms"] == 1750 and details["remaining_ms"] < 700, reply
+                expected = ""
+            else:
+                assert reply["effect"] == "unknown", reply
+                if case == "cancel":
+                    assert reply["error"]["code"] == "DRIVER.CANCELLED", reply
+                else:
+                    assert reply["error"]["code"] == "DRIVER.UNKNOWN_EFFECT", reply
+                    reason = ("cause", "focused_element_changed") if case == "sibling" else ("helper_code", "focus_owner_changed")
+                    assert details.get(reason[0]) == reason[1], reply
+                progress = details["input_progress"]
+                assert (progress["delivered"], progress["total"], progress["released"]) == (1, 3, True), reply
+                assert details["input_timing"]["actual_ms"] == 0, reply
+                expected = "a"
+            input_events = [row for row in observed_values(case, expected) if row["kind"].startswith("key_")]
+            assert [row["kind"] for row in input_events] == (["key_down", "key_up"] if expected else []), input_events
+            print(f"PASS {case}: {reply['error']['code']}, {len(input_events)} key events at target", flush=True)
+            if case == "cancel":
+                normal("recovered", text, "unicode", 50)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["fixture"]:
+        fixture(sys.argv[2], Path(sys.argv[3]))
+    elif sys.argv[1:2] == ["private"]:
+        for current, caller in (("DISPLAY", "AAD_CALLER_DISPLAY"), ("XAUTHORITY", "AAD_CALLER_XAUTHORITY"),
+                                ("DBUS_SESSION_BUS_ADDRESS", "AAD_CALLER_BUS")):
+            assert os.environ[current] != os.environ[caller], current
+        assert os.environ["DISPLAY"] != ":10"
+        run(sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5])
+    else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("aad", type=Path)
+        parser.add_argument("helper", type=Path)
+        parser.add_argument("output", type=Path)
+        parser.add_argument("--group", choices=("default", "fixed"), required=True)
+        parser.add_argument("--compare-default", type=Path, metavar="BASELINE_CHECKS_NDJSON")
+        args = parser.parse_args()
+        args.output.mkdir(parents=True)
+        env = dict(os.environ, AAD_CALLER_DISPLAY=os.environ.get("DISPLAY", ""),
+                   AAD_CALLER_BUS=os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
+                   AAD_CALLER_XAUTHORITY=os.environ.get("XAUTHORITY", ""))
+        command = ["xvfb-run", "-a", "-n", "170", "-s", "-screen 0 1024x768x24 -nolisten tcp",
+                   "dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()), "private",
+                   str(args.aad.resolve(strict=True)), str(args.helper.resolve(strict=True)),
+                   str(args.output.resolve()), args.group]
+        subprocess.run(command, env=env, check=True, timeout=150)
+        if args.compare_default:
+            for mode in ("keys", "unicode"):
+                before, after = [median([gap for row in read_rows(path)
+                                         if row["kind"] == "sample" and row["case"].startswith(f"default-{mode}-")
+                                         for gap in row["gaps_ms"]])
+                                 for path in (args.compare_default, args.output / "checks.ndjson")]
+                assert abs(before - after) <= 8, (mode, before, after)
+                print(f"PASS default {mode}: baseline median {before} ms, current {after} ms", flush=True)
