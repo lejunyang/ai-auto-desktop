@@ -59,6 +59,7 @@ pub(super) struct AnchoredKeyboard<'a> {
     pub deadline: Instant,
     pub phase: &'a str,
     pub minimum_events: u64,
+    pub timing: Option<&'a mut anchored_helper::FixedInterval>,
 }
 
 const ANCHOR_POLL: Duration = Duration::from_millis(1);
@@ -145,7 +146,11 @@ impl LinuxBackend {
             deadline,
             phase,
             minimum_events,
+            timing,
         } = request;
+        let deadline = timing.as_ref().map_or(Ok(deadline), |timing| {
+            timing.dispatch_deadline(deadline, Instant::now())
+        })?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         args.extend([
             "--anchor-token".into(),
@@ -156,7 +161,9 @@ impl LinuxBackend {
         let validate = |_| self.verify_keyboard_anchor(target, process_id, deadline);
         // Clipboard handoff is allowed to finish on its own two-second
         // deadline, even if the request was cancelled or timed out.
-        let cleanup_grace = if args[0] == "paste" {
+        let cleanup_grace = if timing.is_some() {
+            anchored_helper::RELEASE_RESERVE
+        } else if args[0] == "paste" {
             Duration::from_secs(3)
         } else {
             Duration::from_millis(500)
@@ -172,6 +179,7 @@ impl LinuxBackend {
             deadline,
             token: self.cancellation.as_ref(),
             validation: anchored_helper::Validation::Inline(&validate),
+            timing,
         })
         .map_err(keyboard_anchor_error)?;
         if !output.status.success()

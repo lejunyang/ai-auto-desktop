@@ -31,6 +31,78 @@ pub(super) struct Request<'a> {
     pub deadline: Instant,
     pub token: Option<&'a CancellationToken>,
     pub validation: Validation<'a>,
+    pub timing: Option<&'a mut FixedInterval>,
+}
+
+pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
+
+pub(super) struct FixedInterval {
+    interval: Duration,
+    strokes: usize,
+    first_ack: Option<Instant>,
+    last_ack: Option<Instant>,
+    delay: Duration,
+    late_strokes: usize,
+}
+
+impl FixedInterval {
+    pub(super) fn new(interval: Duration, strokes: usize) -> Self {
+        Self {
+            interval,
+            strokes,
+            first_ack: None,
+            last_ack: None,
+            delay: Duration::ZERO,
+            late_strokes: 0,
+        }
+    }
+
+    fn offset(&self, index: usize) -> Duration {
+        self.interval * index as u32
+    }
+
+    fn due(&self, index: usize) -> Option<Instant> {
+        self.first_ack
+            .map(|first| first + self.offset(index) + self.delay)
+    }
+
+    fn record_ack(&mut self, index: usize, now: Instant, resolution: Duration) {
+        if let Some(due) = self.due(index) {
+            let late = now.saturating_duration_since(due);
+            if late > resolution {
+                self.late_strokes += 1;
+                self.delay += late;
+            }
+        }
+        self.first_ack.get_or_insert(now);
+        self.last_ack = Some(now);
+    }
+
+    pub(super) fn dispatch_deadline(
+        &self,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<Instant, AutomationError> {
+        let required = self.offset(self.strokes - 1) + RELEASE_RESERVE;
+        let remaining = deadline.saturating_duration_since(now);
+        if required > remaining {
+            return Err(super::super::timeout_error(false)
+                .with_detail("required_ms", json!(required.as_millis()))
+                .with_detail("remaining_ms", json!(remaining.as_millis())));
+        }
+        Ok(deadline - RELEASE_RESERVE)
+    }
+
+    pub(super) fn receipt(&self) -> Value {
+        json!({
+            "schedule": "fixed_interval_v1",
+            "interval_ms": self.interval.as_millis(),
+            "strokes": self.strokes,
+            "planned_ms": self.offset(self.strokes - 1).as_millis(),
+            "actual_ms": self.first_ack.zip(self.last_ack).map(|(first, last)| (last - first).as_millis()),
+            "late_strokes": self.late_strokes,
+        })
+    }
 }
 
 fn nonblocking(fd: RawFd) -> std::io::Result<()> {
@@ -86,6 +158,7 @@ pub(super) fn run_drag(
         deadline,
         token,
         validation: Validation::Worker { busy, validate },
+        timing: None,
     })
 }
 
@@ -178,6 +251,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         deadline,
         token,
         validation,
+        mut timing,
     } = request;
     check_wait(deadline, token)?;
     // Retained by a blocked read-only worker after cancellation. A second path
@@ -241,6 +315,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
     let mut next = 0usize;
     let mut worker: Option<mpsc::Receiver<Result<(), AutomationError>>> = None;
     let mut ready = false;
+    let mut validation_pending = false;
     let mut phase = StreamPhase::Dispatch;
     let result = (|| loop {
         check_wait(deadline, token)?;
@@ -263,6 +338,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                 return Ok(());
             }
             if validation_requested
+                || validation_pending
                 || worker.is_some()
                 || ready
                 || !pending.is_empty()
@@ -287,7 +363,16 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         if phase != StreamPhase::Dispatch {
             worker = None;
             ready = false;
-        } else if validation_requested {
+            validation_pending = false;
+        } else {
+            validation_pending |= validation_requested;
+        }
+        let due = timing.as_ref().and_then(|timing| timing.due(next));
+        if validation_pending && due.is_none_or(|due| Instant::now() >= due) {
+            validation_pending = false;
+            if timing.is_some() {
+                check_wait(deadline, token)?;
+            }
             match &validation {
                 Validation::Inline(validate) => {
                     validate(next)?;
@@ -328,6 +413,9 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             let stdin = child.stdin.as_mut().expect("piped stdin");
             match write_pipe(stdin, ack.as_bytes(), "helper ACK could not be written")? {
                 count if count == ack.len() => {
+                    if let Some(timing) = &mut timing {
+                        timing.record_ack(next, Instant::now(), poll);
+                    }
                     ready = false;
                     next += 1;
                 }
@@ -335,7 +423,12 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                 _ => return Err(protocol("helper ACK was truncated")),
             }
         }
-        std::thread::sleep(poll);
+        let wait = if let (true, Some(due)) = (validation_pending, due) {
+            poll.min(due.saturating_duration_since(Instant::now()))
+        } else {
+            poll
+        };
+        std::thread::sleep(wait);
     })();
     match result {
         Ok(status) => Ok(HelperOutput {
@@ -394,6 +487,44 @@ mod tests {
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const PROGRESS: &str = r#"{"event":"input_progress","unit":"button","delivered":1,"total":1,"proven_window":42,"released":true}"#;
 
+    #[test]
+    fn fixed_interval_uses_absolute_offsets_and_does_not_catch_up_after_a_late_ack() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(50);
+        let poll = Duration::from_millis(1);
+        let mut timing = FixedInterval::new(interval, 4);
+        assert_eq!(timing.due(0), None);
+        timing.record_ack(0, start, poll);
+        assert_eq!(timing.due(1), Some(start + interval));
+        timing.record_ack(1, start + interval + poll, poll);
+        assert_eq!(timing.due(2), Some(start + interval * 2));
+        let late_ack = start + Duration::from_millis(154);
+        timing.record_ack(2, late_ack, poll);
+        assert_eq!(timing.due(3), Some(late_ack + interval));
+        assert_eq!(
+            timing.receipt(),
+            json!({"schedule":"fixed_interval_v1", "interval_ms":50,
+            "strokes":4, "planned_ms":150, "actual_ms":154, "late_strokes":1})
+        );
+    }
+
+    #[test]
+    fn fixed_interval_budget_reserves_cleanup_before_dispatch() {
+        let now = Instant::now();
+        let timing = FixedInterval::new(Duration::from_millis(50), 4);
+        let deadline = now + Duration::from_millis(400);
+        assert_eq!(
+            timing.dispatch_deadline(deadline, now).unwrap(),
+            deadline - RELEASE_RESERVE
+        );
+        let error = timing
+            .dispatch_deadline(deadline - Duration::from_millis(1), now)
+            .unwrap_err();
+        assert_eq!(error.effect, "not_applied");
+        assert_eq!(error.details["required_ms"], 400);
+        assert_eq!(error.details["remaining_ms"], 399);
+    }
+
     struct Script(PathBuf);
     impl Script {
         fn new(body: &str) -> Self {
@@ -424,6 +555,38 @@ sleep 0.2
 printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
 "#
         ))
+    }
+
+    #[test]
+    fn fixed_interval_waits_before_validating_each_next_stroke() {
+        let script = handshake();
+        let interval = Duration::from_millis(25);
+        let mut timing = FixedInterval::new(interval, 4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let proofs = Mutex::new(Vec::new());
+        let output = run(Request {
+            path: &script.0,
+            args: &[],
+            nonce: NONCE,
+            payload: None,
+            handshakes: 4,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline,
+            token: None,
+            validation: Validation::Inline(&|_| {
+                proofs.lock().unwrap().push(Instant::now());
+                Ok(())
+            }),
+            timing: Some(&mut timing),
+        })
+        .unwrap();
+        assert!(output.status.success());
+        let proofs = proofs.into_inner().unwrap();
+        assert_eq!(proofs.len(), 4);
+        for (index, proof) in proofs.iter().enumerate() {
+            assert!(*proof - proofs[0] >= interval * index as u32);
+        }
     }
 
     #[test]
@@ -551,6 +714,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             deadline: Instant::now() + Duration::from_secs(10),
             token: None,
             validation: Validation::Inline(&|_| Ok(())),
+            timing: None,
         })
         .unwrap();
         assert!(result.status.success(), "{:?}", result.stdout);
