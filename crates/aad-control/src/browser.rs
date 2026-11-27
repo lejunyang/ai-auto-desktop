@@ -203,11 +203,18 @@ struct Page {
     drag: Option<Value>,
     /// Out-of-process frames attached to this connection: CDP session id to frame id.
     children: BTreeMap<String, String>,
-    /// Children not yet asked to attach their own out-of-process frames.
-    fresh: Vec<String>,
+    fresh: Vec<FrameAttachment>,
+    /// Child sessions with Network collection enabled.
+    network_sessions: BTreeSet<String>,
     /// Recent requests of the page, for browser_network.
     network: NetworkLog,
     history: std::sync::Arc<Mutex<DiagnosticHistory>>,
+}
+
+struct FrameAttachment {
+    session: String,
+    parent_session: Option<String>,
+    url: String,
 }
 
 /// Bounded history survives page connection replacement within this backend.
@@ -353,21 +360,47 @@ impl NetworkLog {
 static AUTO_ATTACH: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
     || json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
 );
+static NETWORK_BUFFERS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
+    || json!({"maxTotalBufferSize": 8_000_000, "maxResourceBufferSize": 1_000_000}),
+);
 
 impl Page {
-    /// Let newly attached out-of-process frames attach their own. Best effort:
-    /// a frame that went away meanwhile is dropped by its detach event.
-    fn adopt(&mut self) {
-        for session in std::mem::take(&mut self.fresh) {
-            if self.children.contains_key(&session) {
+    /// Follow nested out-of-process frames and start their request journals.
+    /// A frame that went away meanwhile is dropped by its detach event.
+    fn adopt(&mut self, access: &crate::browser_access::BrowserAccess) {
+        self.sync_dialog();
+        while self.dialog.is_none() && !self.fresh.is_empty() {
+            for attachment in std::mem::take(&mut self.fresh) {
+                let session = attachment.session;
+                let Some(frame) = self.children.get(&session) else {
+                    continue;
+                };
                 let _ = self.client.session_command(
                     Some(&session),
                     "Target.setAutoAttach",
                     AUTO_ATTACH.clone(),
                 );
+                let parent_collected = attachment
+                    .parent_session
+                    .as_ref()
+                    .is_none_or(|parent| self.network_sessions.contains(parent));
+                if !parent_collected || access.check_document(&attachment.url).is_err() {
+                    self.history.lock().unwrap().record(
+                        "frame_not_collected",
+                        json!({"frame_id":frame,"reason":"frame document or ancestor is outside the grant"}),
+                    );
+                    continue;
+                }
+                if self
+                    .client
+                    .session_command(Some(&session), "Network.enable", NETWORK_BUFFERS.clone())
+                    .is_ok()
+                {
+                    self.network_sessions.insert(session);
+                }
             }
+            self.sync_dialog();
         }
-        self.sync_dialog();
     }
 
     /// Apply the dialog events received since the last look.
@@ -403,7 +436,14 @@ impl Page {
                 aad_browser::recording::network::redact(&mut details);
                 self.history.lock().unwrap().record("navigation", details);
             }
-            if event.get("sessionId").is_none() && self.network.apply("", None, &event) {
+            let session = event["sessionId"].as_str().unwrap_or_default();
+            if (session.is_empty() || self.network_sessions.contains(session))
+                && self.network.apply(
+                    session,
+                    self.children.get(session).map(String::as_str),
+                    &event,
+                )
+            {
                 continue;
             }
             match event["method"].as_str() {
@@ -432,13 +472,21 @@ impl Page {
                     ) {
                         if self.children.len() < MAX_CHILD_FRAMES {
                             self.children.insert(session.into(), frame.into());
-                            self.fresh.push(session.into());
+                            self.fresh.push(FrameAttachment {
+                                session: session.into(),
+                                parent_session: event["sessionId"].as_str().map(str::to_owned),
+                                url: params["targetInfo"]["url"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .into(),
+                            });
                         }
                     }
                 }
                 Some(DETACHED) => {
                     if let Some(session) = event["params"]["sessionId"].as_str() {
                         self.children.remove(session);
+                        self.network_sessions.remove(session);
                     }
                 }
                 _ => {}
@@ -750,11 +798,7 @@ impl BrowserBackend {
             command(&mut client, "Target.setAutoAttach", AUTO_ATTACH.clone())?;
             // Requests from now on, for browser_network. Bodies stay in the
             // browser's own bounded buffer until asked for.
-            command(
-                &mut client,
-                "Network.enable",
-                json!({"maxTotalBufferSize": 8_000_000, "maxResourceBufferSize": 1_000_000}),
-            )?;
+            command(&mut client, "Network.enable", NETWORK_BUFFERS.clone())?;
             let history = {
                 let mut histories = self.histories.lock().unwrap();
                 if histories.len() >= 64 && !histories.contains_key(&target.id) {
@@ -788,6 +832,7 @@ impl BrowserBackend {
                     drag: None,
                     children: BTreeMap::new(),
                     fresh: Vec::new(),
+                    network_sessions: BTreeSet::new(),
                     network: NetworkLog::default(),
                     history,
                 },
@@ -795,8 +840,7 @@ impl BrowserBackend {
         }
         let page = pages.get_mut(&target.id).unwrap();
         page.client.set_deadline(deadline);
-        page.sync_dialog();
-        page.adopt();
+        page.adopt(&self.access);
         Ok(page)
     }
 
@@ -3007,7 +3051,7 @@ impl BrowserBackend {
     ) -> Result<Value> {
         let page_id = selector["page_id"].as_str().unwrap_or_default();
         self.with_page_state(page_id, timeout, |page| {
-            page.sync_dialog();
+            page.adopt(&self.access);
             let log = &page.network;
             let skip = log.entries.len().saturating_sub(limit);
             let mut requests: Vec<Value> = log.entries.iter().skip(skip).cloned().collect();
