@@ -391,6 +391,22 @@ read_text 的 `text`/`lines`/`words` 与元素框内比例 `box`）。能力只�
 macOS 一列全部需要 macOS 真机（辅助功能 + 屏幕录制权限）验证。细节见
 [Linux 驱动](architecture/linux-kde-x11-driver.md) 与 [macOS 驱动](architecture/macos-ax-driver.md)。
 
+**X11 固定字间隔。** 对已观察的普通文本控件，`aad do type-text --interval-ms 150` 可显式指定相邻字符的计划间隔。
+control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流使用同一个动作选项：
+
+```json
+{"type":"type_text","mode":"keys","text":"Hello","input_timing":{"interval_ms":150}}
+```
+
+间隔为 1–2000 毫秒整数，适用于 X11 的 `keys` 和 `unicode`；省略时沿用默认派发。其他会话对显式间隔返回
+`CONTROL.ACTION_UNSUPPORTED`。每字的按下和抬起仍是同一笔原子派发。第一笔不等待；后续每笔在计划时刻到达后
+重新验证焦点控件。某笔明显迟到时，余下计划相应顺延，以免补发一串按键。派发前若没有足够时间执行整张计划并
+预留 250 毫秒清理，返回 `DRIVER.TIMEOUT`，不发按键。
+
+控制会话的 `data.backend_result.input_timing` 回报 `fixed_interval_v1`、字符数、计划耗时、首次至最后一次发出校验确认的
+实际耗时，以及迟到笔数。应用实收时间另由应用记录。输入中断时看错误里的 `input_progress` 和 `input_timing`；已写入的
+字不会撤销，应重新观察控件内容后再决定是否补输。
+
 ## 观察视图与定位器
 
 `observe` 总是保留完整捕获（`max_nodes` 上限 2000），`view` 只决定返回什么，不影响哪些节点可以 find/act：

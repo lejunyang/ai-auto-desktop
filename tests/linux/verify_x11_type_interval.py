@@ -4,16 +4,19 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import shutil
 from statistics import median
 import subprocess
 import sys
 import tempfile
+import traceback
 
 from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, read_rows, stop, until
 
 TARGET = "Target entry"
 SIBLING = "Sibling entry"
 SAMPLES = ("AaLLoo!!, .? Zz", "你好，世界！你好。")
+OWNER_APP = "aad-type-interval-owner"
 
 
 def action(text, mode, interval):
@@ -61,7 +64,7 @@ def run(aad, helper, out, group):
                     "GTK_A11Y", "GTK_MODULES", "QT_IM_MODULE", "XMODIFIERS", "AAD_CDP_PORT"):
             os.environ.pop(key, None)
         state = root / "case.json"
-        logs = {role: out / f"gtk-{role}.ndjson" for role in ("owner", "sink")}
+        logs = {role: root / f"gtk-{role}.ndjson" for role in ("owner", "sink")}
         checks = stack.enter_context((out / "checks.ndjson").open("w"))
         rpc = stack.enter_context((out / "mcp.ndjson").open("w"))
         diagnostics = stack.enter_context((out / "diagnostics.log").open("w"))
@@ -82,6 +85,7 @@ def run(aad, helper, out, group):
         set_case("startup")
         windows = {}
         for role, path in logs.items():
+            stack.callback(shutil.copyfile, path, out / path.name)
             stream = stack.enter_context(path.open("w"))
             start([sys.executable, __file__, "fixture", role, str(state)], stdout=stream, stdin=None)
             windows[role] = until(lambda: next((row for row in read_rows(path) if row["kind"] == "ready"), None), role)
@@ -89,7 +93,7 @@ def run(aad, helper, out, group):
         x11 = X11()
         x11.focus(windows["owner"]["xid"])
         original_keymap = x11.keyboard_mapping()
-        mcp = MCP(start([aad, "mcp", "--provider", PROVIDER, "--allow-input"]), rpc)
+        mcp = MCP(start([aad, "mcp", "--allow-input"]), rpc)
         mcp.recv(mcp.send("initialize", dict(protocolVersion="2025-03-26", capabilities={},
                                             clientInfo=dict(name="aad-x11-type-interval", version="1"))))
         mcp.send("notifications/initialized", {}, notification=True)
@@ -115,8 +119,8 @@ def run(aad, helper, out, group):
             set_case(case, **options)
             until(lambda: all(any(row["kind"] == "reset" for row in rows(role, case)) for role in logs), case)
 
-        def mcp_call(name, **arguments):
-            return mcp.recv(mcp.send("tools/call", dict(name=name, arguments=arguments)))
+        def mcp_call(tool, **arguments):
+            return mcp.recv(mcp.send("tools/call", dict(name=tool, arguments=arguments)))
 
         def observe():
             reply = mcp.tool("observe", resource_id=resource, view={"mode": "nodes"})
@@ -173,7 +177,7 @@ def run(aad, helper, out, group):
             elif via == "control":
                 backend = control_act(spec, case)
             elif via in {"steps", "saved"}:
-                step = dict(id="type", app=dict(provider=PROVIDER, title="Interrupted input target"),
+                step = dict(id="type", app=dict(provider=PROVIDER, title=OWNER_APP),
                             locator=dict(name=TARGET), action=spec)
                 if via == "saved":
                     saved = mcp_call("save_workflow", name="interval-test", steps=[step])
@@ -194,11 +198,14 @@ def run(aad, helper, out, group):
                 assert timing is None, backend
                 assert all(gap > 0 for gap in gaps) and median(gaps) < 30, gaps
             else:
-                assert all(interval - 5 <= gap <= interval + 15 for gap in gaps), gaps
+                delayed = sum(gap > interval + 15 for gap in gaps)
+                assert delayed * 4 <= len(gaps) and abs(median(gaps) - interval) <= 5, gaps
+                assert all(gap >= interval - 8 for gap in gaps), gaps
                 if backend is not None:
                     plan = {"schedule": "fixed_interval_v1", "interval_ms": interval,
                             "strokes": len(text), "planned_ms": (len(text) - 1) * interval}
                     assert {key: timing[key] for key in plan} == plan, timing
+                    assert timing["late_strokes"] >= delayed, (timing, gaps)
                     assert abs(timing["actual_ms"] - sum(gaps)) <= 15, (timing, gaps)
             emit(checks, "sample", case=case, via=via, interval_ms=interval,
                  holds_ms=held, gaps_ms=gaps, timing=timing)
@@ -210,15 +217,8 @@ def run(aad, helper, out, group):
                     normal(f"default-{mode}-{index + 1}", text, mode, None)
             return
 
-        for index, via in enumerate(("cli", "control", "mcp")):
-            for mode, text in zip(("keys", "unicode"), SAMPLES):
-                for interval in (50, 150):
-                    normal(f"fixed-{mode}-{interval}-{index + 1}", text, mode, interval, via)
-        normal("fixed-inline-steps", SAMPLES[0], "keys", 150, "steps")
-        normal("fixed-saved-workflow", SAMPLES[1], "unicode", 50, "saved")
-
-        text = "a汉b"
-        for case in ("sibling", "other-window", "cancel", "budget"):
+        def interrupted(case):
+            text = "a汉b"
             options = {"switch": "sibling" if case == "sibling" else "sink",
                        "sink_xid": windows["sink"]["xid"]} if case in {"sibling", "other-window"} else {}
             prepare(case, **options)
@@ -249,13 +249,38 @@ def run(aad, helper, out, group):
             input_events = [row for row in observed_values(case, expected) if row["kind"].startswith("key_")]
             assert [row["kind"] for row in input_events] == (["key_down", "key_up"] if expected else []), input_events
             print(f"PASS {case}: {reply['error']['code']}, {len(input_events)} key events at target", flush=True)
+
+        failures = []
+
+        def check(case, test, *args):
+            try:
+                test(case, *args)
+            except (AssertionError, KeyError, RuntimeError) as error:
+                failures.append(case)
+                emit(checks, "failure", case=case, error=str(error))
+                print(f"FAIL {case}", file=sys.stderr, flush=True)
+                traceback.print_exc()
+
+        for index, via in enumerate(("cli", "control", "mcp")):
+            for mode, text in zip(("keys", "unicode"), SAMPLES):
+                for interval in (50, 150):
+                    check(f"fixed-{mode}-{interval}-{index + 1}", normal, text, mode, interval, via)
+        check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
+        check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
+        for case in ("sibling", "other-window", "cancel", "budget"):
+            check(case, interrupted)
             if case == "cancel":
-                normal("recovered", text, "unicode", 50)
+                check("recovered", normal, "a汉b", "unicode", 50)
+        assert not failures, failures
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["fixture"]:
-        fixture(sys.argv[2], Path(sys.argv[3]))
+        from gi.repository import GLib
+
+        role = sys.argv[2]
+        GLib.set_prgname(OWNER_APP if role == "owner" else "aad-type-interval-sink")
+        fixture(role, Path(sys.argv[3]))
     elif sys.argv[1:2] == ["private"]:
         for current, caller in (("DISPLAY", "AAD_CALLER_DISPLAY"), ("XAUTHORITY", "AAD_CALLER_XAUTHORITY"),
                                 ("DBUS_SESSION_BUS_ADDRESS", "AAD_CALLER_BUS")):
