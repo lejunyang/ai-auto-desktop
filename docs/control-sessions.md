@@ -166,7 +166,7 @@ JavaScript 对话框（alert/confirm/prompt/beforeunload）：会话连接每个
 MCP `browser_storage`（只读）列出某个页面或 frame 资源的 cookie（name、domain、path、expires、session、http_only、secure、same_site、size）和其 origin 的 localStorage 键及值长度；cookie 值只在服务端以 `--allow-cookie-values` 启动时给出（`control_capabilities` 的 `cookie_values`），storage 值从不给出。
 MCP `browser_network`（只读）使用 `control_targets` 返回的 `resource_id`。页面主资源汇总该页可读取的 frame，返回 `scope: "page"`。iframe 资源只返回该 frame，顶层带 `scope: "frame"` 和所选 `frame_id`。请求条目带自己的来源 `frame_id`，以及 `frame_state`（`live`、`detached`、`unknown`）。来源缺失时 `frame_id` 为 `null`，只进入页面汇总。已验证可读的 frame 分离后，其请求可留在页面缓存中。
 
-查询先按范围和授权过滤，再取最近 `limit` 条，按发生顺序返回。MCP 默认 50，范围 1–500。`summary.counts_over` 表示摘要统计返回的条目，`omitted_by_limit` 统计所选范围内超出条数限制的条目。`held`、`seen`、`evicted_requests`（也称 `dropped`）和 `dropped_events` 按页统计，缓存每页最多 500 条。当前文档授权过滤掉的缓存条目计入 `withheld_by_grant`。对话框阻塞时使用页面范围和最近已核验的 frame 授权，`frame_access_checked` 为 `false`。此时请求 iframe 范围会带 `frame_scope_unavailable`。
+查询先按范围和授权过滤，再取最近 `limit` 条，按发生顺序返回。MCP 默认 50，范围 1–500。`summary.counts_over` 表示摘要统计返回的条目，`omitted_by_limit` 统计所选范围内超出条数限制的条目。`held`、`seen`、`evicted_requests`（也称 `dropped`）和 `dropped_events` 按页统计，缓存每页最多 500 条。文档授权或会话资源白名单过滤掉的缓存条目计入 `withheld_by_grant`。配置资源白名单后，只返回能核实属于白名单资源的请求。对话框阻塞时使用页面范围和最近已核验的 frame 授权，`frame_access_checked` 为 `false`。此时请求 iframe 范围会带 `frame_scope_unavailable`。
 
 请求 URL 移除凭据、fragment 和敏感查询值。`include_bodies` 默认关闭，开启后完成的文本响应可带最多 4096 字符正文，JSON 敏感字段打码。浏览器从页面会话启用 Network 时开始采集，同进程 frame 使用所在会话。独立进程 iframe 在附着并验证文档授权后单独开启 Network，开启前的请求无法补采。回包的 `collection` 说明这些采集起点。
 

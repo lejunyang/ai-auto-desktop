@@ -143,6 +143,7 @@ pub trait Backend: Send + Sync {
     fn network(
         &self,
         _selector: &Value,
+        _allowed_resources: Option<&BTreeSet<String>>,
         _limit: usize,
         _bodies: bool,
         _timeout: Duration,
@@ -910,12 +911,28 @@ impl Session {
         bodies: bool,
         timeout: Duration,
     ) -> Result<Value> {
+        let _gate = self.gate.lock().unwrap();
+        self.read_browser_network(resource_id, limit, bodies, timeout)
+    }
+
+    fn read_browser_network(
+        &self,
+        resource_id: &str,
+        limit: usize,
+        bodies: bool,
+        timeout: Duration,
+    ) -> Result<Value> {
         if limit == 0 || limit > 500 {
             return Err(error("CONTROL.INVALID_REQUEST", "limit must be in 1..500"));
         }
         let (backend, selector) = self.readable(resource_id)?;
-        let _gate = self.gate.lock().unwrap();
-        backend.network(&selector, limit, bodies, timeout)
+        backend.network(
+            &selector,
+            self.policy.resources.as_ref(),
+            limit,
+            bodies,
+            timeout,
+        )
     }
     /// The CDP port the browser provider works with, if one is attached.
     pub fn browser_port(&self) -> Option<u16> {
@@ -1271,13 +1288,8 @@ impl Session {
 
     fn dispatch(&self, operation: &Operation, context: &Context) -> Result<Value> {
         match operation {
-            Operation::BrowserNetwork { resource_id, limit } => {
-                if *limit == 0 || *limit > 500 {
-                    return Err(error("CONTROL.INVALID_REQUEST", "limit must be in 1..500"));
-                }
-                let (backend, selector) = self.readable(resource_id)?;
-                backend.network(&selector, *limit, false, context.remaining()?)
-            }
+            Operation::BrowserNetwork { resource_id, limit } =>
+                self.read_browser_network(resource_id, *limit, false, context.remaining()?),
             Operation::WatchQr { resource_id, locator, expired, confirmed, previous } =>
                 self.watch_qr(resource_id, locator, expired.as_deref(), confirmed.as_deref(), previous.as_deref(), context),
             Operation::Capabilities {} => Ok(self.with_grants(
@@ -1977,9 +1989,7 @@ impl Session {
                 json!({"scope_id":o.scope,"nodes":nodes,"omitted":o.nodes.len().saturating_sub(20),"truncated":o.raw["truncated"]})
             })
         };
-        let network = self.readable(resource).and_then(|(backend, selector)| {
-            backend.network(&selector, 20, false, Duration::from_millis(200))
-        });
+        let network = self.read_browser_network(resource, 20, false, Duration::from_millis(200));
         let network = match network {
             Ok(log) => {
                 json!({"summary":log["summary"],"since":log["since"],"dropped":log["dropped"],"omitted_by_limit":log["omitted_by_limit"]})

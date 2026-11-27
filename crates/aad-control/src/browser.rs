@@ -286,6 +286,10 @@ fn network_grant_source(request: &Value) -> Option<&str> {
         .or_else(|| request["session_frame_id"].as_str())
 }
 
+fn browser_selector(page_id: &str, frame_id: &str) -> Value {
+    json!({"page_id": page_id, "frame_id": frame_id})
+}
+
 impl NetworkLog {
     /// Fold one event in; false if it is not a network event.
     fn apply(
@@ -2309,11 +2313,12 @@ impl Backend for BrowserBackend {
     fn network(
         &self,
         selector: &Value,
+        allowed_resources: Option<&BTreeSet<String>>,
         limit: usize,
         bodies: bool,
         timeout: Duration,
     ) -> Result<Value> {
-        self.read_network(selector, limit, bodies, timeout)
+        self.read_network(selector, allowed_resources, limit, bodies, timeout)
     }
     fn reads(&self) -> Vec<String> {
         let mut reads = vec!["capture".into(), "read_canvas_objects".into()];
@@ -2374,7 +2379,7 @@ impl Backend for BrowserBackend {
         for target in targets.iter().take(64) {
             let opener = openers.get(&target.id);
             if let Err(denied) = self.access.check_document(&target.url) {
-                let selector = json!({"page_id":target.id,"frame_id":target.id});
+                let selector = browser_selector(&target.id, &target.id);
                 resources.push(BackendResource {
                     resource: Resource {
                         resource_id: resource_id(PROVIDER, &selector),
@@ -2394,7 +2399,7 @@ impl Backend for BrowserBackend {
                 Ok(page) => page,
                 Err(e) if e.code == "BROWSER.PAGE_UNRESPONSIVE" => {
                     // Listed, so a person can be told, but nothing is offered on it.
-                    let selector = json!({"page_id": target.id, "frame_id": target.id});
+                    let selector = browser_selector(&target.id, &target.id);
                     resources.push(BackendResource {
                         resource: Resource {
                             resource_id: resource_id(PROVIDER, &selector),
@@ -2422,7 +2427,7 @@ impl Backend for BrowserBackend {
                 // The renderer is blocked: list the page by its last known
                 // main frame without asking it for its frames.
                 let frame_id = page.main_frame.clone().unwrap_or_else(|| target.id.clone());
-                let selector = json!({"page_id": target.id, "frame_id": frame_id});
+                let selector = browser_selector(&target.id, &frame_id);
                 resources.push(BackendResource {
                     resource: Resource {
                         resource_id: resource_id(PROVIDER, &selector),
@@ -2447,7 +2452,7 @@ impl Backend for BrowserBackend {
                 Err(e) => return Err(e),
             };
             for (id, entry) in map.into_iter().take(64) {
-                let selector = json!({"page_id": target.id, "frame_id": id});
+                let selector = browser_selector(&target.id, &id);
                 let main = entry.main();
                 let mut capabilities = self.capabilities();
                 // Navigation and tabs address the page, not a frame.
@@ -3129,6 +3134,7 @@ impl BrowserBackend {
     pub fn read_network(
         &self,
         selector: &Value,
+        allowed_resources: Option<&BTreeSet<String>>,
         limit: usize,
         bodies: bool,
         timeout: Duration,
@@ -3156,7 +3162,13 @@ impl BrowserBackend {
                 if frame_scope.is_some() && frame_scope != source {
                     return None;
                 }
-                let state = match network_grant_source(request) {
+                let grant_source = network_grant_source(request);
+                let resource_granted = allowed_resources.is_none_or(|allowed| {
+                    grant_source.is_some_and(|id| {
+                        allowed.contains(&resource_id(PROVIDER, &browser_selector(page_id, id)))
+                    })
+                });
+                let state = match grant_source {
                     None => Some("unknown"),
                     Some(id) => match page.frame_access.get(id) {
                         Some(FrameAccess::Granted) => Some("live"),
@@ -3164,7 +3176,7 @@ impl BrowserBackend {
                         Some(FrameAccess::Denied(_)) | None => None,
                     },
                 };
-                if let Some(state) = state.filter(|_| request["document_granted"] == true) {
+                if let Some(state) = state.filter(|_| resource_granted && request["document_granted"] == true) {
                     Some((request, if source.is_none() { "unknown" } else { state }))
                 } else {
                     withheld_by_grant += 1;

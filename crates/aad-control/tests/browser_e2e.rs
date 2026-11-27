@@ -3387,6 +3387,100 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
 
 #[test]
 #[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn ndjson_network_page_summary_respects_the_resource_allowlist_before_limiting() {
+    use aad_control::transport::{self, Endpoint, RemoteClient};
+
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (discovery, _) = session_for(&fixture);
+    let main = main_of(&discovery, &fixture.page_id);
+    let cross = frame_of(&discovery, |meta| meta["out_of_process"] == true);
+    let cross_frame = cross["metadata"]["frame_id"].as_str().unwrap();
+    discovery.close();
+    let restricted = Arc::new(Session::new(
+        vec![Arc::new(BrowserBackend::new(fixture.port))],
+        Policy {
+            resources: Some([main.clone()].into()),
+            ..Default::default()
+        },
+    ));
+    let (server_in, client_out) = std::io::pipe().unwrap();
+    let (client_in, server_out) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || transport::serve(server_in, server_out, restricted));
+    let client = RemoteClient::from_streams(client_in, client_out).unwrap();
+    let call = |operation| {
+        let response = client.request(&Request::new(Some(client.session_id().into()), operation));
+        assert!(response.error.is_none(), "{response:?}");
+        response.data.unwrap()
+    };
+    let listed = call(Operation::Targets { provider: None });
+    let resources = listed["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 1, "{listed}");
+    assert_eq!(resources[0]["resource_id"], main);
+    let read = |limit| {
+        call(Operation::BrowserNetwork {
+            resource_id: main.clone(),
+            limit,
+        })
+    };
+
+    let mut cdp = fixture.client();
+    cdp.command(
+        "Target.setAutoAttach",
+        json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}),
+    )
+    .unwrap();
+    let child = cdp
+        .drain_events()
+        .events
+        .into_iter()
+        .find(|event| {
+            event["method"] == "Target.attachedToTarget"
+                && event["params"]["targetInfo"]["targetId"] == cross_frame
+        })
+        .unwrap();
+    let child = child["params"]["sessionId"].as_str().unwrap();
+    let cors = format!(
+        "fetch('{}cors-probe', {{headers:{{'X-Aad-Probe':'restricted'}}}})",
+        fixture.url
+    );
+    for (session, fetch) in [
+        (None, "fetch('/api?scope=allowed')"),
+        (Some(child), cors.as_str()),
+    ] {
+        let expression = format!("{fetch}.then(async r => {{ await r.text(); return r.status }})");
+        let result = cdp
+            .session_command(
+                session,
+                "Runtime.evaluate",
+                json!({"expression":expression,"awaitPromise":true,"returnByValue":true}),
+            )
+            .unwrap();
+        assert_eq!(result["result"]["value"], 200, "{result}");
+    }
+    let page = read(500);
+    assert_eq!(page["scope"], "page");
+    assert!(
+        page["requests"].as_array().unwrap().iter().all(|row| {
+            row["frame_id"] != cross_frame && !row["url"].as_str().unwrap().ends_with("/cors-probe")
+        }),
+        "{page}"
+    );
+    assert!(page["withheld_by_grant"].as_u64().unwrap() >= 2, "{page}");
+    let latest = read(1);
+    assert!(
+        latest["requests"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("scope=allowed"),
+        "{latest}"
+    );
+    call(Operation::Close {});
+    server.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
 fn pages_emulate_devices_list_storage_and_requests_and_clear_site_data() {
     let _serial = serial();
     let fixture = Fixture::new();
