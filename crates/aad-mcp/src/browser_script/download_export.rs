@@ -1,5 +1,5 @@
 use super::{failure, Page, Result};
-use aad_control::browser::export::ExpectedFile;
+use aad_control::browser::export::{DownloadSource, ExpectedFile};
 use aad_control::{Action, Expect, Locator, Operation, Target, View};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -147,28 +147,38 @@ impl Page {
             .download_cursor(remaining("before download click")?)
             .map_err(|err| err.to_json())?;
         cursor.require_idle().map_err(|err| err.to_json())?;
-        self.request(Operation::Act {
+        let click = self.request(Operation::Act {
             target,
             action: Action::click(),
             verify: None,
         })?;
         self.writes += 1;
+        let source = click["backend_result"]["download_source"]["href"]
+            .as_str()
+            .map(|href| DownloadSource { href: href.into() });
         loop {
             let left = remaining(
                 "no verified completed download before deadline; the trigger was clicked",
             )?;
             let file = self
                 .session
-                .poll_export(&cursor, &frame, &spec.expected, left, || {
-                    if self.stop.is_cancelled() || Instant::now() >= self.deadline {
-                        Err(aad_control::error(
-                            "BROWSER.EXPORT_INTERRUPTED",
-                            "file verification interrupted",
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                })
+                .poll_export(
+                    &cursor,
+                    &frame,
+                    source.as_ref(),
+                    &spec.expected,
+                    left,
+                    || {
+                        if self.stop.is_cancelled() || Instant::now() >= self.deadline {
+                            Err(aad_control::error(
+                                "BROWSER.EXPORT_INTERRUPTED",
+                                "file verification interrupted",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
                 .map_err(|err| err.to_json())?;
             if let Some(file) = file {
                 return Ok(
