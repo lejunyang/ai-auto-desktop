@@ -857,6 +857,36 @@ files; check the name, or ask the person where the file is."
     })
 }
 
+fn typing_timeout_hint(details: &Value) -> Option<String> {
+    let started =
+        details["dispatch_started"]
+            .as_bool()
+            .or_else(|| match details["phase"].as_str() {
+                Some("before_dispatch") => Some(false),
+                Some("post_dispatch") => Some(true),
+                _ => None,
+            });
+    let has_progress = details["input_progress"]["unit"] == "codepoint";
+    match started {
+        Some(false) => match (
+            details["required_ms"].as_u64(),
+            details["remaining_ms"].as_u64(),
+        ) {
+            (Some(required), Some(remaining)) => Some(format!(
+                "Typing did not start. The typing plan requires {required} ms, and {remaining} ms remained."
+            )),
+            _ if has_progress => Some("The deadline elapsed before typing started.".into()),
+            _ => None,
+        },
+        Some(true) if has_progress => Some(
+            "The deadline elapsed while typing. Check details.input_progress.delivered \
+and observe the field before continuing. On X11, increase timeout_ms up to 30000 or use fill."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
 pub fn payload(response: Response) -> Value {
     let point_failure_stage = response.point_failure_stage();
     let mut value = serde_json::to_value(response).unwrap();
@@ -867,23 +897,23 @@ pub fn payload(response: Response) -> Value {
             "The drag stopped after input dispatch started because an endpoint could no \
 longer be confirmed. Check details.input_progress.delivered and details.input_progress.released \
 when present. Call control_observe again for the drag source and target and verify the result \
-before retrying.",
+before retrying."
+                .into(),
         ),
         (Some(PointFailureStage::BeforeDispatch), _) => Some(
             "The center-point hit could not be confirmed inside the target; no input was sent. \
 Call control_observe again and select a specific leaf node, or scroll and retry. \
-Use a keyboard action only if the target's capabilities offer it.",
+Use a keyboard action only if the target's capabilities offer it."
+                .into(),
         ),
         (_, Some("DRIVER.UNKNOWN_EFFECT")) if details["cause"] == "focused_element_changed" => {
             Some(
                 "Keyboard focus moved to another control. Check details.input_progress.delivered \
-and observe the field's current value before continuing with fill or type_text.",
+and observe the field's current value before continuing with fill or type_text."
+                    .into(),
             )
         }
-        (_, Some("DRIVER.TIMEOUT")) if details["input_progress"]["unit"] == "codepoint" => Some(
-            "The deadline elapsed while typing. Check details.input_progress.delivered \
-and observe the field before continuing. On X11, increase timeout_ms up to 30000 or use fill.",
-        ),
+        (_, Some("DRIVER.TIMEOUT")) => typing_timeout_hint(details),
         (_, Some("DRIVER.CLIPBOARD_BUSY"))
             if matches!(
                 details["helper_code"].as_str(),
@@ -895,9 +925,9 @@ and observe the field before continuing. On X11, increase timeout_ms up to 30000
                 )
             ) =>
         {
-            Some("Use fill or type_text to enter the text without replacing the clipboard.")
+            Some("Use fill or type_text to enter the text without replacing the clipboard.".into())
         }
-        (_, code) => code.and_then(hint),
+        (_, code) => code.and_then(hint).map(str::to_owned),
     };
     if let Some(guidance) = guidance {
         value["error"]["hint"] = json!(guidance);

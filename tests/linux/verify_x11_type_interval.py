@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 from statistics import median
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, install_helper_proxy, read_rows, stop, until
@@ -295,10 +297,40 @@ def run(aad, helper, out, group):
             assert details["phase"] == "before_dispatch" and details["dispatch_started"] is False, reply
             assert details["required_ms"] > details["remaining_ms"], reply
             assert details["input_timing"]["actual_ms"] is None, reply
+            hint = error["hint"]
+            assert "Typing did not start" in hint, reply
+            assert f"requires {details['required_ms']} ms" in hint, reply
+            assert f"{details['remaining_ms']} ms remained" in hint, reply
+            assert "input_progress.delivered" not in hint, reply
             if at_first_ack:
                 progress = details["input_progress"]
                 assert (progress["delivered"], progress["total"], progress["released"]) == (0, len(text), True), reply
             print(f"PASS {case}: {details['remaining_ms']} ms left, {details['required_ms']} ms required, zero keys", flush=True)
+
+        def timeout_after_dispatch(case):
+            prepare(case)
+            pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
+                               action=action("a汉b", "unicode", 750), timeout_ms=5000)
+            until(lambda: any(row["kind"] == "key_up" for row in rows("owner", case)), "first release")
+            # Let GTK acknowledge the first stroke, then stall the next AT-SPI proof.
+            time.sleep(0.1)
+            owner_pid = windows["owner"]["pid"]
+            os.kill(owner_pid, signal.SIGSTOP)
+            try:
+                reply = mcp.recv(pending)
+            finally:
+                os.kill(owner_pid, signal.SIGCONT)
+            error = reply["error"]
+            details = error["details"]
+            assert error["code"] == "DRIVER.TIMEOUT" and reply["effect"] == "unknown", reply
+            assert details["phase"] == "post_dispatch" and details["dispatch_started"] is True, reply
+            progress = details["input_progress"]
+            assert (progress["delivered"], progress["total"], progress["released"]) == (1, 3, True), reply
+            hint = error["hint"]
+            assert "deadline elapsed while typing" in hint and "input_progress.delivered" in hint, reply
+            assert "observe the field" in hint, reply
+            assert [row["kind"] for row in strokes(observed_values(case, "a"))] == ["key_down", "key_up"], reply
+            print(f"PASS {case}: 1/3 keys delivered, field verification guidance", flush=True)
 
         def delayed_text(case, text, interval, timeout_ms, *, queue_delay_ms=150, queue_delay_strokes=1, **options):
             keysym = 0x01000000 | ord(text[-1])
@@ -360,6 +392,7 @@ def run(aad, helper, out, group):
               at_first_ack=True, helper_start_remaining_ms=410, queue_delay_ms=150)
         check("budget-two-intermediate-barriers", denied_budget, "ab汉", 50, 1650,
               at_first_ack=True, helper_start_remaining_ms=710, queue_delay_ms=220, queue_delay_strokes=2)
+        check("timeout-after-dispatch", timeout_after_dispatch)
         check("delayed-intermediate-key", delayed_text, "a汉", 50, 1350, helper_start_remaining_ms=710)
         check("delayed-two-intermediate-keys", delayed_text, "ab汉", 50, 1900,
               helper_start_remaining_ms=1050, queue_delay_ms=220, queue_delay_strokes=2)
