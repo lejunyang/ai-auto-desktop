@@ -1307,12 +1307,22 @@ fn execute_compiled(
             .with_granted_permissions(WORKFLOW_PERMISSIONS),
     );
 
-    let progress = if typed {
+    let progress = if let Some(timings) = &timings {
         result
             .events
             .iter()
             .filter(|event| event.event_type == "step.finished")
-            .map(|event| event.payload.clone())
+            .map(|event| {
+                let mut step = event.payload.clone();
+                if step["status"] == "succeeded" {
+                    if let Some(receipt) =
+                        step["id"].as_str().and_then(|id| timings.input_timing(id))
+                    {
+                        step["input_timing"] = receipt;
+                    }
+                }
+                step
+            })
             .collect()
     } else {
         walk_through(&result)

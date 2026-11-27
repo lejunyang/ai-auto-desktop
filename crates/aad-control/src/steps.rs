@@ -1047,11 +1047,18 @@ impl Provider for StepProvider {
             return Err(invalid(format!("{action} does not run this step")));
         }
         let inputs = args["inputs"].as_object().cloned().unwrap_or_default();
-        perform_step(
+        let output = perform_step(
             &run,
             &step,
             &inputs,
             timeout.unwrap_or(Duration::from_secs(30)),
-        )
+        )?;
+        if let (Some(timings), Some(receipt)) = (
+            run.timings,
+            output.pointer("/result/backend_result/input_timing"),
+        ) {
+            timings.record_input_timing(&step.id, receipt);
+        }
+        Ok(output)
     }
 }

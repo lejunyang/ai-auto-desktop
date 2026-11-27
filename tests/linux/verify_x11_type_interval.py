@@ -193,13 +193,13 @@ def run(aad, helper, out, group):
                 else:
                     result = mcp_call("run_steps", steps=[typing_step(spec)])
                 assert result["status"] == "succeeded", result
-                backend = None
+                backend = next(step for step in result["steps"] if step["id"] == "type")
             else:
                 reply = mcp.tool("act", request_id=case, target=observe(), action=spec)
                 assert reply["effect"] == "applied", reply
                 backend = reply["data"]["backend_result"]
             held, gaps = measure(observed_values(case, text), text)
-            timing = backend.get("input_timing") if backend is not None else None
+            timing = backend.get("input_timing")
             if interval is None:
                 assert timing is None, backend
                 assert all(gap > 0 for gap in gaps) and median(gaps) < 30, gaps
@@ -207,12 +207,11 @@ def run(aad, helper, out, group):
                 delayed = sum(gap > interval + 15 for gap in gaps)
                 assert delayed * 4 <= len(gaps) and abs(median(gaps) - interval) <= 5, gaps
                 assert all(gap >= interval - 8 for gap in gaps), gaps
-                if backend is not None:
-                    plan = {"schedule": "fixed_interval_v1", "interval_ms": interval,
-                            "strokes": len(text), "planned_ms": (len(text) - 1) * interval}
-                    assert {key: timing[key] for key in plan} == plan, timing
-                    assert timing["late_strokes"] >= delayed, (timing, gaps)
-                    assert abs(timing["actual_ms"] - sum(gaps)) <= 15, (timing, gaps)
+                plan = {"schedule": "fixed_interval_v1", "interval_ms": interval,
+                        "strokes": len(text), "planned_ms": (len(text) - 1) * interval}
+                assert timing is not None and {key: timing[key] for key in plan} == plan, backend
+                assert timing["late_strokes"] >= delayed, (timing, gaps)
+                assert abs(timing["actual_ms"] - sum(gaps)) <= 15, (timing, gaps)
             emit(checks, "sample", case=case, via=via, interval_ms=interval,
                  holds_ms=held, gaps_ms=gaps, timing=timing)
             print(f"PASS {case}: {via}, hold {min(held)}–{max(held)} ms, gap {min(gaps)}–{max(gaps)} ms", flush=True)

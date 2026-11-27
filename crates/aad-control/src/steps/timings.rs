@@ -1,6 +1,6 @@
 use crate::Operation;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -21,17 +21,35 @@ struct Totals {
     collect_table: Phase,
 }
 
-/// Fixed-size counters for a single run of control steps. Request contents are never stored.
+/// Phase counters and input timing receipts for one run of control steps.
 #[derive(Default)]
-pub struct StepTimings(Mutex<Totals>);
+pub struct StepTimings {
+    phases: Mutex<Totals>,
+    input_timing: Mutex<Map<String, Value>>,
+}
 
 impl StepTimings {
     pub fn snapshot(&self) -> Value {
-        json!(*self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        json!(*self.phases.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn input_timing(&self, step_id: &str) -> Option<Value> {
+        self.input_timing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(step_id)
+            .cloned()
+    }
+
+    pub(super) fn record_input_timing(&self, step_id: &str, receipt: &Value) {
+        self.input_timing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(step_id.into(), receipt.clone());
     }
 
     pub(super) fn record(&self, op: &Operation, elapsed: Duration, failed: bool) {
-        let mut totals = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut totals = self.phases.lock().unwrap_or_else(|e| e.into_inner());
         let phase = match op {
             Operation::Targets { .. } => &mut totals.targets,
             Operation::Observe { .. } => &mut totals.observe,
