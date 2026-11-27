@@ -1294,8 +1294,8 @@ fn execute_compiled(
             .and_then(Value::as_str)
             .is_some_and(|name| name.starts_with("control.session."))
     });
-    let timings = typed.then(|| Arc::new(aad_control::steps::StepTimings::default()));
-    let providers = session_providers(session, timings.clone())?;
+    let timings = Arc::new(aad_control::steps::StepTimings::default());
+    let providers = session_providers(session, Some(timings.clone()))?;
     let artifacts = Arc::new(aad_runtime::ArtifactStore::default());
 
     let result = aad_runtime::run(
@@ -1307,26 +1307,23 @@ fn execute_compiled(
             .with_granted_permissions(WORKFLOW_PERMISSIONS),
     );
 
-    let progress = if let Some(timings) = &timings {
+    let mut progress = if typed {
         result
             .events
             .iter()
             .filter(|event| event.event_type == "step.finished")
-            .map(|event| {
-                let mut step = event.payload.clone();
-                if step["status"] == "succeeded" {
-                    if let Some(receipt) =
-                        step["id"].as_str().and_then(|id| timings.input_timing(id))
-                    {
-                        step["input_timing"] = receipt;
-                    }
-                }
-                step
-            })
+            .map(|event| event.payload.clone())
             .collect()
     } else {
         walk_through(&result)
     };
+    for step in &mut progress {
+        if step["status"] == "succeeded" {
+            if let Some(receipt) = step["id"].as_str().and_then(|id| timings.input_timing(id)) {
+                step["input_timing"] = receipt;
+            }
+        }
+    }
 
     let mut payload = json!({
         "kind": "WorkflowRun",
@@ -1341,7 +1338,7 @@ fn execute_compiled(
         // a value and failed to submit will write it twice.
         "steps": progress,
     });
-    if let Some(timings) = timings {
+    if typed {
         payload["phase_timings"] = timings.snapshot();
     }
     if let Some(error) = &result.error {

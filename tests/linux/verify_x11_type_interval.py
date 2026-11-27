@@ -134,6 +134,25 @@ def run(aad, helper, out, group):
             workflow = Path(saved["path"]).read_text()
             assert "input_timing" in workflow and "observation_id" not in workflow, workflow
 
+        def replay_recipe(text, spec):
+            typing = typing_step(dict(spec, text="${{ entry_text }}"))
+            app = typing.pop("app")
+            source = root / "interval_recipe.yaml"
+            source.write_text(json.dumps({
+                "kind": "Recipe", "format": "recipe/2", "name": "interval_recipe",
+                "phases": [{"app": app, "steps": [{"set": {"entry_text": text}}, typing]}],
+            }))
+            workflow = Path(os.environ["AAD_RECORDINGS_DIR"]) / "interval_recipe.workflow.json"
+            cli("recipe", str(source), "--out", str(workflow))
+            assignment, typed = json.loads(workflow.read_text())["steps"]
+            assert assignment["type"] == "set" and typed["uses"] == "control.session.act@1"
+            result = mcp_call("run_workflow", name="interval_recipe")
+            assert result["status"] == "succeeded" and "phase_timings" not in result, result
+            steps = {step["id"]: step for step in result["steps"]}
+            assert steps[assignment["id"]] == {"id": assignment["id"], "status": "succeeded"}, result
+            assert steps[typed["id"]]["status"] == "succeeded", result
+            return steps[typed["id"]]
+
         def observe():
             reply = mcp.tool("observe", resource_id=resource, view={"mode": "nodes"})
             return next(node["target"] for node in reply["data"]["nodes"] if node.get("name") == TARGET)
@@ -194,8 +213,10 @@ def run(aad, helper, out, group):
                     result = mcp_call("run_workflow", name="interval-test")
                 else:
                     result = mcp_call("run_steps", steps=[typing_step(spec)])
-                assert result["status"] == "succeeded", result
+                assert result["status"] == "succeeded" and result["phase_timings"]["act"]["calls"] == 1, result
                 backend = next(step for step in result["steps"] if step["id"] == "type")
+            elif via == "recipe":
+                backend = replay_recipe(text, spec)
             else:
                 options = {} if timeout_ms is None else {"timeout_ms": timeout_ms}
                 reply = mcp.tool("act", request_id=case, target=observe(), action=spec, **options)
@@ -324,6 +345,7 @@ def run(aad, helper, out, group):
                     check(f"fixed-{mode}-{interval}-{index + 1}", normal, text, mode, interval, via)
         check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
         check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
+        check("fixed-recipe-with-set", normal, SAMPLES[1], "unicode", 50, "recipe")
         check("fixed-100-characters", normal, "a" * 100, "unicode", 50, timeout_ms=30000)
         for case in ("sibling", "other-window", "cancel", "saved-cancel"):
             check(case, interrupted)
