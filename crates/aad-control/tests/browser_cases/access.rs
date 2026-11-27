@@ -97,6 +97,76 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
     ).unwrap();
     assert_eq!(main_probe["result"]["value"], true, "{main_probe}");
     cdp.command("Page.enable", json!({})).unwrap();
+    let wait_for_prompt = |cdp: &mut aad_browser::cdp::Client| {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+        loop {
+            events.extend(cdp.drain_events().events);
+            if events
+                .iter()
+                .any(|e| e["method"] == "Page.javascriptDialogOpening")
+            {
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fixture did not open its prompt"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let dismiss_prompt = || {
+        let dialog = find(
+            &session,
+            &observe(&session, &main),
+            "alertdialog",
+            "Your name?",
+        );
+        let dismissed = act(&session, dialog, Action::Dismiss {});
+        assert!(dismissed.error.is_none(), "{dismissed:?}");
+    };
+
+    // The main document keeps its identity and access across a fragment change.
+    cdp.command(
+        "Runtime.evaluate",
+        json!({"expression":r#"
+        setTimeout(() => {
+            history.replaceState(null, '', '#still-granted');
+            prompt('Your name?');
+        }, 0)
+    "#}),
+    )
+    .unwrap();
+    let events = wait_for_prompt(&mut cdp);
+    assert!(
+        events.iter().any(|event| {
+            event["method"] == "Page.navigatedWithinDocument"
+                && event["params"]["frameId"] == fixture.page_id
+                && event["params"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("#still-granted"))
+        }),
+        "{events:?}"
+    );
+    let same_document = session.browser_network(&main, 50, false, timeout).unwrap();
+    assert_eq!(same_document["frame_access_checked"], false);
+    assert!(
+        same_document["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["frame_id"] == id && row["url"].as_str().unwrap().ends_with("scope=grant")
+            }),
+        "{same_document}"
+    );
+    assert_eq!(
+        same_document["withheld_by_grant"],
+        before["withheld_by_grant"]
+    );
+    dismiss_prompt();
+    cdp.drain_events();
+
     let denied_url = json!(url(&denied));
     // The page navigates its iframe and opens the dialog on load, without any
     // aad observation or input between the two browser events.
@@ -114,32 +184,15 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
     "#)}),
     )
     .unwrap();
-    let deadline = Instant::now() + timeout;
-    let mut navigated = false;
-    loop {
-        let batch = cdp.drain_events();
-        for event in &batch.events {
-            if event["method"] == "Page.frameNavigated"
+    let events = wait_for_prompt(&mut cdp);
+    assert!(
+        events.iter().any(|event| {
+            event["method"] == "Page.frameNavigated"
                 && event["params"]["frame"]["id"] == id
                 && event["params"]["frame"]["url"] == denied_url
-            {
-                navigated = true;
-            }
-        }
-        if batch
-            .events
-            .iter()
-            .any(|e| e["method"] == "Page.javascriptDialogOpening")
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the fixture did not open its prompt"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(navigated, "the prompt must follow the denied navigation");
+        }),
+        "the prompt must follow the denied navigation: {events:?}"
+    );
     let during_dialog = session.browser_network(&main, 50, false, timeout).unwrap();
     assert_eq!(during_dialog["scope"], "page");
     assert_eq!(during_dialog["frame_access_checked"], false);
@@ -167,14 +220,7 @@ fn network_withholds_a_live_frame_after_its_document_leaves_the_grant() {
             .any(|r| { r["url"].as_str().unwrap().ends_with("scope=main-granted") }),
         "{during_dialog}"
     );
-    let dialog = find(
-        &session,
-        &observe(&session, &main),
-        "alertdialog",
-        "Your name?",
-    );
-    let dismissed = act(&session, dialog, Action::Dismiss {});
-    assert!(dismissed.error.is_none(), "{dismissed:?}");
+    dismiss_prompt();
 
     // Resolve the same enumerated resource against the live document each time.
     let blocked = frame_of(&session, |meta| meta["url"] == url(&denied));

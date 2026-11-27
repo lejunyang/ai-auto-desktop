@@ -582,7 +582,13 @@ impl Page {
                 let frame_id = params["frameId"]
                     .as_str()
                     .or_else(|| params["frame"]["id"].as_str());
-                if let Some(id) = frame_id {
+                // A same-document URL change keeps the existing embedding
+                // valid when the new URL is still granted.
+                if let Some(id) = frame_id.filter(|id| {
+                    event["method"] == "Page.frameNavigated"
+                        || !matches!(self.frame_access.get(*id), Some(FrameAccess::Granted))
+                        || self.access.check_document(url).is_err()
+                }) {
                     self.update_navigated_document(id, &params["frame"], url);
                 }
                 let mut details = json!({"url":url,"frame_id":frame_id,
