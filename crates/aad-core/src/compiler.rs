@@ -2193,38 +2193,67 @@ mod tests {
 
     #[test]
     fn statically_skipped_set_does_not_check_rhs_variable_references() {
-        for condition in ["${{ False }}", "${{ 'optional' in vars }}"] {
+        for (condition, skips_when_declared) in [
+            ("${{ False }}", true),
+            ("${{ True and False and vars.optional > 0 }}", true),
+            ("${{ 'optional' in vars }}", false),
+            ("${{ 'optional' in vars and vars.optional > 0 }}", false),
+            (
+                "${{ True and ('optional' in vars and vars.optional > 0) and vars.optional > 1 }}",
+                false,
+            ),
+        ] {
             let mut value = minimal(json!([
                 {"id": "increment", "type": "set", "if": condition,
                  "assign": {"vars.counter": "${{ vars.optional + vars.coutner }}"}}
             ]));
             value["variables"] = json!({"counter": {"schema": true, "mutable": true}});
-            compile(value.clone()).expect("the set's condition is false");
+            assert!(compile(value.clone()).is_ok(), "{condition}");
 
             value["variables"]["optional"] = json!({"schema": true});
-            if condition.contains(" in ") {
+            if skips_when_declared {
+                assert!(compile(value).is_ok(), "{condition}");
+            } else {
                 let error = compile(value).unwrap_err();
-                assert_eq!(error.issues.len(), 1);
+                assert_eq!(error.issues.len(), 1, "{condition}");
                 assert_eq!(error.issues[0].path, "$.steps[0].assign.vars.counter");
                 assert!(error.issues[0].message.contains("coutner"));
-            } else {
-                compile(value).expect("literal False skips even when optional is declared");
             }
         }
     }
 
     #[test]
     fn statically_skipped_set_still_checks_targets_and_expression_syntax() {
-        let error = compile(minimal(json!([
-            {"id": "increment", "type": "set", "if": "${{ False }}",
-             "assign": {"vars.counter": "${{ vars.optional + }}"}}
-        ])))
-        .unwrap_err();
-        assert_eq!(issue_codes(&error), ["reference", "expression"]);
-        assert!(error
-            .issues
-            .iter()
-            .all(|issue| issue.path == "$.steps[0].assign.vars.counter"));
+        for condition in [
+            "${{ False }}",
+            "${{ 'optional' in vars and vars.optional > 0 }}",
+        ] {
+            let error = compile(minimal(json!([
+                {"id": "increment", "type": "set", "if": condition,
+                 "assign": {"vars.counter": "${{ vars.optional + }}"}}
+            ])))
+            .unwrap_err();
+            assert_eq!(issue_codes(&error), ["reference", "expression"]);
+            assert!(error
+                .issues
+                .iter()
+                .all(|issue| issue.path == "$.steps[0].assign.vars.counter"));
+        }
+    }
+
+    #[test]
+    fn and_set_guard_with_a_dynamic_prefix_still_checks_rhs_variable_references() {
+        let mut value = minimal(json!([
+            {"id": "increment", "type": "set",
+             "if": "${{ vars.counter > 0 and 'optional' in vars and vars.optional > 0 }}",
+             "assign": {"vars.counter": "${{ vars.optional + 1 }}"}}
+        ]));
+        value["variables"] = json!({"counter": {"schema": true, "mutable": true}});
+
+        let error = compile(value).unwrap_err();
+        assert_eq!(issue_codes(&error), ["unknown_variable_reference"]);
+        assert_eq!(error.issues[0].path, "$.steps[0].assign.vars.counter");
+        assert!(error.issues[0].message.contains("optional"));
     }
 
     #[test]
