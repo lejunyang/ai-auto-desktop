@@ -146,19 +146,10 @@ impl LinuxBackend {
             deadline,
             phase,
             minimum_events,
-            mut timing,
+            timing,
         } = request;
-        let deadline = if let Some(timing) = timing.as_deref_mut() {
-            let now = Instant::now();
-            if support.has(TEXT_CONFIRMATION_TIMEOUT) {
-                if let Some(timeout_ms) = timing.limit_intermediate_confirmation(now) {
-                    args.extend([
-                        "--intermediate-confirmation-ms".into(),
-                        timeout_ms.to_string(),
-                    ]);
-                }
-            }
-            timing.proof_budget(now)?;
+        let deadline = if let Some(timing) = &timing {
+            timing.preflight(Instant::now())?;
             timing.dispatch_deadline()
         } else {
             deadline

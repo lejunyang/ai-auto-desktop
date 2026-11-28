@@ -40,7 +40,6 @@ const MAX_STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(50);
 const FULL_CONFIRMATION: Duration = Duration::from_millis(250);
 const FULL_CONFIRMATION_BUDGET: Duration = Duration::from_secs(10);
 const MIN_INTERMEDIATE_CONFIRMATION: Duration = Duration::from_millis(50);
-const HELPER_STARTUP_RESERVE: Duration = Duration::from_millis(250);
 const NATIVE_STROKE_RESERVE: Duration = Duration::from_millis(10);
 const FINAL_STROKE_RESERVE: Duration = FULL_CONFIRMATION.saturating_add(NATIVE_STROKE_RESERVE);
 const ACK_HANDOFF_RESERVE: Duration = Duration::from_millis(10);
@@ -50,6 +49,7 @@ pub(super) struct FixedInterval {
     interval: Duration,
     strokes: usize,
     deadline: Instant,
+    confirmation_in_ack: bool,
     intermediate_confirmation: Duration,
     first_ack: Option<Instant>,
     last_ack: Option<Instant>,
@@ -58,11 +58,17 @@ pub(super) struct FixedInterval {
 }
 
 impl FixedInterval {
-    pub(super) fn new(interval: Duration, strokes: usize, deadline: Instant) -> Self {
+    pub(super) fn new(
+        interval: Duration,
+        strokes: usize,
+        deadline: Instant,
+        confirmation_in_ack: bool,
+    ) -> Self {
         Self {
             interval,
             strokes,
             deadline,
+            confirmation_in_ack,
             intermediate_confirmation: FULL_CONFIRMATION,
             first_ack: None,
             last_ack: None,
@@ -96,31 +102,47 @@ impl FixedInterval {
         self.deadline - RELEASE_RESERVE
     }
 
-    pub(super) fn limit_intermediate_confirmation(&mut self, now: Instant) -> Option<u64> {
-        let required = self.minimum_budget();
-        let remaining = self.deadline.saturating_duration_since(now);
-        if required <= FULL_CONFIRMATION_BUDGET
-            || self.interval >= FINAL_STROKE_RESERVE
-            || required + HELPER_STARTUP_RESERVE <= remaining
+    fn minimum_confirmation(&self) -> Duration {
+        if self.confirmation_in_ack
+            && self.minimum_budget(FULL_CONFIRMATION) > FULL_CONFIRMATION_BUDGET
         {
-            return None;
+            MIN_INTERMEDIATE_CONFIRMATION
+        } else {
+            FULL_CONFIRMATION
         }
-        let available = remaining
-            .saturating_sub(HELPER_STARTUP_RESERVE + FINAL_STROKE_RESERVE + RELEASE_RESERVE);
-        let per_gap = available / (self.strokes - 1) as u32;
-        let confirmation = per_gap
-            .saturating_sub(MAX_STROKE_PROOF_TIMEOUT + NATIVE_STROKE_RESERVE + ACK_HANDOFF_RESERVE)
-            .clamp(MIN_INTERMEDIATE_CONFIRMATION, FULL_CONFIRMATION);
-        let confirmation_ms = confirmation.as_millis() as u64;
-        self.intermediate_confirmation = Duration::from_millis(confirmation_ms);
-        Some(confirmation_ms)
     }
 
-    fn gap_budget(&self, proof_timeout: Duration) -> Duration {
+    pub(super) fn preflight(&self, now: Instant) -> Result<(), AutomationError> {
+        self.budget_slack(now, self.minimum_confirmation())
+            .map(|_| ())
+    }
+
+    fn prepare_first_ack(&mut self, now: Instant) -> Result<Duration, AutomationError> {
+        self.preflight(now)?;
+        let remaining = self.deadline.saturating_duration_since(now);
+        let gaps = (self.strokes - 1) as u32;
+        self.intermediate_confirmation = if self.minimum_budget(FULL_CONFIRMATION) <= remaining {
+            FULL_CONFIRMATION
+        } else {
+            let per_gap = (remaining - FINAL_STROKE_RESERVE - RELEASE_RESERVE) / gaps;
+            let confirmation = per_gap
+                .saturating_sub(
+                    MAX_STROKE_PROOF_TIMEOUT + NATIVE_STROKE_RESERVE + ACK_HANDOFF_RESERVE,
+                )
+                .max(MIN_INTERMEDIATE_CONFIRMATION);
+            Duration::from_millis(confirmation.as_millis() as u64)
+        };
+        if gaps == 0 {
+            return Ok(Duration::ZERO);
+        }
+        let extra_per_gap = self.budget_slack(now, self.intermediate_confirmation)? / gaps;
+        Ok((MIN_STROKE_PROOF_TIMEOUT + extra_per_gap).min(MAX_STROKE_PROOF_TIMEOUT))
+    }
+
+    fn gap_budget(&self, confirmation: Duration, proof_timeout: Duration) -> Duration {
         // The previous confirmation can run during the interval. The next
         // element proof starts only after both the confirmation and the wait.
-        self.interval
-            .max(self.intermediate_confirmation + NATIVE_STROKE_RESERVE)
+        self.interval.max(confirmation + NATIVE_STROKE_RESERVE)
             + proof_timeout
             + ACK_HANDOFF_RESERVE
     }
@@ -128,22 +150,25 @@ impl FixedInterval {
     fn ack_deadline(&self, next: usize, proof_timeout: Duration) -> Option<Instant> {
         let last = self.last_ack?;
         (next < self.strokes).then(|| {
-            let gap = self.gap_budget(proof_timeout);
+            let gap = self.gap_budget(self.intermediate_confirmation, proof_timeout);
             let later_gaps = (self.strokes - next - 1) as u32;
             let latest = self.dispatch_deadline() - FINAL_STROKE_RESERVE - gap * later_gaps;
             (last + gap).min(latest)
         })
     }
 
-    fn minimum_budget(&self) -> Duration {
-        self.gap_budget(MIN_STROKE_PROOF_TIMEOUT) * (self.strokes - 1) as u32
+    fn minimum_budget(&self, confirmation: Duration) -> Duration {
+        self.gap_budget(confirmation, MIN_STROKE_PROOF_TIMEOUT) * (self.strokes - 1) as u32
             + FINAL_STROKE_RESERVE
             + RELEASE_RESERVE
     }
 
-    pub(super) fn proof_budget(&self, now: Instant) -> Result<Duration, AutomationError> {
-        let gaps = (self.strokes - 1) as u32;
-        let required = self.minimum_budget();
+    fn budget_slack(
+        &self,
+        now: Instant,
+        confirmation: Duration,
+    ) -> Result<Duration, AutomationError> {
+        let required = self.minimum_budget(confirmation);
         let remaining = self.deadline.saturating_duration_since(now);
         if required > remaining {
             return Err(super::super::timeout_error(false)
@@ -151,12 +176,7 @@ impl FixedInterval {
                 .with_detail("required_ms", json!(required.as_millis()))
                 .with_detail("remaining_ms", json!(remaining.as_millis())));
         }
-        // Divide the extra time evenly to set the same focus proof limit for all gaps.
-        if gaps == 0 {
-            return Ok(Duration::ZERO);
-        }
-        let extra_per_gap = (remaining - required) / gaps;
-        Ok((MIN_STROKE_PROOF_TIMEOUT + extra_per_gap).min(MAX_STROKE_PROOF_TIMEOUT))
+        Ok(remaining - required)
     }
 
     pub(super) fn receipt(&self) -> Value {
@@ -485,14 +505,21 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         }
         if ready {
             check_wait(ack_deadline, token)?;
-            let ack = format!("ack {nonce} {next}\n");
             let stdin = child.stdin.as_mut().expect("piped stdin");
             let now = Instant::now();
-            if let Some(timing) = timing.as_ref().filter(|_| next == 0) {
+            let mut ack = format!("ack {nonce} {next}");
+            if let Some(timing) = timing.as_deref_mut().filter(|_| next == 0) {
                 // Startup, keyboard mapping and the first element proof
                 // have already used part of the action's budget.
-                proof_timeout = timing.proof_budget(now)?;
+                proof_timeout = timing.prepare_first_ack(now)?;
+                if timing.confirmation_in_ack {
+                    ack.push_str(&format!(
+                        " {:03}",
+                        timing.intermediate_confirmation.as_millis()
+                    ));
+                }
             }
+            ack.push('\n');
             match write_pipe(stdin, ack.as_bytes(), "helper ACK could not be written")? {
                 count if count == ack.len() => {
                     if let Some(timing) = &mut timing {
@@ -573,7 +600,7 @@ mod tests {
     fn fixed_interval_uses_absolute_offsets_and_does_not_catch_up_after_a_late_ack() {
         let start = Instant::now();
         let interval = Duration::from_millis(50);
-        let mut timing = FixedInterval::new(interval, 4, start + Duration::from_secs(5));
+        let mut timing = FixedInterval::new(interval, 4, start + Duration::from_secs(5), false);
         assert_eq!(timing.due(0), None);
         timing.record_ack(0, start);
         assert_eq!(timing.due(1), Some(start + interval));
@@ -593,16 +620,16 @@ mod tests {
     fn fixed_interval_budget_counts_barriers_and_proofs_before_the_first_ack() {
         let now = Instant::now();
         let deadline = now + Duration::from_millis(900);
-        let timing = FixedInterval::new(Duration::from_millis(50), 2, deadline);
+        let mut timing = FixedInterval::new(Duration::from_millis(50), 2, deadline, false);
         assert_eq!(timing.dispatch_deadline(), deadline - RELEASE_RESERVE);
         assert_eq!(
             timing
-                .proof_budget(now + Duration::from_millis(110))
+                .prepare_first_ack(now + Duration::from_millis(110))
                 .unwrap(),
             MIN_STROKE_PROOF_TIMEOUT
         );
         let error = timing
-            .proof_budget(now + Duration::from_millis(111))
+            .prepare_first_ack(now + Duration::from_millis(111))
             .unwrap_err();
         assert_eq!(error.effect, "not_applied");
         assert_eq!(error.details["required_ms"], 790);
@@ -614,8 +641,8 @@ mod tests {
     fn fixed_interval_budgets_every_confirmation_at_the_same_proof_limit() {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(1090);
-        let mut timing = FixedInterval::new(Duration::from_millis(50), 3, deadline);
-        let proof_timeout = timing.proof_budget(start).unwrap();
+        let mut timing = FixedInterval::new(Duration::from_millis(50), 3, deadline, true);
+        let proof_timeout = timing.prepare_first_ack(start).unwrap();
         assert_eq!(proof_timeout, Duration::from_millis(20));
         assert_eq!(timing.ack_deadline(0, proof_timeout), None);
         timing.record_ack(0, start);
@@ -636,15 +663,30 @@ mod tests {
     fn fixed_interval_keeps_full_confirmations_for_short_actions_near_deadline() {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(1_250);
-        let mut timing = FixedInterval::new(Duration::from_millis(50), 3, deadline);
-        assert_eq!(timing.limit_intermediate_confirmation(start), None);
-        assert!(timing.proof_budget(start).is_ok());
+        let mut timing = FixedInterval::new(Duration::from_millis(50), 3, deadline, true);
+        assert!(timing.preflight(start).is_ok());
         let error = timing
-            .proof_budget(start + Duration::from_millis(350))
+            .prepare_first_ack(start + Duration::from_millis(350))
             .unwrap_err();
         assert_eq!(error.details["required_ms"], 1070);
         assert_eq!(error.details["remaining_ms"], 900);
         assert_eq!(error.details["dispatch_started"], false);
+    }
+
+    #[test]
+    fn fixed_interval_keeps_full_confirmation_when_it_fits_at_first_ack() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(10_200);
+        let mut timing = FixedInterval::new(Duration::from_millis(50), 35, deadline, true);
+        timing.preflight(start).unwrap();
+        let first = start + Duration::from_millis(60);
+        let proof = timing.prepare_first_ack(first).unwrap();
+        assert_eq!(timing.intermediate_confirmation, FULL_CONFIRMATION);
+        timing.record_ack(0, first);
+        assert_eq!(
+            timing.ack_deadline(1, proof),
+            Some(first + FINAL_STROKE_RESERVE + proof + ACK_HANDOFF_RESERVE)
+        );
     }
 
     #[test]
@@ -654,20 +696,18 @@ mod tests {
             [(100, 50, 10_000), (50, 150, 10_000), (120, 50, 30_000)]
         {
             let deadline = start + Duration::from_millis(timeout);
-            let mut timing = FixedInterval::new(Duration::from_millis(interval), strokes, deadline);
-            assert!(timing.proof_budget(start).is_err());
-            let confirmation_ms = timing.limit_intermediate_confirmation(start).unwrap();
-            assert!(confirmation_ms < 250);
-            assert_eq!(
-                timing.intermediate_confirmation,
-                Duration::from_millis(confirmation_ms)
+            let mut timing =
+                FixedInterval::new(Duration::from_millis(interval), strokes, deadline, true);
+            assert!(timing.preflight(start).is_ok());
+            assert!(
+                FixedInterval::new(Duration::from_millis(interval), strokes, deadline, false)
+                    .preflight(start)
+                    .is_err()
             );
-
-            let first = start + HELPER_STARTUP_RESERVE;
-            let proof = timing.proof_budget(first).unwrap();
-            let gap = Duration::from_millis(interval.max(confirmation_ms + 10))
-                + proof
-                + ACK_HANDOFF_RESERVE;
+            let first = start + Duration::from_millis(250);
+            let proof = timing.prepare_first_ack(first).unwrap();
+            assert!(timing.intermediate_confirmation < FULL_CONFIRMATION);
+            let gap = timing.gap_budget(timing.intermediate_confirmation, proof);
             for index in 0..strokes - 1 {
                 let ack = first + gap * index as u32;
                 timing.record_ack(index, ack);
@@ -697,13 +737,21 @@ mod tests {
     }
 
     fn handshake() -> Script {
+        handshake_with_first_ack(&format!("ack {NONCE} 0"))
+    }
+
+    fn handshake_with_first_ack(first_ack: &str) -> Script {
         Script::new(&format!(
             r#"
 for index in 0 1 2 3; do
     printf '{{"event":"validate_segment","token":"{NONCE}","index":%s}}\n' "$index"
     IFS= read -r line || exit 1
-    [ "$line" = "ack {NONCE} $index" ] || exit 2
-    if [ "$index" = 0 ]; then printf '{{"event":"dispatch_started"}}\n'; fi
+    if [ "$index" = 0 ]; then
+        [ "$line" = "{first_ack}" ] || exit 2
+        printf '{{"event":"dispatch_started"}}\n'
+    else
+        [ "$line" = "ack {NONCE} $index" ] || exit 2
+    fi
 done
 printf '%s\n' '{PROGRESS}'
 sleep 0.2
@@ -714,9 +762,10 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
 
     #[test]
     fn fixed_interval_waits_before_validating_each_next_stroke() {
-        let script = handshake();
+        let script = handshake_with_first_ack(&format!("ack {NONCE} 0 250"));
         let interval = Duration::from_millis(25);
-        let mut timing = FixedInterval::new(interval, 4, Instant::now() + Duration::from_secs(5));
+        let mut timing =
+            FixedInterval::new(interval, 4, Instant::now() + Duration::from_secs(5), true);
         let proofs = Mutex::new(Vec::new());
         let output = run(Request {
             path: &script.0,

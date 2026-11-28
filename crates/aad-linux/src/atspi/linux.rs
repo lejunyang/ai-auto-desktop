@@ -46,7 +46,7 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const ANCHORED_KEYBOARD: &str = "anchored-type-text";
 const TEXT_EVENT_BARRIER: &str = "text-event-barrier";
-const TEXT_CONFIRMATION_TIMEOUT: &str = "text-confirmation-timeout-v1";
+const TEXT_CONFIRMATION_ACK: &str = "text-confirmation-ack-v1";
 const XTEST_OUTPUT_LIMIT: usize = 64 * 1024;
 const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
@@ -287,8 +287,13 @@ impl LinuxBackend {
                 .map_err(after_focus)?;
         }
         let strokes = text.chars().count();
-        let mut timing = interval
-            .map(|interval| anchored_helper::FixedInterval::new(interval, strokes, deadline));
+        let confirmation_in_ack = interval.is_some() && support.has(TEXT_CONFIRMATION_ACK);
+        if confirmation_in_ack {
+            args.extend(["--text-confirmation-ack".into(), "required".into()]);
+        }
+        let mut timing = interval.map(|interval| {
+            anchored_helper::FixedInterval::new(interval, strokes, deadline, confirmation_in_ack)
+        });
         let input = self
             .run_anchored_keyboard(AnchoredKeyboard {
                 support: &support,

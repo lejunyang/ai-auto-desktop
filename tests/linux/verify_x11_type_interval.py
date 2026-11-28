@@ -440,6 +440,8 @@ def run(aad, helper, out, group):
         check("delayed-two-intermediate-keys", delayed_text, "ab汉", 50, 1900,
               helper_start_remaining_ms=1050, queue_delay_ms=220, queue_delay_strokes=2)
         check("delayed-final-key", delayed_text, "汉", 150, 1500, pause_before_first_stroke=True)
+        check("delayed-35-characters", delayed_text, "ab" + "a" * 32 + "汉", 50, 10520,
+              helper_start_remaining_ms=9950, queue_delay_ms=220, queue_delay_strokes=2)
         assert not failures, failures
 
 
