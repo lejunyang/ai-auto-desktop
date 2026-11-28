@@ -46,6 +46,7 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const ANCHORED_KEYBOARD: &str = "anchored-type-text";
 const TEXT_EVENT_BARRIER: &str = "text-event-barrier";
+const TEXT_CONFIRMATION_TIMEOUT: &str = "text-confirmation-timeout-v1";
 const XTEST_OUTPUT_LIMIT: usize = 64 * 1024;
 const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
@@ -271,7 +272,7 @@ impl LinuxBackend {
         if keys {
             args.extend(["--mode".into(), "keys".into()]);
         }
-        let (path, focus) = self.prepare_anchored_keyboard(
+        let (support, focus) = self.prepare_anchored_keyboard(
             if keys { "type-text-keys" } else { "type-text" },
             target,
             window,
@@ -290,7 +291,7 @@ impl LinuxBackend {
             .map(|interval| anchored_helper::FixedInterval::new(interval, strokes, deadline));
         let input = self
             .run_anchored_keyboard(AnchoredKeyboard {
-                path: &path,
+                support: &support,
                 args,
                 payload: Some(text.as_bytes()),
                 strokes,
@@ -1774,7 +1775,7 @@ impl AtspiBackend for LinuxBackend {
         if let Some(ms) = hold_ms {
             args.extend(["--hold-ms".into(), ms.to_string()]);
         }
-        let (path, focus) = self.prepare_anchored_keyboard(
+        let (support, focus) = self.prepare_anchored_keyboard(
             "key-chord",
             target,
             window,
@@ -1783,7 +1784,7 @@ impl AtspiBackend for LinuxBackend {
             &mut args,
         )?;
         let mut input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
+            support: &support,
             args,
             payload: None,
             strokes: 1,
@@ -1944,10 +1945,10 @@ impl AtspiBackend for LinuxBackend {
             "--expected-pid".into(),
             process_id.to_string(),
         ];
-        let (path, focus) = self
+        let (support, focus) = self
             .prepare_anchored_keyboard("paste", target, window, process_id, deadline, &mut args)?;
         let input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
+            support: &support,
             args,
             payload: Some(text.as_bytes()),
             strokes: 1,

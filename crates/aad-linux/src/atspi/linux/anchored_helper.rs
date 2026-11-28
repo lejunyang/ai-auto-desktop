@@ -37,8 +37,12 @@ pub(super) struct Request<'a> {
 pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
 const MIN_STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(10);
 const MAX_STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(50);
-// The helper's kTextEventWait (250 ms), plus its native check and XTest burst.
-const STROKE_COMPLETION_RESERVE: Duration = Duration::from_millis(260);
+const FULL_CONFIRMATION: Duration = Duration::from_millis(250);
+const FULL_CONFIRMATION_BUDGET: Duration = Duration::from_secs(10);
+const MIN_INTERMEDIATE_CONFIRMATION: Duration = Duration::from_millis(50);
+const HELPER_STARTUP_RESERVE: Duration = Duration::from_millis(250);
+const NATIVE_STROKE_RESERVE: Duration = Duration::from_millis(10);
+const FINAL_STROKE_RESERVE: Duration = FULL_CONFIRMATION.saturating_add(NATIVE_STROKE_RESERVE);
 const ACK_HANDOFF_RESERVE: Duration = Duration::from_millis(10);
 const ACK_JITTER: Duration = Duration::from_millis(5);
 
@@ -46,6 +50,7 @@ pub(super) struct FixedInterval {
     interval: Duration,
     strokes: usize,
     deadline: Instant,
+    intermediate_confirmation: Duration,
     first_ack: Option<Instant>,
     last_ack: Option<Instant>,
     delay: Duration,
@@ -58,6 +63,7 @@ impl FixedInterval {
             interval,
             strokes,
             deadline,
+            intermediate_confirmation: FULL_CONFIRMATION,
             first_ack: None,
             last_ack: None,
             delay: Duration::ZERO,
@@ -90,10 +96,33 @@ impl FixedInterval {
         self.deadline - RELEASE_RESERVE
     }
 
+    pub(super) fn limit_intermediate_confirmation(&mut self, now: Instant) -> Option<u64> {
+        let required = self.minimum_budget();
+        let remaining = self.deadline.saturating_duration_since(now);
+        if required <= FULL_CONFIRMATION_BUDGET
+            || self.interval >= FINAL_STROKE_RESERVE
+            || required + HELPER_STARTUP_RESERVE <= remaining
+        {
+            return None;
+        }
+        let available = remaining
+            .saturating_sub(HELPER_STARTUP_RESERVE + FINAL_STROKE_RESERVE + RELEASE_RESERVE);
+        let per_gap = available / (self.strokes - 1) as u32;
+        let confirmation = per_gap
+            .saturating_sub(MAX_STROKE_PROOF_TIMEOUT + NATIVE_STROKE_RESERVE + ACK_HANDOFF_RESERVE)
+            .clamp(MIN_INTERMEDIATE_CONFIRMATION, FULL_CONFIRMATION);
+        let confirmation_ms = confirmation.as_millis() as u64;
+        self.intermediate_confirmation = Duration::from_millis(confirmation_ms);
+        Some(confirmation_ms)
+    }
+
     fn gap_budget(&self, proof_timeout: Duration) -> Duration {
         // The previous confirmation can run during the interval. The next
         // element proof starts only after both the confirmation and the wait.
-        self.interval.max(STROKE_COMPLETION_RESERVE) + proof_timeout + ACK_HANDOFF_RESERVE
+        self.interval
+            .max(self.intermediate_confirmation + NATIVE_STROKE_RESERVE)
+            + proof_timeout
+            + ACK_HANDOFF_RESERVE
     }
 
     fn ack_deadline(&self, next: usize, proof_timeout: Duration) -> Option<Instant> {
@@ -101,16 +130,20 @@ impl FixedInterval {
         (next < self.strokes).then(|| {
             let gap = self.gap_budget(proof_timeout);
             let later_gaps = (self.strokes - next - 1) as u32;
-            let latest = self.dispatch_deadline() - STROKE_COMPLETION_RESERVE - gap * later_gaps;
+            let latest = self.dispatch_deadline() - FINAL_STROKE_RESERVE - gap * later_gaps;
             (last + gap).min(latest)
         })
     }
 
+    fn minimum_budget(&self) -> Duration {
+        self.gap_budget(MIN_STROKE_PROOF_TIMEOUT) * (self.strokes - 1) as u32
+            + FINAL_STROKE_RESERVE
+            + RELEASE_RESERVE
+    }
+
     pub(super) fn proof_budget(&self, now: Instant) -> Result<Duration, AutomationError> {
         let gaps = (self.strokes - 1) as u32;
-        let required = self.gap_budget(MIN_STROKE_PROOF_TIMEOUT) * gaps
-            + STROKE_COMPLETION_RESERVE
-            + RELEASE_RESERVE;
+        let required = self.minimum_budget();
         let remaining = self.deadline.saturating_duration_since(now);
         if required > remaining {
             return Err(super::super::timeout_error(false)
@@ -118,8 +151,7 @@ impl FixedInterval {
                 .with_detail("required_ms", json!(required.as_millis()))
                 .with_detail("remaining_ms", json!(remaining.as_millis())));
         }
-        // Keep the full native confirmation window for every stroke. Divide
-        // the extra time evenly to set the same focus proof limit for all gaps.
+        // Divide the extra time evenly to set the same focus proof limit for all gaps.
         if gaps == 0 {
             return Ok(Duration::ZERO);
         }
@@ -598,6 +630,54 @@ mod tests {
         );
         timing.record_ack(2, start + Duration::from_millis(578));
         assert_eq!(timing.ack_deadline(3, proof_timeout), None);
+    }
+
+    #[test]
+    fn fixed_interval_keeps_full_confirmations_for_short_actions_near_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1_250);
+        let mut timing = FixedInterval::new(Duration::from_millis(50), 3, deadline);
+        assert_eq!(timing.limit_intermediate_confirmation(start), None);
+        assert!(timing.proof_budget(start).is_ok());
+        let error = timing
+            .proof_budget(start + Duration::from_millis(350))
+            .unwrap_err();
+        assert_eq!(error.details["required_ms"], 1070);
+        assert_eq!(error.details["remaining_ms"], 900);
+        assert_eq!(error.details["dispatch_started"], false);
+    }
+
+    #[test]
+    fn fixed_interval_uses_a_smaller_native_wait_when_the_full_window_does_not_fit() {
+        let start = Instant::now();
+        for (strokes, interval, timeout) in
+            [(100, 50, 10_000), (50, 150, 10_000), (120, 50, 30_000)]
+        {
+            let deadline = start + Duration::from_millis(timeout);
+            let mut timing = FixedInterval::new(Duration::from_millis(interval), strokes, deadline);
+            assert!(timing.proof_budget(start).is_err());
+            let confirmation_ms = timing.limit_intermediate_confirmation(start).unwrap();
+            assert!(confirmation_ms < 250);
+            assert_eq!(
+                timing.intermediate_confirmation,
+                Duration::from_millis(confirmation_ms)
+            );
+
+            let first = start + HELPER_STARTUP_RESERVE;
+            let proof = timing.proof_budget(first).unwrap();
+            let gap = Duration::from_millis(interval.max(confirmation_ms + 10))
+                + proof
+                + ACK_HANDOFF_RESERVE;
+            for index in 0..strokes - 1 {
+                let ack = first + gap * index as u32;
+                timing.record_ack(index, ack);
+                assert_eq!(timing.ack_deadline(index + 1, proof), Some(ack + gap));
+            }
+            assert!(
+                first + gap * (strokes - 1) as u32 + FINAL_STROKE_RESERVE + RELEASE_RESERVE
+                    <= deadline
+            );
+        }
     }
 
     struct Script(PathBuf);

@@ -50,7 +50,7 @@ pub(super) fn append_window_proof_args(
 }
 
 pub(super) struct AnchoredKeyboard<'a> {
-    pub path: &'a Path,
+    pub support: &'a InputSupport,
     pub args: Vec<String>,
     pub payload: Option<&'a [u8]>,
     pub strokes: usize,
@@ -98,7 +98,7 @@ impl LinuxBackend {
         process_id: u32,
         deadline: Instant,
         args: &mut Vec<String>,
-    ) -> Result<(PathBuf, Value), AutomationError> {
+    ) -> Result<(InputSupport, Value), AutomationError> {
         self.check_cancelled(false)?;
         let support = self.probe_input(deadline)?;
         support.require_anchored_keyboard(feature)?;
@@ -129,7 +129,7 @@ impl LinuxBackend {
                 }
             })?;
         append_window_args(args, "--window-", window, Some(binding));
-        Ok((support.path, focus))
+        Ok((support, focus))
     }
 
     pub(super) fn run_anchored_keyboard(
@@ -137,7 +137,7 @@ impl LinuxBackend {
         request: AnchoredKeyboard<'_>,
     ) -> Result<Value, AutomationError> {
         let AnchoredKeyboard {
-            path,
+            support,
             mut args,
             payload,
             strokes,
@@ -146,10 +146,19 @@ impl LinuxBackend {
             deadline,
             phase,
             minimum_events,
-            timing,
+            mut timing,
         } = request;
-        let deadline = if let Some(timing) = &timing {
-            timing.proof_budget(Instant::now())?;
+        let deadline = if let Some(timing) = timing.as_deref_mut() {
+            let now = Instant::now();
+            if support.has(TEXT_CONFIRMATION_TIMEOUT) {
+                if let Some(timeout_ms) = timing.limit_intermediate_confirmation(now) {
+                    args.extend([
+                        "--intermediate-confirmation-ms".into(),
+                        timeout_ms.to_string(),
+                    ]);
+                }
+            }
+            timing.proof_budget(now)?;
             timing.dispatch_deadline()
         } else {
             deadline
@@ -173,7 +182,7 @@ impl LinuxBackend {
             Duration::from_millis(500)
         };
         let output = anchored_helper::run(anchored_helper::Request {
-            path,
+            path: &support.path,
             args: &args,
             nonce: &nonce,
             payload,

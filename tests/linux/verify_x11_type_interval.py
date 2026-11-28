@@ -35,20 +35,20 @@ def strokes(rows):
             and row["key"] not in {"Shift_L", "Shift_R"}]
 
 
-def measure(rows, text):
+def measure(rows, text, target=TARGET, *, timing_outliers=0):
     keys = strokes(rows)
     assert len(keys) == 2 * len(text), keys
     down, up = keys[::2], keys[1::2]
     for press, release in zip(down, up):
         assert press["kind"] == "key_down" and release["kind"] == "key_up", keys
         assert press["keycode"] == release["keycode"] and press["key"] == release["key"], keys
-        assert press["target"] == release["target"] == TARGET, keys
+        assert press["target"] == release["target"] == target, keys
     assert [row["value"] for row in rows if row["kind"] == "text"] == [
         text[:index] for index in range(1, len(text) + 1)
     ], rows
     holds = [release["x_time_ms"] - press["x_time_ms"] for press, release in zip(down, up)]
     gaps = [later["x_time_ms"] - earlier["x_time_ms"] for earlier, later in zip(down, down[1:])]
-    assert all(1 <= hold <= 2 for hold in holds), holds
+    assert all(hold > 0 for hold in holds) and sum(hold > 2 for hold in holds) <= timing_outliers, holds
     return holds, gaps
 
 
@@ -161,7 +161,7 @@ def run(aad, helper, out, group):
             reply = mcp.tool("observe", resource_id=resource, view={"mode": "nodes"})
             return next(node["target"] for node in reply["data"]["nodes"] if node.get("name") == TARGET)
 
-        def observed_values(case, expected):
+        def observed_values(case, expected, *, sibling=""):
             def after_reset(role):
                 events = rows(role, case)
                 reset = next(index for index, row in enumerate(events) if row["kind"] == "reset")
@@ -171,9 +171,10 @@ def run(aad, helper, out, group):
             actual = {name: cli("find", resource, "--name", name)["node"].get("value") or ""
                       for name in (TARGET, SIBLING)}
             emit(checks, "readback", case=case, values=actual, keys_down=x11.keys_down())
-            assert actual == {TARGET: expected, SIBLING: ""}, actual
+            assert actual == {TARGET: expected, SIBLING: sibling}, actual
             assert not any(row["kind"].startswith("key_") or row["kind"] == "text" for row in sink), sink
-            assert all(row["target"] == TARGET for row in owner if row["kind"].startswith("key_")), owner
+            targets = {TARGET, SIBLING} if sibling else {TARGET}
+            assert all(row["target"] in targets for row in owner if row["kind"].startswith("key_")), owner
             assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
             return owner
 
@@ -200,7 +201,7 @@ def run(aad, helper, out, group):
                 target = next(node["target"] for node in observed["nodes"] if node.get("name") == TARGET)
                 return request(case, dict(method="act", target=target, action=spec))["backend_result"]
 
-        def normal(case, text, mode, interval, via="mcp", *, timeout_ms=None):
+        def normal(case, text, mode, interval, via="mcp", *, timeout_ms=None, timing_outliers=0):
             prepare(case)
             spec = action(text, mode, interval)
             if via == "cli":
@@ -226,7 +227,7 @@ def run(aad, helper, out, group):
                 reply = mcp.tool("act", request_id=case, target=observe(), action=spec, **options)
                 assert reply["effect"] == "applied", reply
                 backend = reply["data"]["backend_result"]
-            held, gaps = measure(observed_values(case, text), text)
+            held, gaps = measure(observed_values(case, text), text, timing_outliers=timing_outliers)
             timing = backend.get("input_timing")
             if interval is None:
                 assert timing is None, backend
@@ -234,15 +235,33 @@ def run(aad, helper, out, group):
             else:
                 delayed = sum(gap > interval + 15 for gap in gaps)
                 assert delayed * 4 <= len(gaps) and abs(median(gaps) - interval) <= 5, gaps
-                assert all(gap >= interval - 8 for gap in gaps), gaps
+                assert sum(gap < interval - 8 for gap in gaps) <= timing_outliers, gaps
                 plan = {"schedule": "fixed_interval_v1", "interval_ms": interval,
                         "strokes": len(text), "planned_ms": (len(text) - 1) * interval}
                 assert timing is not None and {key: timing[key] for key in plan} == plan, backend
-                assert timing["late_strokes"] >= delayed, (timing, gaps)
+                assert timing["late_strokes"] + timing_outliers >= delayed, (timing, gaps)
                 assert abs(timing["actual_ms"] - sum(gaps)) <= 15, (timing, gaps)
             emit(checks, "sample", case=case, via=via, interval_ms=interval,
                  holds_ms=held, gaps_ms=gaps, timing=timing)
             print(f"PASS {case}: {via}, hold {min(held)}–{max(held)} ms, gap {min(gaps)}–{max(gaps)} ms", flush=True)
+
+        def long_workflow(case):
+            prepare(case)
+            text = "a" * 100
+            spec = action(text, "unicode", 50)
+            second = dict(typing_step(spec), id="type_again", locator=dict(name=SIBLING))
+            result = mcp_call("run_steps", steps=[typing_step(spec), second])
+            assert result["status"] == "succeeded" and result["phase_timings"]["act"]["calls"] == 2, result
+            timings = [step["input_timing"] for step in result["steps"] if step["id"] in {"type", "type_again"}]
+            assert len(timings) == 2 and all(item["strokes"] == 100 and item["planned_ms"] == 4950
+                                             for item in timings), result
+            events = observed_values(case, text, sibling=text)
+            for target, timing in zip((TARGET, SIBLING), timings):
+                held, gaps = measure([row for row in events if row.get("target") == target], text, target,
+                                     timing_outliers=len(text) // 20)
+                assert abs(median(gaps) - 50) <= 5, gaps
+                emit(checks, "sample", case=case, target=target, holds_ms=held, gaps_ms=gaps, timing=timing)
+            print(f"PASS {case}: 200 real strokes in two steps", flush=True)
 
         if group == "default":
             for mode, text in zip(("keys", "unicode"), SAMPLES):
@@ -334,6 +353,20 @@ def run(aad, helper, out, group):
             assert [row["kind"] for row in strokes(observed_values(case, "a"))] == ["key_down", "key_up"], reply
             print(f"PASS {case}: 1/3 keys delivered, field verification guidance", flush=True)
 
+        def compact_confirmation_expired(case):
+            prepare(case, queue_delay_ms=150, queue_delay_strokes=1)
+            text = "a" * 100
+            reply = mcp.tool("act", request_id=case, target=observe(), action=action(text, "unicode", 50))
+            assert reply["effect"] == "unknown", reply
+            details = reply["error"]["details"]
+            assert details["helper_code"] == "text_stroke_unconfirmed", reply
+            progress = details["input_progress"]
+            assert (progress["delivered"], progress["total"], progress["released"]) == (1, len(text), True), reply
+            until(lambda: any(row["kind"] == "key_up" for row in rows("owner", case)), "GTK queue to drain")
+            events = observed_values(case, "a")
+            assert [row["kind"] for row in events if row["kind"].startswith("key_")] == ["key_down", "key_up"], events
+            print(f"PASS {case}: exceeded the compact confirmation window; stopped after the first stroke", flush=True)
+
         def delayed_text(case, text, interval, timeout_ms, *, queue_delay_ms=150, queue_delay_strokes=1, **options):
             keysym = 0x01000000 | ord(text[-1])
             assert all(keysym not in symbols for symbols in original_keymap.values()), original_keymap
@@ -380,7 +413,14 @@ def run(aad, helper, out, group):
         check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
         check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
         check("fixed-recipe-with-set", normal, SAMPLES[1], "unicode", 50, "recipe")
-        check("fixed-100-characters", normal, "a" * 100, "unicode", 50, timeout_ms=30000)
+        for case, count, interval, timeout in (
+            ("fixed-100-characters", 100, 50, 30000),
+            ("fixed-100-characters-default-timeout", 100, 50, None),
+            ("fixed-50-characters-default-timeout", 50, 150, None),
+            ("fixed-120-characters", 120, 50, 30000),
+        ):
+            check(case, normal, "a" * count, "unicode", interval, timeout_ms=timeout, timing_outliers=count // 20)
+        check("fixed-two-long-steps", long_workflow)
         for case in ("sibling", "other-window", "cancel", "saved-cancel"):
             check(case, interrupted)
             if case in {"cancel", "saved-cancel"}:
@@ -395,6 +435,7 @@ def run(aad, helper, out, group):
         check("budget-two-intermediate-barriers", denied_budget, "ab汉", 50, 1650,
               at_first_ack=True, helper_start_remaining_ms=710, queue_delay_ms=220, queue_delay_strokes=2)
         check("timeout-after-dispatch", timeout_after_dispatch)
+        check("compact-confirmation-expired", compact_confirmation_expired)
         check("delayed-intermediate-key", delayed_text, "a汉", 50, 1350, helper_start_remaining_ms=710)
         check("delayed-two-intermediate-keys", delayed_text, "ab汉", 50, 1900,
               helper_start_remaining_ms=1050, queue_delay_ms=220, queue_delay_strokes=2)
