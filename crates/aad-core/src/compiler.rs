@@ -330,10 +330,10 @@ impl Compiler {
     }
 
     /// A field that must be exactly one complete `${{ ... }}` expression.
-    fn expression(&mut self, value: Option<&Value>, path: &str) {
+    fn expression(&mut self, value: Option<&Value>, path: &str) -> Option<CompiledExpression> {
         let Some(Value::String(text)) = value else {
             self.issue(path, "must be an expression string", "type");
-            return;
+            return None;
         };
         let Some(inner) = whole_template(text) else {
             self.issue(
@@ -341,10 +341,14 @@ impl Compiler {
                 "must be one complete expression template",
                 "expression",
             );
-            return;
+            return None;
         };
-        if let Err(error) = compile_expression(inner) {
-            self.issue(path, error.to_string(), "expression");
+        match compile_expression(inner) {
+            Ok(expression) => Some(expression),
+            Err(error) => {
+                self.issue(path, error.to_string(), "expression");
+                None
+            }
         }
     }
 
@@ -972,9 +976,9 @@ impl Compiler {
             }
         };
 
-        if object.contains_key("if") {
-            self.expression(object.get("if"), &format!("{path}.if"));
-        }
+        let condition = object
+            .get("if")
+            .and_then(|value| self.expression(Some(value), &format!("{path}.if")));
         for key in ["timeout", "attempt_timeout"] {
             if object.contains_key(key) {
                 self.duration(object.get(key), &format!("{path}.{key}"));
@@ -1017,7 +1021,7 @@ impl Compiler {
 
         match step_type {
             StepType::Action => self.action_step(&object, path),
-            StepType::Set => self.set_step(&object, path, &step_id),
+            StepType::Set => self.set_step(&object, path, &step_id, condition.as_ref()),
             StepType::If => {
                 self.required(&object, &["condition", "then"], path);
                 if object.contains_key("condition") {
@@ -1133,7 +1137,13 @@ impl Compiler {
         }
     }
 
-    fn set_step(&mut self, object: &Map<String, Value>, path: &str, step_id: &str) {
+    fn set_step(
+        &mut self,
+        object: &Map<String, Value>,
+        path: &str,
+        step_id: &str,
+        condition: Option<&CompiledExpression>,
+    ) {
         self.required(object, &["assign"], path);
         let Some(assign) = self
             .object(object.get("assign"), &format!("{path}.assign"))
@@ -1144,6 +1154,10 @@ impl Compiler {
         if assign.is_empty() {
             self.issue(format!("{path}.assign"), "must not be empty", "range");
         }
+        let check_references = !self.vars_shadowed
+            && !condition.is_some_and(|condition| {
+                condition.is_statically_false(|name| !self.variables.contains_key(name))
+            });
         for (target, assigned) in &assign {
             let assign_path = format!("{path}.assign.{target}");
             // Nested writes such as vars.a.b are deliberately unsupported in v0.
@@ -1160,10 +1174,9 @@ impl Compiler {
                 Some(_) => {}
             }
 
-            let vars_shadowed = self.vars_shadowed;
             let mut references = BTreeSet::new();
             self.visit_value_expressions(assigned, &assign_path, &mut |expression| {
-                if !vars_shadowed {
+                if check_references {
                     references.extend(expression.required_variable_references());
                 }
             });
@@ -2172,6 +2185,42 @@ mod tests {
             assert!(issue.message.contains("increment"));
             assert!(issue.message.contains("coutner"));
         }
+    }
+
+    #[test]
+    fn statically_skipped_set_does_not_check_rhs_variable_references() {
+        for condition in ["${{ False }}", "${{ 'optional' in vars }}"] {
+            let mut value = minimal(json!([
+                {"id": "increment", "type": "set", "if": condition,
+                 "assign": {"vars.counter": "${{ vars.optional + vars.coutner }}"}}
+            ]));
+            value["variables"] = json!({"counter": {"schema": true, "mutable": true}});
+            compile(value.clone()).expect("the set's condition is false");
+
+            value["variables"]["optional"] = json!({"schema": true});
+            if condition.contains(" in ") {
+                let error = compile(value).unwrap_err();
+                assert_eq!(error.issues.len(), 1);
+                assert_eq!(error.issues[0].path, "$.steps[0].assign.vars.counter");
+                assert!(error.issues[0].message.contains("coutner"));
+            } else {
+                compile(value).expect("literal False skips even when optional is declared");
+            }
+        }
+    }
+
+    #[test]
+    fn statically_skipped_set_still_checks_targets_and_expression_syntax() {
+        let error = compile(minimal(json!([
+            {"id": "increment", "type": "set", "if": "${{ False }}",
+             "assign": {"vars.counter": "${{ vars.optional + }}"}}
+        ])))
+        .unwrap_err();
+        assert_eq!(issue_codes(&error), ["reference", "expression"]);
+        assert!(error
+            .issues
+            .iter()
+            .all(|issue| issue.path == "$.steps[0].assign.vars.counter"));
     }
 
     #[test]

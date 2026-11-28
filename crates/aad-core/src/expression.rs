@@ -1332,6 +1332,19 @@ impl CompiledExpression {
         self.references_to("vars", true)
     }
 
+    /// Recognize literal False and a membership test for an absent workflow
+    /// variable. Callers must ensure that `vars` is the workflow variable map.
+    pub(crate) fn is_statically_false(&self, is_missing_var: impl FnOnce(&str) -> bool) -> bool {
+        match &self.tree {
+            Node::Constant(Value::Bool(false)) => true,
+            Node::Compare(key, comparators, _) => {
+                matches!(comparators.as_slice(), [(CompareOp::In, Node::Name(name, _))] if name == "vars")
+                    && matches!(key.as_ref(), Node::Constant(Value::String(key)) if is_missing_var(key))
+            }
+            _ => false,
+        }
+    }
+
     fn references_to(&self, scope: &str, required_only: bool) -> Vec<String> {
         let mut found = Vec::new();
         collect_references(&self.tree, scope, required_only, &mut found);
