@@ -115,23 +115,35 @@ pub(crate) fn attach_step_error_guidance(
     step: &CompiledStep,
     mut error: AutomationError,
 ) -> AutomationError {
-    if error.code != "STEP.INVALID" || error.details.contains_key("inputs_template") {
+    if error.code != "STEP.INVALID"
+        || error
+            .location
+            .step_path
+            .as_deref()
+            .is_some_and(|path| path != step.path)
+        || error.details.contains_key("inputs_template")
+    {
         return error;
     }
-    if step.get_str("uses").map(action_name) == Some(CONTROL_ACT) {
-        // Control names its local input. Follow the binding so a caller can
-        // pass the workflow key even when the two names differ.
-        let binding = error
+    let binding = match step.get_str("uses").map(action_name) {
+        Some("control.session.collect_table") => error
             .details
-            .get("input")
-            .and_then(Value::as_str)
-            .and_then(|key| step.get("with")?["inputs"].get(key))
-            .and_then(bound_input);
-        let Some(binding) = binding else {
-            return error;
-        };
-        error = error.with_detail("input", json!(binding));
-    }
+            .remove("input_argument")
+            .and_then(|key| bound_member(step.get("with")?, key.as_str()?)),
+        Some(CONTROL_ACT) => {
+            // Control names its local input. Follow the binding so callers can
+            // pass the workflow key even when the two names differ.
+            error
+                .details
+                .get("input")
+                .and_then(|key| bound_member(&step.get("with")?["inputs"], key.as_str()?))
+        }
+        _ => return attach_error_guidance(raw, error),
+    };
+    let Some(binding) = binding.filter(|key| raw["inputs"].get(key).is_some()) else {
+        return error;
+    };
+    error = error.with_detail("input", json!(binding));
     attach_error_guidance(raw, error)
 }
 
@@ -233,6 +245,18 @@ fn bound_input(value: &Value) -> Option<String> {
     )
 }
 
+/// Find the workflow input supplied unchanged as a member of an argument object.
+fn bound_member(object: &Value, key: &str) -> Option<String> {
+    if let Some(member) = object.get(key) {
+        return bound_input(member);
+    }
+    let expression = crate::template::whole(object.as_str()?)?;
+    compile_expression(expression)
+        .ok()?
+        .is_input_scope()
+        .then(|| key.to_owned())
+}
+
 fn action_name(uses: &str) -> &str {
     uses.split_once('@').map_or(uses, |(name, _)| name)
 }
@@ -249,12 +273,14 @@ fn collect_upload_inputs(node: &Value, uploads: &mut BTreeSet<String>) {
         {
             args["step"]["input"]["name"]
                 .as_str()
-                .and_then(|name| args["inputs"].get(name))
+                .and_then(|name| bound_member(&args["inputs"], name))
         }
-        Some("browser.cdp.upload" | "browser.cdp.choose_files") => args.get("files"),
+        Some("browser.cdp.upload" | "browser.cdp.choose_files") => {
+            args.get("files").and_then(bound_input)
+        }
         _ => None,
     };
-    if let Some(key) = binding.and_then(bound_input) {
+    if let Some(key) = binding {
         uploads.insert(key);
     }
     for child in ["steps", "then", "else", "cases", "default", "finally"]

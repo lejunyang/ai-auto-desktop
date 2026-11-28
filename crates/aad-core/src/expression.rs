@@ -1341,6 +1341,11 @@ impl CompiledExpression {
         }
     }
 
+    /// Whether this expression supplies the entire workflow inputs object unchanged.
+    pub fn is_input_scope(&self) -> bool {
+        matches!(&self.tree, Node::Name(name, _) if name == "inputs")
+    }
+
     /// The attribute and constant-subscript names read off one scope root.
     ///
     /// Only `steps` and `inputs` are worth asking about. The other roots the
