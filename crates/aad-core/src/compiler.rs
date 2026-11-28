@@ -2171,6 +2171,10 @@ mod tests {
             json!("${{ vars.coutner or 1 }}"),
             json!("${{ 1 if vars.coutner else 2 }}"),
             json!("${{ 0 < vars.coutner < 2 }}"),
+            json!("${{ vars.coutner + 1 if True else vars.counter }}"),
+            json!("${{ vars.counter if False else vars.coutner + 1 }}"),
+            json!("${{ True and True and vars.coutner + 1 }}"),
+            json!("${{ False or False or vars.coutner + 1 }}"),
         ] {
             let mut value = minimal(json!([
                 {"id": "increment", "type": "set", "assign": {"vars.counter": assigned}}
@@ -2232,7 +2236,12 @@ mod tests {
                     "${{ vars[vars.key] }}",
                     "${{ False and vars.missing }}",
                     "${{ True or vars.missing }}",
-                    "${{ vars.missing if False else vars.also_missing }}",
+                    "${{ True and False and vars.missing }}",
+                    "${{ False or True or vars.missing }}",
+                    "${{ True and vars.counter and vars.missing }}",
+                    "${{ 1 if True else vars.missing }}",
+                    "${{ vars.missing if False else 2 }}",
+                    "${{ vars.missing if vars.counter else vars.also_missing }}",
                     "${{ 2 < 1 < vars.missing }}"
                 ]
             }}}

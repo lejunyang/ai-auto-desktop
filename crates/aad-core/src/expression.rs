@@ -1381,7 +1381,13 @@ fn collect_references(node: &Node, scope: &str, required_only: bool, found: &mut
             collect_references(value, scope, required_only, found);
         }),
         Node::And(values, _) | Node::Or(values, _) if required_only => {
-            collect_references(&values[0], scope, required_only, found);
+            let continue_on = matches!(node, Node::And(..));
+            for value in values {
+                collect_references(value, scope, required_only, found);
+                if !matches!(value, Node::Constant(Value::Bool(flag)) if *flag == continue_on) {
+                    break;
+                }
+            }
         }
         Node::List(values) | Node::And(values, _) | Node::Or(values, _) => values
             .iter()
@@ -1403,9 +1409,16 @@ fn collect_references(node: &Node, scope: &str, required_only: bool, found: &mut
         }
         Node::IfExp(test, body, orelse, _) => {
             collect_references(test, scope, required_only, found);
-            if !required_only {
-                collect_references(body, scope, required_only, found);
-                collect_references(orelse, scope, required_only, found);
+            match (required_only, test.as_ref()) {
+                (true, Node::Constant(Value::Bool(flag))) => {
+                    let branch = if *flag { body } else { orelse };
+                    collect_references(branch, scope, required_only, found);
+                }
+                (true, _) => {}
+                (false, _) => {
+                    collect_references(body, scope, required_only, found);
+                    collect_references(orelse, scope, required_only, found);
+                }
             }
         }
         Node::Constant(_) | Node::Name(_, _) => {}
