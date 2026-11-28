@@ -1332,17 +1332,10 @@ impl CompiledExpression {
         self.references_to("vars", true)
     }
 
-    /// Recognize literal False and a membership test for an absent workflow
-    /// variable. Callers must ensure that `vars` is the workflow variable map.
-    pub(crate) fn is_statically_false(&self, is_missing_var: impl FnOnce(&str) -> bool) -> bool {
-        match &self.tree {
-            Node::Constant(Value::Bool(false)) => true,
-            Node::Compare(key, comparators, _) => {
-                matches!(comparators.as_slice(), [(CompareOp::In, Node::Name(name, _))] if name == "vars")
-                    && matches!(key.as_ref(), Node::Constant(Value::String(key)) if is_missing_var(key))
-            }
-            _ => false,
-        }
+    /// Recognize a false literal or missing-variable membership test, including
+    /// in the known prefix of an `and`. The caller must resolve `vars` to the workflow map.
+    pub(crate) fn is_statically_false(&self, is_missing_var: impl Fn(&str) -> bool) -> bool {
+        static_guard_boolean(&self.tree, &is_missing_var) == Some(false)
     }
 
     fn references_to(&self, scope: &str, required_only: bool) -> Vec<String> {
@@ -1351,6 +1344,29 @@ impl CompiledExpression {
         found.sort();
         found.dedup();
         found
+    }
+}
+
+fn static_guard_boolean(node: &Node, is_missing_var: &impl Fn(&str) -> bool) -> Option<bool> {
+    match node {
+        Node::Constant(Value::Bool(value)) => Some(*value),
+        Node::Compare(key, comparators, _) => match (key.as_ref(), comparators.as_slice()) {
+            (Node::Constant(Value::String(key)), [(CompareOp::In, Node::Name(name, _))])
+                if name == "vars" && is_missing_var(key) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        Node::And(values, _) => {
+            for value in values {
+                if !static_guard_boolean(value, is_missing_var)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        _ => None,
     }
 }
 
