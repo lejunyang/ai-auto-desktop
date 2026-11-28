@@ -418,6 +418,8 @@ def run(aad, helper, out, group):
             ("fixed-100-characters-default-timeout", 100, 50, None),
             ("fixed-50-characters-default-timeout", 50, 150, None),
             ("fixed-120-characters", 120, 50, 30000),
+            ("fixed-34-characters-9500ms", 34, 50, 9500),
+            ("fixed-35-characters-9500ms", 35, 50, 9500),
         ):
             check(case, normal, "a" * count, "unicode", interval, timeout_ms=timeout, timing_outliers=count // 20)
         check("fixed-two-long-steps", long_workflow)

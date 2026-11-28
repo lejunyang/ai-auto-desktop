@@ -38,7 +38,7 @@ pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
 const MIN_STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(10);
 const MAX_STROKE_PROOF_TIMEOUT: Duration = Duration::from_millis(50);
 const FULL_CONFIRMATION: Duration = Duration::from_millis(250);
-const FULL_CONFIRMATION_BUDGET: Duration = Duration::from_secs(10);
+const FULL_CONFIRMATION_FLOOR_GAPS: u32 = 2;
 const MIN_INTERMEDIATE_CONFIRMATION: Duration = Duration::from_millis(50);
 const NATIVE_STROKE_RESERVE: Duration = Duration::from_millis(10);
 const FINAL_STROKE_RESERVE: Duration = FULL_CONFIRMATION.saturating_add(NATIVE_STROKE_RESERVE);
@@ -102,40 +102,40 @@ impl FixedInterval {
         self.deadline - RELEASE_RESERVE
     }
 
-    fn minimum_confirmation(&self) -> Duration {
-        if self.confirmation_in_ack
-            && self.minimum_budget(FULL_CONFIRMATION) > FULL_CONFIRMATION_BUDGET
-        {
-            MIN_INTERMEDIATE_CONFIRMATION
-        } else {
-            FULL_CONFIRMATION
-        }
-    }
-
     pub(super) fn preflight(&self, now: Instant) -> Result<(), AutomationError> {
-        self.budget_slack(now, self.minimum_confirmation())
-            .map(|_| ())
+        let gaps = (self.strokes - 1) as u32;
+        let required = if self.confirmation_in_ack {
+            // Preserve the admission budget for up to two full confirmations,
+            // even when the helper can use a shorter window for a longer text.
+            self.minimum_budget(FULL_CONFIRMATION, gaps.min(FULL_CONFIRMATION_FLOOR_GAPS))
+                .max(self.minimum_budget(MIN_INTERMEDIATE_CONFIRMATION, gaps))
+        } else {
+            self.minimum_budget(FULL_CONFIRMATION, gaps)
+        };
+        self.budget_slack(now, required).map(|_| ())
     }
 
     fn prepare_first_ack(&mut self, now: Instant) -> Result<Duration, AutomationError> {
         self.preflight(now)?;
         let remaining = self.deadline.saturating_duration_since(now);
         let gaps = (self.strokes - 1) as u32;
-        self.intermediate_confirmation = if self.minimum_budget(FULL_CONFIRMATION) <= remaining {
-            FULL_CONFIRMATION
-        } else {
-            let per_gap = (remaining - FINAL_STROKE_RESERVE - RELEASE_RESERVE) / gaps;
-            let confirmation = per_gap
-                .saturating_sub(
-                    MAX_STROKE_PROOF_TIMEOUT + NATIVE_STROKE_RESERVE + ACK_HANDOFF_RESERVE,
-                )
-                .max(MIN_INTERMEDIATE_CONFIRMATION);
-            Duration::from_millis(confirmation.as_millis() as u64)
-        };
+        self.intermediate_confirmation =
+            if self.minimum_budget(FULL_CONFIRMATION, gaps) <= remaining {
+                FULL_CONFIRMATION
+            } else {
+                let per_gap = (remaining - FINAL_STROKE_RESERVE - RELEASE_RESERVE) / gaps;
+                let confirmation = per_gap
+                    .saturating_sub(
+                        MAX_STROKE_PROOF_TIMEOUT + NATIVE_STROKE_RESERVE + ACK_HANDOFF_RESERVE,
+                    )
+                    .max(MIN_INTERMEDIATE_CONFIRMATION);
+                Duration::from_millis(confirmation.as_millis() as u64)
+            };
         if gaps == 0 {
             return Ok(Duration::ZERO);
         }
-        let extra_per_gap = self.budget_slack(now, self.intermediate_confirmation)? / gaps;
+        let required = self.minimum_budget(self.intermediate_confirmation, gaps);
+        let extra_per_gap = self.budget_slack(now, required)? / gaps;
         Ok((MIN_STROKE_PROOF_TIMEOUT + extra_per_gap).min(MAX_STROKE_PROOF_TIMEOUT))
     }
 
@@ -157,18 +157,13 @@ impl FixedInterval {
         })
     }
 
-    fn minimum_budget(&self, confirmation: Duration) -> Duration {
-        self.gap_budget(confirmation, MIN_STROKE_PROOF_TIMEOUT) * (self.strokes - 1) as u32
+    fn minimum_budget(&self, confirmation: Duration, gaps: u32) -> Duration {
+        self.gap_budget(confirmation, MIN_STROKE_PROOF_TIMEOUT) * gaps
             + FINAL_STROKE_RESERVE
             + RELEASE_RESERVE
     }
 
-    fn budget_slack(
-        &self,
-        now: Instant,
-        confirmation: Duration,
-    ) -> Result<Duration, AutomationError> {
-        let required = self.minimum_budget(confirmation);
+    fn budget_slack(&self, now: Instant, required: Duration) -> Result<Duration, AutomationError> {
         let remaining = self.deadline.saturating_duration_since(now);
         if required > remaining {
             return Err(super::super::timeout_error(false)
@@ -687,6 +682,27 @@ mod tests {
             timing.ack_deadline(1, proof),
             Some(first + FINAL_STROKE_RESERVE + proof + ACK_HANDOFF_RESERVE)
         );
+    }
+
+    #[test]
+    fn fixed_interval_admits_adjacent_lengths_under_the_same_budget() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(9_500);
+        let interval = Duration::from_millis(50);
+        for strokes in [34, 35] {
+            let mut timing = FixedInterval::new(interval, strokes, deadline, true);
+            timing.preflight(start).unwrap();
+            let first = start + Duration::from_millis(250);
+            let proof = timing.prepare_first_ack(first).unwrap();
+            assert!(timing.intermediate_confirmation < FULL_CONFIRMATION);
+            assert!(timing.intermediate_confirmation >= MIN_INTERMEDIATE_CONFIRMATION);
+            assert!(
+                timing.gap_budget(timing.intermediate_confirmation, proof) * (strokes - 1) as u32
+                    + FINAL_STROKE_RESERVE
+                    + RELEASE_RESERVE
+                    <= deadline - first
+            );
+        }
     }
 
     #[test]
