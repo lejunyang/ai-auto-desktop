@@ -43,7 +43,7 @@ const PAGE: &str = r#"<!doctype html><html><body>
 <div aria-label="Log" style="height:40px;overflow:auto" onscroll="document.getElementById('status').value='scrolled:'+(this.scrollTop>0)"><div style="height:400px">rows</div></div>
 <div style="position:relative"><button aria-label="Covered">Covered</button><div style="position:absolute;inset:0;background:white"></div></div>
 <a href="/second" aria-label="Second page">second</a>
-<a href="/download" aria-label="Get report">report</a>
+<a href="/download?token=fixture-token&amp;signature=fixture-signature" aria-label="Get report">report</a>
 <button aria-label="Popup" onclick="window.open('/second','_blank','popup')">Popup</button>
 <button aria-label="Ask" onclick="document.getElementById('status').value='answer:'+prompt('Your name?','guest')">Ask</button>
 <button aria-label="Sure" onclick="document.getElementById('status').value='confirm:'+confirm('Sure?')">Sure</button>
@@ -3688,26 +3688,31 @@ fn downloads_land_in_the_session_directory_and_are_listed() {
     // The fixture launched this one, so the session routes its downloads.
     // Chromium resets the download setting when any browser-level DevTools
     // client goes away, here the one above; the session sets it again.
-    let backend = Arc::new(BrowserBackend::launched(fixture.port));
-    let session = Session::new(
-        vec![backend.clone()],
+    let session = Session::native_with_browser(
         Policy {
             allow_input: true,
             ..Default::default()
         },
+        None,
     );
+    session.attach_launched_browser(fixture.port).unwrap();
     let main = main_of(&session, &fixture.page_id);
     let ready = wait_until(&session, &main, "Name", WaitCondition::Appears);
     assert!(ready.error.is_none(), "{ready:?}");
-    let before = backend.downloads(Duration::from_secs(5)).unwrap();
+    let before = session.browser_downloads(Duration::from_secs(5)).unwrap();
     assert_eq!(before["tracking"], true, "{before}");
     assert_eq!(before["downloads"], json!([]));
     let observed = observe(&session, &main);
     let link = find(&session, &observed, "link", "Get report");
-    assert!(act(&session, link, Action::click()).error.is_none());
+    let clicked = act(&session, link, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    let clicked = clicked.data.unwrap();
+    assert!(clicked["backend_result"].get("download_source").is_none());
+    assert!(!clicked.to_string().contains("fixture-token"));
+    assert!(!clicked.to_string().contains("fixture-signature"));
     let deadline = Instant::now() + Duration::from_secs(10);
     let item = loop {
-        let listed = backend.downloads(Duration::from_secs(5)).unwrap();
+        let listed = session.browser_downloads(Duration::from_secs(5)).unwrap();
         if let Some(done) = listed["downloads"]
             .as_array()
             .unwrap()
@@ -3720,18 +3725,62 @@ fn downloads_land_in_the_session_directory_and_are_listed() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(item["suggested_filename"], "report.txt");
-    assert!(item["url"].as_str().unwrap().ends_with("/download"));
+    assert_eq!(
+        item["url"],
+        format!(
+            "{}download?token=fixture-token&signature=fixture-signature",
+            fixture.url
+        )
+    );
     assert_eq!(item["received_bytes"], 15);
     let saved = PathBuf::from(item["path"].as_str().unwrap());
     assert!(saved.starts_with(before["directory"].as_str().unwrap()));
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "downloaded body");
     // The page itself stayed where it was.
-    assert_eq!(status(&observe(&session, &main)), "ready");
+    let observed = observe(&session, &main);
+    assert_eq!(status(&observed), "ready");
+    // Export can still attribute a second download from the exact same link.
+    let cursor = session.download_cursor(Duration::from_secs(5)).unwrap();
+    cursor.require_idle().unwrap();
+    let link = find(&session, &observed, "link", "Get report");
+    let expected = aad_control::browser::export::ExpectedFile {
+        filename: "report.txt".into(),
+        bytes: None,
+        sha256: None,
+    };
+    let source = session
+        .click_for_export(link, &expected, 5000, Default::default())
+        .unwrap();
+    let frame = observed["metadata"]["frame_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let verified = loop {
+        if let Some(file) = session
+            .poll_export(
+                &cursor,
+                frame,
+                source.as_ref(),
+                &expected,
+                Duration::from_secs(5),
+                || Ok(()),
+            )
+            .unwrap()
+        {
+            break file;
+        }
+        assert!(Instant::now() < deadline, "no verified export");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(verified["attribution"], "link_url");
+    assert_ne!(verified["guid"], item["guid"]);
+    assert_eq!(
+        std::fs::read_to_string(verified["path"].as_str().unwrap()).unwrap(),
+        "downloaded body"
+    );
     // Releasing hands the browser its own setting back; nothing is routed after.
-    backend.release_downloads();
-    let released = backend.downloads(Duration::from_secs(5)).unwrap();
+    session.release_browser_downloads();
+    let released = session.browser_downloads(Duration::from_secs(5)).unwrap();
     assert_eq!(released["tracking"], false, "{released}");
-    assert_eq!(released["downloads"].as_array().unwrap().len(), 1);
+    assert_eq!(released["downloads"].as_array().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(before["directory"].as_str().unwrap());
 }
 
@@ -3987,7 +4036,11 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
     let observed = observe(&session, main);
     assert_eq!(status(&observed), "key:true");
     let target = find(&session, &observed, "button", "Save");
-    assert!(act(&session, target, Action::click()).error.is_none());
+    let clicked = act(&session, target, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    assert!(clicked.data.unwrap()["backend_result"]
+        .get("download_source")
+        .is_none());
     let observed = observe(&session, main);
     assert_eq!(status(&observed), "clicked:false");
     // Choices: a list box by label or value, a checkbox both ways, a radio only on.

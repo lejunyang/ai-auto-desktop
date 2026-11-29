@@ -50,7 +50,7 @@ impl crate::Session {
             let mut evidence = if found["found"] == true {
                 let target: crate::Target = serde_json::from_value(found["target"].clone())
                     .map_err(|_| error("QR.BAD_TARGET", "missing capture target"))?;
-                let shot = self.dispatch(&crate::Operation::Capture { target }, context)?;
+                let shot = self.dispatch(&crate::Operation::Capture { target }, context, None)?;
                 if shot["clipped"] == true {
                     return Err(error(
                         "QR.CLIPPED",

@@ -67,6 +67,23 @@
   const recognizesOpenPicker = CSS.supports('selector(input:open)');
   const openPicker = el => fileInput(el) && recognizesOpenPicker ? el.matches(':open') : null;
   const visible = el => el.isConnected && el.ownerDocument === document && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  function uniqueDownloadSource(el) {
+    if (!(el instanceof HTMLAnchorElement) || !el.getAttribute('href')?.trim() ||
+        !['http:','https:','blob:'].includes(el.protocol)) return null;
+    const href=el.href;
+    // The observation can be scoped to a row. A competing link can live
+    // anywhere in the document, including another open shadow tree.
+    const roots=[document];
+    while (roots.length) {
+      const walker=document.createTreeWalker(roots.pop(),NodeFilter.SHOW_ELEMENT);
+      for (let other=walker.nextNode(); other; other=walker.nextNode()) {
+        if (other!==el && other instanceof HTMLAnchorElement && other.hasAttribute('href') && other.href===href) return null;
+        const shadow=other.shadowRoot||closedRoots.get(other);
+        if (shadow) roots.push(shadow);
+      }
+    }
+    return {href};
+  }
   const tableSelector = 'table,[role="grid"],[role="table"]';
   const gridCellSelector = '[role="columnheader"],[role="rowheader"],[role="cell"],[role="gridcell"]';
   // Read DOM-owned roles, including presentation wrappers. An embedded grid
@@ -453,10 +470,18 @@
       }
       return {viewport,text:full.slice(0,max),characters:full.length,text_truncated:full.length>max,tables,table_count:all.length,tables_truncated:cut||all.length>tables.length};
     },
-    act: args => {
+    act: (args, captureDownloadSource) => {
       const found=check(args); if(found.error) return found;
       const el=found.el;
-      if(args.action==='click') { el.click(); return {submitted:true,native_operation:'HTMLElement.click',trusted_event:false}; }
+      if(args.action==='click') {
+        const result={submitted:true,native_operation:'HTMLElement.click',trusted_event:false};
+        if(captureDownloadSource) {
+          const source=uniqueDownloadSource(el);
+          if(source) result.download_source=source;
+        }
+        el.click();
+        return result;
+      }
       if(args.action==='fill') {
         if(el.isContentEditable) el.textContent=args.value;
         else {
