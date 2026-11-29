@@ -3,7 +3,6 @@ use aad_control::steps::{self, App, Check, Input, Step};
 use aad_control::*;
 use aad_runtime::Provider;
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,14 +12,9 @@ struct Fake {
     /// How many more observations show the "Saved" text twice, as an
     /// accessibility tree can while it changes.
     twins: Mutex<usize>,
-    observations: Mutex<VecDeque<ObservationReply>>,
+    cancel_on_observe: Mutex<Option<aad_runtime::CancellationToken>>,
 }
-enum ObservationReply {
-    Snapshot,
-    Cancel(aad_runtime::CancellationToken),
-    Fail(&'static str),
-    FailAtDeadline(&'static str),
-}
+
 fn resource(id: &str, name: &str, metadata: Value) -> BackendResource {
     BackendResource {
         resource: Resource {
@@ -60,18 +54,9 @@ impl Backend for Fake {
             ),
         ])
     }
-    fn observe(&self, _: &Value, _: usize, timeout: Duration) -> Result<Value> {
-        let reply = self.observations.lock().unwrap().pop_front();
-        match reply {
-            Some(ObservationReply::Cancel(token)) => token.cancel(),
-            Some(ObservationReply::FailAtDeadline(code)) => {
-                std::thread::sleep(timeout);
-                return Err(error(code, "fixture observation failed"));
-            }
-            Some(ObservationReply::Fail(code)) => {
-                return Err(error(code, "fixture observation failed"))
-            }
-            _ => {}
+    fn observe(&self, _: &Value, _: usize, _: Duration) -> Result<Value> {
+        if let Some(token) = self.cancel_on_observe.lock().unwrap().take() {
+            token.cancel();
         }
         let clicked = !self.acted.lock().unwrap().is_empty();
         let mut nodes = vec![
@@ -104,7 +89,7 @@ fn session() -> (Arc<Session>, Arc<Fake>) {
     let backend = Arc::new(Fake {
         acted: Mutex::new(Vec::new()),
         twins: Mutex::new(0),
-        observations: Mutex::default(),
+        cancel_on_observe: Mutex::default(),
     });
     let session = Session::new(
         vec![backend.clone()],
@@ -136,11 +121,7 @@ fn app(title: Option<&str>) -> App {
 fn cancelling_after_observation_stops_a_saved_click_before_dispatch() {
     let (session, backend) = session();
     let token = aad_runtime::CancellationToken::new();
-    backend
-        .observations
-        .lock()
-        .unwrap()
-        .push_back(ObservationReply::Cancel(token.clone()));
+    *backend.cancel_on_observe.lock().unwrap() = Some(token.clone());
     let timings = Arc::new(steps::StepTimings::default());
     let provider = steps::StepProvider::new(session).with_timings(timings.clone());
     let failure = provider
@@ -167,11 +148,7 @@ fn cancelling_after_observation_stops_a_saved_click_before_dispatch() {
 fn a_running_workflow_passes_its_cancel_signal_to_the_current_step() {
     let (session, backend) = session();
     let token = aad_runtime::CancellationToken::new();
-    backend
-        .observations
-        .lock()
-        .unwrap()
-        .push_back(ObservationReply::Cancel(token.clone()));
+    *backend.cancel_on_observe.lock().unwrap() = Some(token.clone());
     let click = act(
         "save",
         Some("notes"),
@@ -274,46 +251,17 @@ fn reads_named_fields_in_a_read_only_session() {
 }
 
 #[test]
-fn read_deadline_preserves_the_last_observed_mismatch() {
-    use ObservationReply::*;
-
+fn read_step_reports_the_field_that_did_not_match() {
+    let (session, _) = session();
     let step: Step = serde_json::from_value(json!({
         "id":"receipt","app":{"provider":"fixture","title":"notes.txt"},
         "read":[{"as":"billed","locator":{"name":"Save"},"property":"name"}],
-        "expect":{"billed":"expected"},"within_ms":300
+        "expect":{"billed":"expected"}
     }))
     .unwrap();
-    let run = |replies: Vec<ObservationReply>, timeout| {
-        let (session, backend) = session();
-        *backend.observations.lock().unwrap() = replies.into();
-        let err = steps::perform(&session, &step, &Map::new(), timeout).unwrap_err();
-        assert!(backend.observations.lock().unwrap().is_empty());
-        err
-    };
-    let timeout = Duration::from_secs(2);
-    let mismatch = run(vec![Snapshot, FailAtDeadline("CONTROL.TIMEOUT")], timeout);
-    assert_eq!(mismatch.code, "STEP.CHECK_FAILED");
-    assert!(mismatch.message.contains("billed"));
-    assert_eq!(
-        run(vec![FailAtDeadline("CONTROL.TIMEOUT")], timeout).code,
-        "CONTROL.TIMEOUT"
-    );
-    assert_eq!(
-        run(vec![Snapshot, Fail("CONTROL.TIMEOUT")], timeout).code,
-        "CONTROL.TIMEOUT"
-    );
-    assert_eq!(
-        run(vec![Snapshot, FailAtDeadline("BROWSER.CDP_ERROR")], timeout).code,
-        "BROWSER.CDP_ERROR"
-    );
-    assert_eq!(
-        run(
-            vec![Snapshot, FailAtDeadline("CONTROL.TIMEOUT")],
-            Duration::from_millis(225)
-        )
-        .code,
-        "CONTROL.TIMEOUT"
-    );
+    let err = steps::perform(&session, &step, &Map::new(), Duration::from_secs(2)).unwrap_err();
+    assert_eq!(err.code, "STEP.CHECK_FAILED", "{err:?}");
+    assert_eq!(err.message, "field billed did not match the expected value");
 }
 
 #[test]

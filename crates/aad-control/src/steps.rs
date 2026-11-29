@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod read;
 mod save_as;
 mod timings;
 pub use timings::StepTimings;
@@ -533,59 +534,23 @@ fn perform_step(
                 "no open window matches the step's application",
             )
         })?;
-        let mut last_observation_error = None;
-        loop {
-            let attempt = request(
-                session,
-                Operation::ReadFields {
-                    resource_id: resource_id.clone(),
-                    fields: fields.clone(),
-                },
-                deadline,
-            );
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            // Requests round down to whole milliseconds, so a read can time
-            // out just before the expectation deadline.
-            let check_expired = within.is_some_and(|within| within <= timeout)
-                && remaining <= Duration::from_millis(1);
-            let failure = match attempt {
-                Ok(result) => match step
-                    .expect
-                    .iter()
-                    .flatten()
-                    .find(|(alias, expected)| result["values"].get(*alias) != Some(*expected))
-                {
-                    None => return Ok(result),
-                    Some((alias, _)) => error(
-                        "STEP.CHECK_FAILED",
-                        format!("field {alias} did not match the expected value"),
-                    ),
-                },
-                Err(failure)
-                    if matches!(
-                        failure.code.as_str(),
-                        "CONTROL.NOT_FOUND" | "DRIVER.NOT_FOUND"
-                    ) =>
-                {
-                    failure
-                }
-                Err(failure)
-                    if check_expired
-                        && matches!(failure.code.as_str(), "CONTROL.TIMEOUT" | "STEP.TIMEOUT") =>
-                {
-                    return Err(last_observation_error.unwrap_or(failure));
-                }
-                Err(failure) => return Err(failure),
-            };
-            if within.is_none() || remaining <= Duration::from_millis(1) {
-                return Err(failure);
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(100)));
-            if Instant::now() >= deadline {
-                return Err(failure);
-            }
-            last_observation_error = Some(failure);
-        }
+        return read::poll(
+            step.expect.as_ref(),
+            within,
+            timeout,
+            || {
+                request(
+                    session,
+                    Operation::ReadFields {
+                        resource_id: resource_id.clone(),
+                        fields: fields.clone(),
+                    },
+                    deadline,
+                )
+            },
+            || deadline.saturating_duration_since(Instant::now()),
+            std::thread::sleep,
+        );
     }
     let value = match &step.input {
         Some(input) => {
