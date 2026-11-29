@@ -447,14 +447,38 @@ fn a_summary_leaves_out_field_contents() {
 fn a_missing_required_input_fails_before_any_action() {
     let provider = Fake::echo("fixture", &["ping"]);
     let workflow = descriptor(json!({
-        "inputs": {"name": {"schema": {"type": "string"}, "required": true}},
+        "inputs": {
+            "name": {"schema": {"type": "string"}, "required": true},
+            "quantity": {"schema": {"type": "number"}, "required": true},
+            "optional": {"schema": {"type": "boolean"}},
+            "given": {"schema": {"type": "string"}, "required": true, "sensitive": true}
+        },
         "steps": [{"id": "act", "type": "action", "uses": "fixture.ping@1", "with": {}}]
     }));
 
-    let result = execute(&workflow, registry(vec![provider.clone()]));
+    let result = run(
+        &workflow,
+        RunOptions::default()
+            .with_providers(registry(vec![provider.clone()]))
+            .with_inputs(Map::from_iter([(
+                "given".into(),
+                json!("already supplied"),
+            )])),
+    );
 
     assert_eq!(result.status, RunStatus::Failed);
-    assert_eq!(result.error.unwrap().code, "INPUT.MISSING");
+    let error = result.error.unwrap();
+    assert_eq!(error.code, "INPUT.MISSING");
+    assert_eq!(error.details["missing"], json!(["name", "quantity"]));
+    assert_eq!(
+        error.details["inputs_template"],
+        json!({"name":"<string>","quantity":0.0})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(error.details["inputs_json"].as_str().unwrap()).unwrap(),
+        error.details["inputs_template"]
+    );
+    assert!(!error.details.contains_key("upload_inputs"));
     assert_eq!(
         provider.calls(),
         0,

@@ -633,6 +633,19 @@ MCP `save_workflow` 直接收这种步骤（`id` 可省，按 s1、s2 编号）�
 已保存的旧工作流仍可运行。实测（Windows）：`tests/windows/verify_mcp_saved_steps.py` 经 MCP 保存
 fill 与 check，清空后 `run_workflow` 回放，文字由 WM_GETTEXT 独立读回。
 
+`aad workflows <名称>` 的 `inputs` 数组逐项显示声明的 `schema`、必填状态、敏感标记和示例。
+MCP 的 `describe_workflow` 按键返回原输入声明。两端都提供 `inputs_template` 对象和 `inputs_json` 字符串，
+敏感输入使用类型占位值。CLI 的 `cli_example` 可用于构造 `aad run <名称>` 的命令行参数。
+缺必填项或步骤绑定的输入类型错误时，`error.details.inputs_template` 只包含需修正的键。
+例如，表格采集的 `max_rows` 绑定到整数输入 `row_limit` 时，传入字符串会返回以 `row_limit` 为键的数字示例。
+上传步骤可以通过 `with.inputs: "${{ inputs }}"` 接收整个输入对象。说明和报错会按步骤声明的附件键给出路径数组。
+把补填或修正的键合并到原输入对象，再提交完整对象重试。
+
+录制上传的输入是已授权目录内的绝对文件路径数组。CLI 回放需要工作流权限
+`--permission desktop.observe --permission desktop.input`，并用 `--allow-upload-dir <DIR>` 指定授权目录。
+MCP 的上传目录由服务方启动 `aad mcp --allow-input --allow-upload-dir <DIR>` 时授予，
+调用方可以用 `control_capabilities` 查询 `upload_dirs`。
+
 ## 录制
 
 能录制的 provider 提供 `watch` / `collect` / `release`，`aad_control::recording::Recording` 统一驱动，

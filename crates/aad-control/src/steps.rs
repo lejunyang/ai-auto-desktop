@@ -105,6 +105,36 @@ fn invalid(message: impl Into<String>) -> AutomationError {
     error("STEP.INVALID", message)
 }
 
+fn invalid_table_collection(args: Value, cause: serde_json::Error) -> AutomationError {
+    let message = cause.to_string();
+    let failure = invalid(format!("invalid table collection: {message}"));
+    let Value::Object(mut spec) = args else {
+        return failure;
+    };
+    if !spec
+        .remove("app")
+        .is_some_and(|app| App::deserialize(app).is_ok())
+    {
+        return failure;
+    }
+    // Flattening hides the field path from Serde. Read it from the collection
+    // alone and use it only if it identifies the original failure.
+    let Err(tracked) =
+        serde_path_to_error::deserialize::<_, crate::table::Collection>(Value::Object(spec))
+    else {
+        return failure;
+    };
+    let mut path = tracked.path().iter();
+    match (path.next(), path.next()) {
+        (Some(serde_path_to_error::Segment::Map { key }), None)
+            if tracked.inner().to_string() == message =>
+        {
+            failure.with_detail("input_argument", json!(key))
+        }
+        _ => failure,
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -554,9 +584,10 @@ fn perform_step(
     }
     let value = match &step.input {
         Some(input) => {
+            let invalid_input = |message| invalid(message).with_detail("input", json!(input.name));
             let value = inputs
                 .get(&input.name)
-                .ok_or_else(|| invalid(format!("input {} is required", input.name)))?;
+                .ok_or_else(|| invalid_input(format!("input {} is required", input.name)))?;
             if step.input_field() == Some("files") {
                 if !value.as_array().is_some_and(|files| {
                     !files.is_empty()
@@ -564,13 +595,16 @@ fn perform_step(
                             .iter()
                             .all(|file| file.as_str().is_some_and(|path| !path.is_empty()))
                 }) {
-                    return Err(invalid(format!(
+                    return Err(invalid_input(format!(
                         "input {} must be a nonempty array of file paths",
                         input.name
                     )));
                 }
             } else if !value.is_string() {
-                return Err(invalid(format!("input {} must be a string", input.name)));
+                return Err(invalid_input(format!(
+                    "input {} must be a string",
+                    input.name
+                )));
             }
             Some(value)
         }
@@ -1004,8 +1038,7 @@ impl Provider for StepProvider {
                 #[serde(flatten)]
                 spec: Box<crate::table::Collection>,
             }
-            let args: Args = serde_json::from_value(args)
-                .map_err(|e| invalid(format!("invalid table collection: {e}")))?;
+            let args = Args::deserialize(&args).map_err(|e| invalid_table_collection(args, e))?;
             if args.app == App::default() {
                 return Err(invalid("table collection requires an application selector"));
             }

@@ -1325,6 +1325,27 @@ impl CompiledExpression {
         self.references_to("inputs", false)
     }
 
+    /// The workflow input supplied unchanged by this expression, if any.
+    pub fn direct_input_reference(&self) -> Option<&str> {
+        match &self.tree {
+            Node::Attribute(target, key, _) if matches!(target.as_ref(), Node::Name(name, _) if name == "inputs") => {
+                Some(key)
+            }
+            Node::Subscript(target, index, _) if matches!(target.as_ref(), Node::Name(name, _) if name == "inputs") => {
+                match index.as_ref() {
+                    Node::Constant(Value::String(key)) => Some(key),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this expression supplies the entire workflow inputs object unchanged.
+    pub fn is_input_scope(&self) -> bool {
+        matches!(&self.tree, Node::Name(name, _) if name == "inputs")
+    }
+
     /// Statically named `vars` keys in positions that do not short-circuit.
     ///
     /// The caller determines whether the name `vars` is shadowed by a binding.
