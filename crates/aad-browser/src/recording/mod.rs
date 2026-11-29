@@ -1560,8 +1560,120 @@ fn ui_diff(old: Option<&Value>, new: &Value) -> Vec<Value> {
     changes
 }
 
+/// The manifest size limit shared with the offline summary.
+pub const MANIFEST_LIMIT: u64 = 256 * 1024;
+
+/// Read a recording manifest, refusing one larger than the offline summary
+/// accepts.
+pub fn read_manifest(out: &Path) -> Result<Value> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(out.join("manifest.json"))?
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err("recording manifest is too large".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "unreadable recording manifest".into())
+}
+
+/// How a finished recording's steps stream compares with its manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Integrity {
+    /// The count the recorder committed in `manifest.json`.
+    pub expected: u64,
+    /// Non-empty rows in `steps.jsonl`.
+    pub actual: u64,
+    /// Recorded ids the expected sequence is missing.
+    pub missing_ids: Vec<u64>,
+    /// Whether the rows carry exactly `0..expected` in file order.
+    pub ordered: bool,
+}
+
+impl Integrity {
+    pub fn consistent(&self) -> bool {
+        self.ordered && self.expected == self.actual && self.missing_ids.is_empty()
+    }
+
+    /// The structured diagnostic an offline summary reports.
+    pub fn report(&self) -> Value {
+        json!({
+            "code": "RECORDING.STEPS_INCONSISTENT",
+            "file": "steps.jsonl",
+            "expected": self.expected,
+            "actual": self.actual,
+            "missing_ids": self.missing_ids,
+            "ordered": self.ordered,
+        })
+    }
+
+    /// The same reason in a form an offline command can fail with.
+    pub fn message(&self) -> String {
+        let mut reason = format!(
+            "RECORDING.STEPS_INCONSISTENT: steps.jsonl has {} rows but manifest.json records {}",
+            self.actual, self.expected
+        );
+        if !self.missing_ids.is_empty() {
+            reason.push_str(&format!("; missing step ids {:?}", self.missing_ids));
+        }
+        if !self.ordered && self.missing_ids.is_empty() {
+            reason.push_str("; step ids are not consecutive from 0 in file order");
+        }
+        reason.push_str("; obtain a complete copy of the original recording directory");
+        reason
+    }
+}
+
+/// The error an offline entry fails with before consuming an inconsistent
+/// steps stream.
+#[derive(Debug)]
+pub struct StepsInconsistent(pub Integrity);
+
+impl std::fmt::Display for StepsInconsistent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message())
+    }
+}
+
+impl std::error::Error for StepsInconsistent {}
+
+/// Compare rows a caller is about to consume with the count the recorder
+/// committed in its manifest.
+pub fn steps_integrity(contents: &str, expected: u64) -> Integrity {
+    let ids: Vec<Option<u64>> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|row| row["id"].as_u64())
+        })
+        .collect();
+    let actual = ids.len() as u64;
+    let seen: HashSet<u64> = ids.iter().flatten().copied().collect();
+    let missing_ids = (0..expected).filter(|id| !seen.contains(id)).collect();
+    let ordered = actual == expected
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(index, id)| *id == Some(index as u64));
+    Integrity {
+        expected,
+        actual,
+        missing_ids,
+        ordered,
+    }
+}
+
 pub fn export(out: &Path) -> Result<()> {
     let contents = std::fs::read_to_string(out.join("steps.jsonl"))?;
+    export_text(out, &contents)
+}
+
+/// Render a walkthrough from rows the caller already read. Keeping this
+/// separate from [`export`] lets an offline entry validate the same stream
+/// before anything is written, while the recorder still renders during finish.
+pub fn export_text(out: &Path, contents: &str) -> Result<()> {
     let steps: Vec<Step> = contents
         .lines()
         .map(serde_json::from_str)
@@ -1973,5 +2085,82 @@ mod gap_tests {
             assert!(keys.len() <= 256);
         }
         std::fs::remove_dir_all(out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn row(id: u64) -> String {
+        json!({"id":id,"kind":"action","action":{"kind":"click"}}).to_string()
+    }
+
+    #[test]
+    fn contiguous_ids_from_zero_are_consistent() {
+        let contents = [row(0), row(1), row(2), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert!(integrity.consistent(), "{integrity:?}");
+        assert_eq!(integrity.actual, 4);
+        assert!(integrity.missing_ids.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_middle_row_reports_its_id() {
+        let contents = [row(0), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert!(!integrity.consistent());
+        assert_eq!(integrity.expected, 4);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_ids, vec![2]);
+        assert_eq!(integrity.report()["code"], "RECORDING.STEPS_INCONSISTENT");
+        assert_eq!(integrity.report()["file"], "steps.jsonl");
+        assert!(integrity.message().contains("missing step ids [2]"));
+        assert!(integrity
+            .message()
+            .contains("complete copy of the original recording directory"));
+    }
+
+    #[test]
+    fn a_deleted_last_row_reports_the_final_id() {
+        let contents = [row(0), row(1), row(2)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_ids, vec![3]);
+    }
+
+    #[test]
+    fn duplicate_ids_with_the_same_row_count_are_inconsistent() {
+        let contents = [row(0), row(1), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_ids, vec![2]);
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn reordered_ids_are_inconsistent_even_without_a_missing_id() {
+        let contents = [row(0), row(2), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert!(integrity.missing_ids.is_empty());
+        assert!(!integrity.ordered);
+        assert!(!integrity.consistent());
+        assert!(integrity.message().contains("not consecutive from 0"));
+    }
+
+    #[test]
+    fn blank_lines_do_not_count_as_rows() {
+        let contents = format!("\n{}\n\n{}\n", row(0), row(1));
+        let integrity = steps_integrity(&contents, 2);
+        assert!(integrity.consistent(), "{integrity:?}");
+    }
+
+    #[test]
+    fn an_unreadable_row_counts_but_cannot_supply_its_id() {
+        let contents = [row(0), "{not json".to_string(), row(2)].join("\n");
+        let integrity = steps_integrity(&contents, 3);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_ids, vec![1]);
+        assert!(!integrity.consistent());
     }
 }
