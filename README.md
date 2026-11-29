@@ -257,6 +257,8 @@ postcondition:
 `--store` 可省略：默认是每用户一份的 `~/.ai-auto-desktop/runs.sqlite3`（`AAD_RUN_STORE` 可覆盖），
 MCP 的 `run_workflow` 持久模式也写这里，所以 AI 起的运行能直接用 `aad status` / `aad resume` 跟进。
 
+如果换目录后 `aad status` 找不到运行，返回的 `error.store` 会列出这次实际打开的库。用 `--store` 指向启动时的库即可继续查询。
+
 多个进程同时写同一份运行库时，AAD 在数据库旁使用 `.aad-writer.lock` 后缀的文件协调下一次写入。这个文件可以一直存在，进程退出后系统会释放锁。普通日志写入默认最多等 30 秒；续租按租期安排，过期的执行者须重新取得租约。
 
 ```powershell
@@ -484,6 +486,7 @@ aad assist --desktop --window 0x3077a     # 只分享一个窗口（句柄，或
   `key`（不出字的按键和快捷键，`code` 是物理键名，见下）、`text`（输入的文字）、`release`、`clipboard` 和 `paste`（见“剪贴板互通”）；
   分享浏览器页面时还有 `viewport`（`{"type":"viewport","width":..,"height":..}`，CSS 像素，页面按这个大小排版，
   不是缩放进查看端）。`ready` 里的 `os` 是分享端的系统（`windows` / `linux` / `macos`）。
+- 查看端输入法上屏时发 `{"type":"text","text":"nihao","committed":true,"modifiers":[]}`。X11 按 Unicode 字符传入已上屏的内容，接收端开着拼音也能直接输入。
 - `key`、`mouse`、`text` 可以带 `"modifiers":["Control","Shift"]`：查看端此刻按着的修饰键。分享端还没按下的先补按、
   已经松开的先松开，再处理这条消息；所以修饰键自己的按下没送到时（按住 Ctrl 再把焦点切进查看页、工具只发一个带
   Ctrl 的 A 键），快捷键照样成立。自带的查看页发 `text` 时带 `"modifiers":[]`，按着 Ctrl 粘贴出的是字而不是快捷键。

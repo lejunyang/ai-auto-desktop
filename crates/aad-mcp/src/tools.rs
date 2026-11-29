@@ -2452,31 +2452,40 @@ pub(crate) mod tests {
     fn a_failing_workflow_reports_the_step_and_whether_it_took_effect() {
         let store = ScratchStore::new("failure");
         let mut workflow = pure_workflow();
-        // Reading a variable that does not exist is refused, which is what an
-        // agent needs to react to.
         workflow["steps"] = json!([{
             "id": "boom", "type": "set",
+            "assign": {"vars.greeting": "${{ vars['mis' + 'sing'] }}"}
+        }]);
+        store.save("broken", workflow);
+
+        let result = run_workflow(&stub_session(), &json!({"name": "broken"}), None)
+            .expect("a dynamic key is resolved during execution");
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"]["code"], "EXPRESSION.EVALUATION_FAILED");
+        assert_eq!(result["error"]["effect"], "not_applied");
+        assert_eq!(result["error"]["stepId"], "boom");
+    }
+
+    #[test]
+    fn an_undeclared_set_read_returns_the_compiler_issue() {
+        let store = ScratchStore::new("invalid-set");
+        let mut workflow = pure_workflow();
+        workflow["steps"] = json!([{
+            "id": "assign", "type": "set",
             "assign": {"vars.greeting": "${{ vars.missing }}"}
         }]);
         store.save("broken", workflow);
 
-        // Either the compiler refuses it or the run fails; both must name the
-        // problem rather than returning a bare failure.
-        match run_workflow(&stub_session(), &json!({"name": "broken"}), None) {
-            Ok(result) => {
-                assert_ne!(result["status"], json!("succeeded"));
-                let error = &result["error"];
-                assert!(error["code"].as_str().is_some(), "a coded failure");
-                assert!(
-                    error["effect"].as_str().is_some(),
-                    "the agent must be told whether the desktop changed"
-                );
-            }
-            Err(payload) => {
-                let value: Value = serde_json::from_str(&payload).unwrap();
-                assert!(value["code"].as_str().is_some());
-            }
-        }
+        let error = run_workflow(&stub_session(), &json!({"name": "broken"}), None)
+            .expect_err("an undeclared variable is a descriptor error");
+        let payload: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(payload["code"], "DESCRIPTOR.INVALID");
+        assert_eq!(payload["effect"], "not_applied");
+        let issue = &payload["issues"][0];
+        assert_eq!(issue["path"], "$.steps[0].assign.vars.greeting");
+        let message = issue["message"].as_str().unwrap();
+        assert!(message.contains("missing"));
+        assert!(message.contains("assign"));
     }
 
     #[test]

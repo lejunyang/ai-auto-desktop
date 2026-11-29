@@ -1467,6 +1467,7 @@ fn not_pasted(report: &Value) -> (&'static str, &'static str) {
             "lost",
             "another program took the clipboard before the program in front read it",
         ),
+        Some("reader_refused") => ("reader_refused", "could not verify that the image reader belongs to the focused window"),
         _ => (
             "not_asked",
             "the program in front did not ask for the paste (is a text field or folder focused?)",
@@ -2908,7 +2909,11 @@ mod desktop {
         }
 
         fn input(&mut self, event: &Value) -> Result<()> {
-            self.desktop.input(&input(event)?)
+            let input = input(event)?;
+            match &input {
+                Input::Text(text) if event["committed"] == true => self.desktop.commit_text(text),
+                _ => self.desktop.input(&input),
+            }
         }
 
         fn release(&mut self) {

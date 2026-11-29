@@ -63,8 +63,12 @@ impl Desktop for Shared {
                 }
             }
             Input::Key { key, down } => self.0.key(*key, *down),
-            Input::Text(text) => self.0.text(text),
+            Input::Text(text) => self.0.text(text, false),
         }
+    }
+
+    fn commit_text(&mut self, text: &str) -> Result<()> {
+        self.0.text(text, true)
     }
 
     fn release(&mut self) {
