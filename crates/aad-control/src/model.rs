@@ -178,11 +178,18 @@ pub const MAX_DRAG_ANCHORS: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClickTiming {
+pub struct InputTiming {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
+}
+
+pub type ClickTiming = InputTiming;
+
+impl InputTiming {
+    pub const MIN_SPEED: f64 = aad_platform::input_timing::MIN_CLICK_SPEED;
+    pub const MAX_SPEED: f64 = aad_platform::input_timing::MAX_CLICK_SPEED;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -236,6 +243,8 @@ pub enum Action {
         notches: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fraction: Option<Fraction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_timing: Option<InputTiming>,
     },
     Hover {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,10 +439,13 @@ impl Action {
             input_timing: None,
         }
     }
-    pub fn has_click_timing(&self) -> bool {
+    pub fn has_input_timing(&self) -> bool {
         matches!(
             self,
             Self::Click {
+                input_timing: Some(_),
+                ..
+            } | Self::Scroll {
                 input_timing: Some(_),
                 ..
             }

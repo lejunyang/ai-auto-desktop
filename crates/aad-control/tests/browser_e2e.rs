@@ -1073,6 +1073,7 @@ fn closed_shadow_hosts_are_observed_visual_surfaces_with_trusted_pointer_input()
             direction: Direction::Down,
             notches: Some(1),
             fraction: None,
+            input_timing: None,
         },
     );
     assert!(scrolled.error.is_none(), "{scrolled:?}");
@@ -1992,6 +1993,7 @@ fn canvas_surfaces_take_trusted_clicks_wheels_and_drags_inside_the_same_element(
             direction: Direction::Down,
             notches: Some(1),
             fraction: None,
+            input_timing: None,
         },
     );
     assert!(wheeled.error.is_none(), "{wheeled:?}");
@@ -4164,6 +4166,7 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
             direction: Direction::Down,
             notches: Some(2),
             fraction: None,
+            input_timing: None,
         },
     );
     assert!(wheel.error.is_none(), "{wheel:?}");

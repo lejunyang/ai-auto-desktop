@@ -278,6 +278,7 @@ fn drag_ends_share_one_observation_and_gestures_follow_node_capabilities() {
         direction: Direction::Down,
         notches: None,
         fraction: None,
+        input_timing: None,
     };
     assert_eq!(
         code(&act(from.clone(), scroll)),

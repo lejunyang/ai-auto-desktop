@@ -47,7 +47,7 @@ pub fn error(code: &str, message: impl Into<String>) -> AutomationError {
 fn click_timing_unsupported() -> AutomationError {
     error(
         "CONTROL.ACTION_UNSUPPORTED",
-        "timed clicks require the Linux AT-SPI X11 backend",
+        "timed clicks and scrolls require the Linux AT-SPI X11 backend",
     )
 }
 
@@ -95,7 +95,7 @@ pub trait Backend: Send + Sync {
         action: &Action,
         _cross_resource: bool,
     ) -> Result<()> {
-        if action.has_click_timing() {
+        if action.has_input_timing() {
             return Err(click_timing_unsupported());
         }
         Ok(())
@@ -2651,6 +2651,19 @@ fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> R
         }
     }
     let invalid = |message: &str| Err(error("CONTROL.INVALID_REQUEST", message.to_string()));
+    if let Action::Scroll {
+        input_timing: Some(timing),
+        ..
+    } = action
+    {
+        use aad_platform::input_timing::{MAX_CLICK_SPEED, MIN_CLICK_SPEED};
+        if timing
+            .speed
+            .is_some_and(|speed| !(MIN_CLICK_SPEED..=MAX_CLICK_SPEED).contains(&speed))
+        {
+            return invalid("input_timing.speed must be in 0.5..2");
+        }
+    }
     if let Action::Key {
         hold_ms: Some(ms), ..
     }
