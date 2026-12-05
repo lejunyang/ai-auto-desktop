@@ -20,6 +20,7 @@ mod run_recovery;
 mod run_review;
 mod table_data;
 
+use aad_runtime::inputs::{self, Surface};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -504,12 +505,24 @@ fn dispatch(command: &Command) -> (Value, u8) {
         Command::Run(args) => run_workflow(args),
         Command::Start(args) => start_run(args),
         Command::Resume(args) => resume_run(args),
-        Command::Status(args) => with_store(&args.store, |store| {
-            store
-                .get_run(&args.run_id)
-                .map(|run| run.to_json())
-                .map_err(journal_failure)
-        }),
+        Command::Status(args) => {
+            with_store(&args.store, |store| match store.get_run(&args.run_id) {
+                Ok(run) => Ok(run.to_json()),
+                Err(error @ aad_runtime::durable::JournalError::NotFound(_)) => {
+                    let path = store.database_path().display().to_string();
+                    let message = format!(
+                        "{} in {path}. Use --store with the database where the run was started.",
+                        error.message()
+                    );
+                    Err(failure(
+                        error.code(),
+                        &message,
+                        Some(json!({"store": path})),
+                    ))
+                }
+                Err(error) => Err(journal_failure(error)),
+            })
+        }
         Command::Pause(args) => control(&args.store, &args.run_id, Intent::Pause),
         Command::Cancel(args) => control(&args.store, &args.run_id, Intent::Cancel),
         Command::List(args) => list_runs(args),
@@ -1349,7 +1362,10 @@ fn explain_workflow(name: &str) -> (Value, u8) {
             return (payload, EXIT_USAGE);
         }
     };
+    workflow_explanation(name, &path, document)
+}
 
+fn workflow_explanation(name: &str, path: &Path, document: Value) -> (Value, u8) {
     // Compiled as well as read, so a workflow that would not run says so here
     // rather than at the moment someone relies on it.
     let compiled =
@@ -1377,22 +1393,7 @@ fn explain_workflow(name: &str) -> (Value, u8) {
         .unwrap_or_default();
 
     let actions = logical_actions(&steps);
-    let inputs = document
-        .get("inputs")
-        .and_then(Value::as_object)
-        .map(|inputs| {
-            inputs
-                .iter()
-                .map(|(key, spec)| {
-                    json!({
-                        "name": key,
-                        "required": spec.get("required").cloned().unwrap_or(json!(false)),
-                        "sensitive": spec.get("sensitive").cloned().unwrap_or(json!(false)),
-                    })
-                })
-                .collect::<Vec<Value>>()
-        })
-        .unwrap_or_default();
+    let guidance = inputs::describe(&document);
 
     let mut answer = json!({
         "kind": "WorkflowExplanation",
@@ -1400,8 +1401,9 @@ fn explain_workflow(name: &str) -> (Value, u8) {
         "path": path.to_string_lossy(),
         "actions": actions,
         "executed_steps": steps.len(),
-        "inputs": inputs,
+        "inputs": guidance.entries,
     });
+    guidance.add_to_description(&mut answer, Surface::Cli);
     if let Some(problem) = problem {
         // Reported alongside rather than instead of: seeing what a broken
         // workflow meant to do is how it gets repaired.
@@ -1652,7 +1654,7 @@ fn run_workflow(args: &RunArgs) -> (Value, u8) {
     };
     // `summary` is the shape meant for a caller reading the result, rather
     // than the full Run document, which nests outputs under `output`.
-    let mut summary = result.summary();
+    let mut summary = with_input_error_hint(result.summary(), result.error.as_ref());
     let receipts = timings.input_timing_receipts();
     if !receipts.is_empty() {
         summary["step_input_timing"] = Value::Object(receipts);
@@ -1704,6 +1706,13 @@ fn automation_failure(error: &aad_core::AutomationError) -> Value {
     });
     if !error.details.is_empty() {
         payload["error"]["details"] = Value::Object(error.details.clone());
+    }
+    with_input_error_hint(payload, Some(error))
+}
+
+fn with_input_error_hint(mut payload: Value, error: Option<&aad_core::AutomationError>) -> Value {
+    if let Some(hint) = error.and_then(|error| inputs::error_hint(Surface::Cli, error)) {
+        payload["error"]["hint"] = json!(hint);
     }
     payload
 }
@@ -1926,7 +1935,15 @@ fn start_run(args: &StartArgs) -> (Value, u8) {
     };
     let executor = aad_runtime::durable_exec::DurableExecutor::new(store);
     match executor.start(&descriptor, args.run_id.as_deref(), options) {
-        Ok(outcome) => (outcome.to_json(), durable_code(&outcome)),
+        Ok(outcome) => {
+            let error = outcome
+                .run
+                .error
+                .as_ref()
+                .and_then(aad_core::AutomationError::from_json);
+            let payload = with_input_error_hint(outcome.to_json(), error.as_ref());
+            (payload, durable_code(&outcome))
+        }
         Err(error) => (automation_failure(&error), EXIT_FAILED),
     }
 }
@@ -2303,6 +2320,57 @@ mod tests {
             names.contains(&"workflows".to_string()),
             "no way to see saved workflows: {names:?}"
         );
+    }
+
+    #[test]
+    fn workflow_explanation_shows_declared_schemas_and_examples() {
+        let step = serde_json::from_value(json!({
+            "id":"rec1", "app":{"provider":"browser.cdp"}, "locator":{"name":"Attachments"},
+            "action":{"type":"upload"}, "input":{"name":"rec1_files"}
+        }))
+        .unwrap();
+        let mut document = aad_control::steps::workflow("attachment-handoff", &[step]).unwrap();
+        document["inputs"]["label"] = json!({"schema":{"type":"string"},"required":true});
+        document["inputs"]["limit"] = json!({"schema":{"type":"number"}});
+        document["inputs"]["secret"] =
+            json!({"schema":{"type":"string"},"sensitive":true,"default":"private default"});
+        let path = Path::new("attachment-handoff.workflow.json");
+
+        let (answer, code) = workflow_explanation("attachment-handoff", path, document.clone());
+        assert_eq!(code, EXIT_OK, "{answer}");
+        let entries = answer["inputs"].as_array().unwrap();
+        let entry = |name: &str| entries.iter().find(|input| input["name"] == name).unwrap();
+        assert_eq!(
+            entry("rec1_files")["schema"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(entry("rec1_files")["required"], true);
+        assert_eq!(entry("rec1_files")["upload"], true);
+        assert!(entry("rec1_files").get("hint").is_none());
+        assert!(answer["upload_hint"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-upload-dir"));
+        assert_eq!(entry("limit")["required"], false);
+        assert_eq!(entry("secret")["sensitive"], true);
+        assert_eq!(
+            answer["inputs_template"],
+            json!({
+                "rec1_files":["/absolute/path/to/file"], "label":"<string>", "limit":0.0, "secret":"<secret>"
+            })
+        );
+        let cli_example = answer["cli_example"].as_str().unwrap();
+        assert!(cli_example.starts_with("--inputs '"));
+        assert!(cli_example.contains("--allow-upload-dir"));
+        assert!(cli_example.contains("--permission desktop.input"));
+        assert!(cli_example.contains("--permission desktop.observe"));
+        assert!(!answer.to_string().contains("private default"));
+
+        document["budgets"] = Value::Null;
+        let (broken, code) = workflow_explanation("attachment-handoff", path, document);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(broken["will_not_run"].is_object());
+        assert_eq!(broken["inputs_template"], answer["inputs_template"]);
     }
 
     #[test]
@@ -2721,6 +2789,44 @@ mod tests {
     }
 
     #[test]
+    fn run_and_start_render_the_same_missing_input_guidance() {
+        let temp = TempDir::new("missing-input");
+        let supplied = r#"{"label":"report"}"#;
+        let args = start_args(&temp, "missing-input", Some(supplied));
+        std::fs::write(
+            &args.file,
+            DURABLE_WORKFLOW.replace(
+                "default: hi",
+                "required: true\n  quantity:\n    schema: {type: number}\n    required: true",
+            ),
+        )
+        .unwrap();
+        let run = Cli::try_parse_from([
+            "aad",
+            "run",
+            args.file.to_str().unwrap(),
+            "--inputs",
+            supplied,
+        ])
+        .unwrap();
+        for command in [run.command, Command::Start(args)] {
+            let (payload, code) = dispatch(&command);
+            assert_eq!(code, EXIT_FAILED, "{payload}");
+            let error = &payload["error"];
+            assert_eq!(error["code"], "INPUT.MISSING");
+            assert_eq!(error["details"]["missing"], json!(["quantity"]));
+            assert_eq!(error["details"]["inputs_template"], json!({"quantity":0.0}));
+            assert_eq!(
+                error["hint"],
+                concat!(
+                    r#"Replace the placeholders in --inputs '{"quantity":0.0}'. "#,
+                    "Merge the updated keys into your original inputs and pass the complete object in --inputs when you retry."
+                )
+            );
+        }
+    }
+
+    #[test]
     fn a_status_query_reads_the_run_back_from_a_separate_open() {
         let temp = TempDir::new("status");
         let (_, code) = dispatch(&Command::Start(start_args(&temp, "run-1", None)));
@@ -2755,6 +2861,16 @@ mod tests {
 
         assert_eq!(code, EXIT_FAILED);
         assert_eq!(payload["error"]["code"], "JOURNAL.RUN_NOT_FOUND");
+        assert_eq!(
+            Path::new(payload["error"]["store"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            temp.store().path().canonicalize().unwrap()
+        );
+        assert!(payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--store"));
     }
 
     #[test]

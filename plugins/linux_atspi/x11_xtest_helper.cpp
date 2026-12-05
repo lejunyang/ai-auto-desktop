@@ -2861,8 +2861,12 @@ std::string_view RestoreClipboard(const std::vector<Item> &saved, const Selectio
         const bool owned = problem.empty();
         alarm(0);
         const char signal = owned ? '1' : problem == "ownership_changed" ? '2' : '0';
-        // Keep serving after a successful handoff even if the action exited.
-        (void)write(ready[1], &signal, 1);
+        // The pipe only reports the handoff. Keep serving if ownership was
+        // acquired even when the parent can no longer receive the status.
+        ssize_t written;
+        do {
+            written = write(ready[1], &signal, 1);
+        } while (written < 0 && errno == EINTR);
         close(ready[1]);
         const auto until = std::chrono::steady_clock::now() + std::chrono::hours(1);
         while (owned && std::chrono::steady_clock::now() < until) {
