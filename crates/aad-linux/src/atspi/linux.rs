@@ -1,7 +1,7 @@
 use super::{
     driver_error, remaining, AtspiBackend, AutomationError, BackendNode, BackendSnapshot, Bounds,
-    Gesture, Map, NativeRef, QtX11Window, Value, WindowAnchor, X11WindowBinding, MAX_FIELD_CHARS,
-    MAX_NODES,
+    CapturePurpose, Gesture, Map, NativeRef, QtX11Window, Value, WindowAnchor, X11WindowBinding,
+    MAX_FIELD_CHARS, MAX_NODES,
 };
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::action::ActionProxy;
@@ -707,6 +707,7 @@ impl LinuxBackend {
         application: &Map<String, Value>,
         input: Option<&InputSupport>,
         qt_windows: Option<&[QtX11Window]>,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<(BackendNode, usize), AutomationError> {
         remaining(deadline, false)?;
@@ -739,7 +740,7 @@ impl LinuxBackend {
         let name = (!redact_grid)
             .then(|| zbus::block_on(accessible.name()).ok())
             .flatten();
-        let description = (!redact_grid)
+        let description = (!redact_grid && purpose == CapturePurpose::Observation)
             .then(|| zbus::block_on(accessible.description()).ok())
             .flatten();
         let attributes = attributes.unwrap_or_default();
@@ -761,7 +762,10 @@ impl LinuxBackend {
         } else {
             None
         };
-        let value = if protected || !interfaces.contains(Interface::Text) {
+        let value = if purpose == CapturePurpose::ScrollProof
+            || protected
+            || !interfaces.contains(Interface::Text)
+        {
             None
         } else {
             TextProxy::builder(self.connection.inner())
@@ -785,7 +789,7 @@ impl LinuxBackend {
                     zbus::block_on(proxy.get_text(0, count.clamp(0, MAX_FIELD_CHARS as i32))).ok()
                 })
         };
-        let action_metadata = if can_query_actions {
+        let action_metadata = if purpose == CapturePurpose::Observation && can_query_actions {
             self.canonical_actions(&target, deadline)
                 .unwrap_or_default()
         } else {
@@ -1189,7 +1193,15 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         let (root, info) = self.resolve_application(application, deadline)?;
-        self.capture_tree(root, info, Vec::new(), max_depth, max_nodes, deadline)
+        self.capture_tree(
+            root,
+            info,
+            Vec::new(),
+            max_depth,
+            max_nodes,
+            CapturePurpose::Observation,
+            deadline,
+        )
     }
 
     fn capture_scope(
@@ -1200,34 +1212,26 @@ impl AtspiBackend for LinuxBackend {
         max_nodes: usize,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
-        let (app, info) = self.resolve_application(application, deadline)?;
-        let mut current = root.clone();
-        let mut ancestors = Vec::new();
-        let mut visited = std::collections::BTreeSet::new();
-        while current != app {
-            remaining(deadline, false)?;
-            if current.bus_name != app.bus_name
-                || !visited.insert(current.object_path.clone())
-                || ancestors.len() >= super::MAX_DEPTH as usize
-            {
-                return Err(super::stale(
-                    "scope root is not proven to belong to its observed application",
-                ));
-            }
-            current = self.parent(&current, deadline)?.ok_or_else(|| {
-                super::stale("scope root is detached from its observed application")
-            })?;
-            ancestors.push(current.clone());
-        }
-        ancestors.reverse();
-        self.capture_tree(
-            root.clone(),
-            info,
-            ancestors,
+        self.capture_scope_with_purpose(
+            application,
+            root,
             max_depth,
             max_nodes,
+            CapturePurpose::Observation,
             deadline,
         )
+    }
+
+    fn capture_scroll_proof(
+        &self,
+        application: &Map<String, Value>,
+        root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        deadline: Instant,
+        purpose: CapturePurpose,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        self.capture_scope_with_purpose(application, root, max_depth, max_nodes, purpose, deadline)
     }
 
     fn focus(
@@ -2082,6 +2086,46 @@ fn window_args(command: &str, process_id: u32, bounds: Bounds) -> Vec<String> {
 }
 
 impl LinuxBackend {
+    fn capture_scope_with_purpose(
+        &self,
+        application: &Map<String, Value>,
+        root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        purpose: CapturePurpose,
+        deadline: Instant,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        let (app, info) = self.resolve_application(application, deadline)?;
+        let mut current = root.clone();
+        let mut ancestors = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        while current != app {
+            remaining(deadline, false)?;
+            if current.bus_name != app.bus_name
+                || !visited.insert(current.object_path.clone())
+                || ancestors.len() >= super::MAX_DEPTH as usize
+            {
+                return Err(super::stale(
+                    "scope root is not proven to belong to its observed application",
+                ));
+            }
+            current = self.parent(&current, deadline)?.ok_or_else(|| {
+                super::stale("scope root is detached from its observed application")
+            })?;
+            ancestors.push(current.clone());
+        }
+        ancestors.reverse();
+        self.capture_tree(
+            root.clone(),
+            info,
+            ancestors,
+            max_depth,
+            max_nodes,
+            purpose,
+            deadline,
+        )
+    }
+
     fn capture_tree(
         &self,
         root: NativeRef,
@@ -2089,6 +2133,7 @@ impl LinuxBackend {
         ancestors: Vec<NativeRef>,
         max_depth: u32,
         max_nodes: usize,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         self.ensure_focus_discovery(&info, deadline);
@@ -2102,6 +2147,7 @@ impl LinuxBackend {
             max_nodes,
             input.as_ref(),
             qt_windows.as_deref(),
+            purpose,
             deadline,
         )?;
         snapshot.qt_x11_windows = qt_windows;
@@ -2111,6 +2157,7 @@ impl LinuxBackend {
             max_depth,
             max_nodes,
             input.as_ref(),
+            purpose,
             deadline,
         )?;
         self.normalize_coordinates(&mut snapshot, deadline)?;
@@ -2127,6 +2174,7 @@ impl LinuxBackend {
         max_nodes: usize,
         input: Option<&InputSupport>,
         qt_windows: Option<&[QtX11Window]>,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         let mut nodes = Vec::new();
@@ -2139,8 +2187,10 @@ impl LinuxBackend {
         for ancestor in ancestors {
             let parent = nodes.len().checked_sub(1);
             nodes.push(
-                self.read_node(ancestor, parent, &info, input, qt_windows, deadline)?
-                    .0,
+                self.read_node(
+                    ancestor, parent, &info, input, qt_windows, purpose, deadline,
+                )?
+                .0,
             );
         }
         let parent = nodes.len().checked_sub(1);
@@ -2158,8 +2208,15 @@ impl LinuxBackend {
                 );
                 break;
             }
-            let (node, child_count) =
-                self.read_node(target.clone(), parent, &info, input, qt_windows, deadline)?;
+            let (node, child_count) = self.read_node(
+                target.clone(),
+                parent,
+                &info,
+                input,
+                qt_windows,
+                purpose,
+                deadline,
+            )?;
             let current = nodes.len();
             nodes.push(node);
             match self.child_references(&target, deadline) {
@@ -3373,7 +3430,15 @@ impl LinuxBackend {
     fn describe(&self, target: &NativeRef, info: &Map<String, Value>) -> Option<Value> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let (node, _) = self
-            .read_node(target.clone(), None, info, None, None, deadline)
+            .read_node(
+                target.clone(),
+                None,
+                info,
+                None,
+                None,
+                CapturePurpose::Observation,
+                deadline,
+            )
             .ok()?;
         let protected = node.states.get("protected").copied().flatten() == Some(true);
         Some(json!({
