@@ -58,7 +58,9 @@ pub(crate) fn locator_schema() -> Value {
                 "description": "Only match inside the element this describes -- \
     itself a locator, so it can name a container by its own text. Prefer this over \
     `nth` when the container has a name: the row labelled \"Order for Ada\" is still \
-    that row after the list is reordered, whereas a position is not.",
+    that row after the list is reordered, whereas a position is not. On Linux AT-SPI, \
+    within must name the container with `name` (optionally `role`), matched exactly, \
+    and the container must be unique.",
                 "properties": {},
                 "additionalProperties": true
             },
