@@ -144,17 +144,18 @@ def main():
             results.append(result)
             return result
 
-        for mode in ([None] if args.baseline else [None, 1, 2]):
-            for attempt in range(5):
-                name = f"default-{attempt}" if mode is None else f"speed-{mode}-{attempt}"
-                before = fixture.reset()
-                anchor = target(control, resource, locator, name)
-                requested = action(speed=mode or 1)
-                if mode is None:
-                    del requested["input_timing"]
-                reply = control.call("act", name, target=anchor, action=requested)
-                verify(name, before, reply, requested, reply["backend_result"] if mode else None)
-
+        cases = [(None, attempt) for attempt in range(5)]
+        if not args.baseline:
+            cases += [(mode, attempt) for attempt in range(5) for mode in (1, 2)]
+        for mode, attempt in cases:
+            name = f"default-{attempt}" if mode is None else f"speed-{mode}-{attempt}"
+            before = fixture.reset()
+            anchor = target(control, resource, locator, name)
+            requested = action(speed=mode or 1)
+            if mode is None:
+                del requested["input_timing"]
+            reply = control.call("act", name, target=anchor, action=requested)
+            verify(name, before, reply, requested, reply["backend_result"] if mode else None)
         if not args.baseline:
             previous = [r["reply"]["backend_result"]["input_timing"] for r in results if r["name"].startswith("speed-1-")]
             assert all(p == previous[0] for p in previous), previous
@@ -184,6 +185,17 @@ def main():
             assert fixture.command("read") == before and not fixture.received()
             records.write(json.dumps({"name": "short-budget", "reply": short}) + "\n")
             results.append({"name": "short-budget", "reply": short})
+
+            before = fixture.reset()
+            requested = action(notches=30)
+            limit = control.read(control.request("act", "thirty-detent-limit",
+                target=target(control, resource, locator), action=requested), "thirty-detent-limit")
+            assert limit["error"]["code"] == "DRIVER.TIMEOUT" and limit["effect"] == "unknown", limit
+            result = verify("thirty-detent-limit", before, limit, requested, partial=True)
+            progress = limit["error"]["details"]["input_progress"]
+            assert progress["released"] and progress["delivered"] == len(result["events"]), limit
+            time.sleep(0.2)
+            assert fixture.received() == result["events"], "detents after deadline"
 
             for interrupt in ("cancel", "cover", "move"):
                 before = fixture.reset()
@@ -253,6 +265,14 @@ def main():
                    "gdk_gap_medians_ms": {mode: statistics.median([gap for r in results
                        if r["name"].startswith(mode) for gap in r.get("gdk_gaps_ms", [])])
                        for mode in (["default"] if args.baseline else ["default", "speed-1-", "speed-2-"])}}
+        if not args.baseline:
+            medians = summary["gdk_gap_medians_ms"]
+            summary["speed_ordering"] = "passed" if medians["speed-2-"] < medians["speed-1-"] else "failed"
+            summary["validation_adjusted_medians_ms"] = {
+                mode: statistics.median([gap - checked for r in results if r["name"].startswith(mode)
+                    for gap, checked in zip(r["gdk_gaps_ms"],
+                        r["reply"]["backend_result"]["input"]["input_progress"]["check_ms"][1:])])
+                for mode in ("speed-1-", "speed-2-")}
         (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
 
