@@ -182,6 +182,7 @@ fn explicit_layout_keys_reach_only_supported_native_providers() {
             assert_eq!(calls[0].0, format!("{name}.type_text@1"));
             assert_eq!(calls[0].1["mode"], "keys");
             assert_eq!(calls[0].1["text"], "nihao");
+            assert!(calls[0].1.get("input_timing").is_none());
         }
     }
 }
@@ -561,10 +562,9 @@ impl Provider for Fixture {
             && args["input_timing"].is_object()
             && args["input_timing"].get("interval_ms").is_none()
         {
-            return Ok(
-                json!({"ok":true,"input_timing":{"schedule":"timed_typing_v1","seed":args["input_timing"]["seed"]},
-                "backend_result":{"input":{"input_progress":{"unit":"codepoint","total":3,"delivered":3,"released":true}}}}),
-            );
+            return Ok(json!({"ok":true,"backend_result":{
+                "input_timing":{"schedule":"timed_typing_v1","seed":args["input_timing"]["seed"]},
+                "input":{"input_progress":{"unit":"codepoint","total":3,"delivered":3,"released":true}}}}));
         }
         if action.contains("list_") {
             return Ok(match self.flavor {

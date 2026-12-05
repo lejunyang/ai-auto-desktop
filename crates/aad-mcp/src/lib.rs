@@ -423,24 +423,23 @@ notifications/cancelled to request cancellation of an in-flight JSON-RPC request
                 true,
             ));
         }
-        if let Some(token) = batch {
-            let response = match name {
-                browser_script::NAME => match serde_json::from_value(arguments)
+        if let Some(token) = batch.as_ref().filter(|_| name != "run_workflow") {
+            if name == browser_script::NAME {
+                let run = serde_json::from_value(arguments)
                     .map_err(|e| json!({"code":"BROWSER.SCRIPT_INVALID","message":e.to_string()}))
-                    .and_then(|script| browser_script::run(session.clone(), script, token))
-                {
+                    .and_then(|script| browser_script::run(session.clone(), script, token.clone()));
+                self.calls.lock().unwrap().batch = None;
+                return Ok(match run {
                     Ok(report) => content(&report, false),
                     Err(error) => content(&error, true),
-                },
-                "run_steps" => match tools::run_inline(session, &arguments, &token) {
-                    Ok(payload) => content(&payload, payload["status"] != "succeeded"),
-                    Err(payload) => content(&parse_payload(&payload), true),
-                },
-                "run_workflow" => self.run_saved(session, &arguments, &token),
-                _ => unreachable!("only batch tools register a token"),
-            };
+                });
+            }
+            let result = tools::run_inline(session, &arguments, token);
             self.calls.lock().unwrap().batch = None;
-            return Ok(response);
+            return Ok(match result {
+                Ok(payload) => content(&payload, payload["status"] != "succeeded"),
+                Err(payload) => content(&parse_payload(&payload), true),
+            });
         }
         if browser_tools::NAMES.contains(&name) {
             let id =
@@ -469,25 +468,21 @@ notifications/cancelled to request cancellation of an in-flight JSON-RPC request
                 Err(payload) => content(&parse_payload(&payload), true),
             });
         }
-        // These need no desktop: `probe_environment` exists to explain why
-        // the desktop is unavailable, and the other workflow tools use the store.
-        Ok(match tools::call_without_driver(name, &arguments) {
-            Ok(result) => content(&result, false),
-            Err(payload) => content(&parse_payload(&payload), true),
-        })
-    }
-
-    fn run_saved(
-        &self,
-        session: &Arc<aad_control::Session>,
-        arguments: &Value,
-        token: &aad_runtime::CancellationToken,
-    ) -> Value {
-        if !tools::wants_durable(arguments) {
-            let (payload, is_error) = run_in_memory(session, arguments, token);
-            return content(&payload, is_error);
+        if name != "run_workflow" {
+            // These need no desktop: `probe_environment` exists to explain why
+            // the desktop is unavailable, and the workflow tools read the store.
+            return Ok(match tools::call_without_driver(name, &arguments) {
+                Ok(result) => content(&result, false),
+                Err(payload) => content(&parse_payload(&payload), true),
+            });
         }
-        match self.runs.start(session, arguments) {
+
+        if !tools::wants_durable(&arguments) {
+            let (payload, is_error) = run_in_memory(session, &arguments, batch.as_ref());
+            self.calls.lock().unwrap().batch = None;
+            return Ok(content(&payload, is_error));
+        }
+        let result = match self.runs.start(session, &arguments) {
             Ok(result) => content(&result, false),
             Err(durable_tools::StartError::Failed(payload)) => {
                 content(&parse_payload(&payload), true)
@@ -496,18 +491,21 @@ notifications/cancelled to request cancellation of an in-flight JSON-RPC request
                 // Falling back is the caller's decision, never ours: an
                 // in-memory run cannot be followed up or resumed.
                 if arguments.get("fallback_in_memory").and_then(Value::as_bool) != Some(true) {
-                    return content(&refusal, true);
+                    self.calls.lock().unwrap().batch = None;
+                    return Ok(content(&refusal, true));
                 }
                 let memory = json!({
                     "name": arguments.get("name").cloned().unwrap_or(Value::Null),
                     "inputs": arguments.get("inputs").cloned().unwrap_or(Value::Null),
                 });
-                let (mut payload, is_error) = run_in_memory(session, &memory, token);
+                let (mut payload, is_error) = run_in_memory(session, &memory, batch.as_ref());
                 payload["durable"] = json!(false);
                 payload["durable_refusal"] = refusal;
                 content(&payload, is_error)
             }
-        }
+        };
+        self.calls.lock().unwrap().batch = None;
+        Ok(result)
     }
 }
 
@@ -533,7 +531,7 @@ fn cancelled_before_start() -> Value {
 fn run_in_memory(
     session: &Arc<aad_control::Session>,
     arguments: &Value,
-    token: &aad_runtime::CancellationToken,
+    cancel: Option<&aad_runtime::CancellationToken>,
 ) -> (Value, bool) {
     let through_session = match tools::steps_through_session(arguments) {
         Ok(steps) => steps,
@@ -551,7 +549,7 @@ fn run_in_memory(
             Err(error) => return (error.to_json(), true),
         }
     };
-    match tools::run_workflow(session, arguments, token) {
+    match tools::run_workflow(session, arguments, cancel) {
         Ok(result) => (result, false),
         Err(payload) => (parse_payload(&payload), true),
     }

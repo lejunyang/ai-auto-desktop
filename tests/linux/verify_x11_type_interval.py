@@ -134,7 +134,7 @@ def run(aad, helper, out, group):
             saved = mcp_call("save_workflow", name=name, steps=[typing_step(spec)])
             assert "path" in saved, saved
             workflow = Path(saved["path"]).read_text()
-            assert "input_timing" in workflow and "observation_id" not in workflow, workflow
+            assert ("input_timing" in workflow) == ("input_timing" in spec) and "observation_id" not in workflow, workflow
 
         def replay_recipe(text, spec):
             typing = typing_step(dict(spec, text="${{ entry_text }}"))
@@ -151,9 +151,9 @@ def run(aad, helper, out, group):
             assert assignment["type"] == "set" and typed["uses"] == "control.session.act@1"
             assert typed["id"].endswith("_type_window"), typed
             result = mcp_call("run_workflow", name="interval_recipe")
-            assert result["status"] == "succeeded" and "phase_timings" not in result, result
+            assert result["status"] == "succeeded" and result["phase_timings"]["act"]["calls"] == 1, result
             steps = {step["id"]: step for step in result["steps"]}
-            assert steps[assignment["id"]] == {"id": assignment["id"], "status": "succeeded"}, result
+            assert steps[assignment["id"]]["status"] == "succeeded" and isinstance(steps[assignment["id"]]["elapsed_ms"], int), result
             assert steps[typed["id"]]["status"] == "succeeded", result
             return steps[typed["id"]]
 
@@ -212,10 +212,14 @@ def run(aad, helper, out, group):
                 backend = result["result"]["backend_result"]
             elif via == "control":
                 backend = control_act(spec, case)
-            elif via in {"steps", "saved"}:
-                if via == "saved":
-                    save_typing("interval-test", spec)
-                    result = mcp_call("run_workflow", name="interval-test")
+            elif via in {"steps", "saved", "durable-fallback"}:
+                if via in {"saved", "durable-fallback"}:
+                    workflow_name = f"interval-{case}"
+                    save_typing(workflow_name, spec)
+                    options = dict(durable=True, fallback_in_memory=True) if via == "durable-fallback" else {}
+                    result = mcp_call("run_workflow", name=workflow_name, **options)
+                    if via == "durable-fallback":
+                        assert result["durable"] is False and result["durable_refusal"], result
                 else:
                     result = mcp_call("run_steps", steps=[typing_step(spec)])
                 assert result["status"] == "succeeded" and result["phase_timings"]["act"]["calls"] == 1, result
@@ -230,7 +234,7 @@ def run(aad, helper, out, group):
             held, gaps = measure(observed_values(case, text), text, timing_outliers=timing_outliers)
             timing = backend.get("input_timing")
             if interval is None:
-                assert timing is None, backend
+                assert timing is None and "input_progress" not in backend, backend
                 assert all(gap > 0 for gap in gaps) and median(gaps) < 30, gaps
             else:
                 delayed = sum(gap > interval + 15 for gap in gaps)
@@ -239,6 +243,9 @@ def run(aad, helper, out, group):
                 plan = {"schedule": "fixed_interval_v1", "interval_ms": interval,
                         "strokes": len(text), "planned_ms": (len(text) - 1) * interval}
                 assert timing is not None and {key: timing[key] for key in plan} == plan, backend
+                progress = (backend["input_progress"] if via in {"steps", "saved", "recipe", "durable-fallback"}
+                            else backend["input"]["input_progress"])
+                assert (progress["delivered"], progress["total"], progress["released"]) == (len(text), len(text), True), backend
                 assert timing["late_strokes"] + timing_outliers >= delayed, (timing, gaps)
                 assert abs(timing["actual_ms"] - sum(gaps)) <= 15, (timing, gaps)
             emit(checks, "sample", case=case, via=via, interval_ms=interval,
@@ -264,9 +271,13 @@ def run(aad, helper, out, group):
             print(f"PASS {case}: 200 real strokes in two steps", flush=True)
 
         if group == "default":
+            for via in ("cli", "control"):
+                normal(f"default-{via}", SAMPLES[0], "keys", None, via)
             for mode, text in zip(("keys", "unicode"), SAMPLES):
                 for index in range(3):
                     normal(f"default-{mode}-{index + 1}", text, mode, None)
+            for via in ("steps", "saved", "recipe", "durable-fallback"):
+                normal(f"default-{via}", SAMPLES[0], "keys", None, via)
             return
 
         def interrupted(case):
@@ -375,7 +386,7 @@ def run(aad, helper, out, group):
                              action=action(text, "unicode", interval), timeout_ms=timeout_ms)
             assert reply["effect"] == "applied", reply
             backend = reply["data"]["backend_result"]
-            progress = backend["backend_result"]["input"]["input_progress"]
+            progress = backend["input"]["input_progress"]
             assert (progress["delivered"], progress["total"], progress["released"]) == (len(text), len(text), True), reply
             timing = backend["input_timing"]
             events = observed_values(case, text)
@@ -412,6 +423,7 @@ def run(aad, helper, out, group):
                     check(f"fixed-{mode}-{interval}-{index + 1}", normal, text, mode, interval, via)
         check("fixed-inline-steps", normal, SAMPLES[0], "keys", 150, "steps")
         check("fixed-saved-workflow", normal, SAMPLES[1], "unicode", 50, "saved")
+        check("fixed-durable-fallback", normal, SAMPLES[1], "unicode", 50, "durable-fallback")
         check("fixed-recipe-with-set", normal, SAMPLES[1], "unicode", 50, "recipe")
         for case, count, interval, timeout in (
             ("fixed-100-characters", 100, 50, 30000),
