@@ -23,7 +23,13 @@ struct Tree {
     incompatible_handshake: bool,
     two_apps: bool,
     context_sibling: bool,
+    /// Two named panels, each with a button named 详情.
+    panels: bool,
+    /// How the panel tree changes after the first capture.
+    panels_change: Option<&'static str>,
+    truncated: bool,
     captures: AtomicUsize,
+    writes: AtomicUsize,
 }
 impl Tree {
     fn app() -> Map<String, Value> {
@@ -38,6 +44,68 @@ impl Tree {
             .as_object()
             .unwrap()
             .clone()
+    }
+
+    fn panel(&self, path: &str, role: &str, name: &str, parent: Option<usize>) -> BackendNode {
+        BackendNode {
+            native: NativeRef {
+                bus_name: ":1.42".into(),
+                object_path: path.into(),
+            },
+            parent_index: parent,
+            role: role.into(),
+            name: Some(name.into()),
+            description: None,
+            value: None,
+            attributes: Default::default(),
+            states: Default::default(),
+            bounds: None,
+            actions: vec!["invoke".into()],
+            provenance: json!({"bus_name":":1.42","object_path":path,"accessible_id":path})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }
+    }
+
+    fn panel_snapshot(&self) -> BackendSnapshot {
+        let changed = self.captures.load(Ordering::SeqCst) > 1;
+        let mut stock = self.panel("/panels/stock", "panel", "库存面板", Some(1));
+        let mut stock_button = self.panel("/panels/stock/detail", "push_button", "详情", Some(3));
+        if changed {
+            match self.panels_change {
+                Some("rename") => stock.name = Some("库存面板（改）".into()),
+                Some("move") => stock_button.parent_index = Some(2),
+                Some("replace") => {
+                    stock.native.object_path = "/panels/stock-2".into();
+                    stock
+                        .provenance
+                        .insert("object_path".into(), json!("/panels/stock-2"));
+                }
+                _ => {}
+            }
+        }
+        let mut nodes = vec![
+            self.panel("/panels/app", "application", "Fixture", None),
+            self.panel("/panels/filler", "filler", "Fixture", Some(0)),
+            self.panel("/panels/sales", "panel", "销售面板", Some(1)),
+            stock,
+            self.panel("/panels/sales/detail", "push_button", "详情", Some(2)),
+            stock_button,
+        ];
+        if changed && self.panels_change == Some("extra_container") {
+            nodes.push(self.panel("/panels/stock-2", "panel", "库存面板", Some(1)));
+        }
+        if changed && self.panels_change == Some("extra_leaf") {
+            nodes.push(self.panel("/panels/stock/detail-2", "push_button", "详情", Some(3)));
+        }
+        BackendSnapshot {
+            application: Self::app(),
+            nodes,
+            truncated: self.truncated,
+            truncation_reasons: vec![],
+            qt_x11_windows: None,
+        }
     }
 }
 impl AtspiBackend for Tree {
@@ -77,6 +145,9 @@ impl AtspiBackend for Tree {
         _: Instant,
     ) -> Result<BackendSnapshot> {
         let capture = self.captures.fetch_add(1, Ordering::SeqCst);
+        if self.panels {
+            return Ok(self.panel_snapshot());
+        }
         let count = if capture > 0 {
             self.after_first.unwrap_or(2)
         } else {
@@ -129,7 +200,8 @@ impl AtspiBackend for Tree {
         unreachable!()
     }
     fn invoke(&self, _: &NativeRef, _: Instant) -> Result<Value> {
-        unreachable!()
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"accepted": true}))
     }
     fn set_text(&self, _: &NativeRef, _: &str, _: Instant) -> Result<Value> {
         unreachable!()
@@ -203,6 +275,216 @@ fn session_find_uses_native_identity_and_preserves_optional_and_node_id() {
             "DRIVER.NOT_FOUND"
         );
     }
+}
+
+/// Session-level find against the two-panel fixture, returning the observed
+/// observation value so tests can reuse the same observation_id.
+fn panel_session(change: Option<&'static str>, truncated: bool) -> (Session, Value) {
+    let tree = Arc::new(Tree {
+        panels: true,
+        panels_change: change,
+        truncated,
+        ..Default::default()
+    });
+    let provider = Arc::new(AtspiProvider::new(tree).unwrap());
+    let session = Session::new(
+        vec![Arc::new(NativeBackend::new(provider, Flavor::Linux))],
+        Policy::default(),
+    );
+    let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+    let targets = call(Operation::Targets { provider: None }).data.unwrap();
+    let observe = || {
+        call(Operation::Observe {
+            resource_id: targets["resources"][0]["resource_id"]
+                .as_str()
+                .unwrap()
+                .into(),
+            max_nodes: 10,
+            view: Default::default(),
+        })
+    };
+    // A change fixture mutates only after the first capture, so observe twice
+    // and keep the second observation.
+    let observation = if change.is_some() {
+        observe();
+        observe()
+    } else {
+        observe()
+    };
+    (session, observation.data.unwrap())
+}
+
+#[test]
+fn session_within_selects_the_unique_named_container() {
+    for within in [
+        json!({"name": "库存面板"}),
+        json!({"name": "库存面板", "role": "panel"}),
+    ] {
+        let (session, observation) = panel_session(None, false);
+        let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+        let find = |locator: Locator, expect| {
+            call(Operation::Find {
+                observation_id: observation["observation_id"].as_str().unwrap().into(),
+                locator: Box::new(locator),
+                expect,
+            })
+        };
+        let locator = Locator {
+            role: Some("push_button".into()),
+            name: Some("详情".into()),
+            within: Some(within),
+            ..Default::default()
+        };
+        let result = find(locator.clone(), Expect::One);
+        assert!(result.error.is_none(), "{result:?}");
+        assert_eq!(result.data.unwrap()["node"]["node_id"], "n5");
+
+        // Without the container the two 详情 buttons stay ambiguous.
+        let bare = Locator {
+            role: Some("push_button".into()),
+            name: Some("详情".into()),
+            ..Default::default()
+        };
+        let ambiguous = find(bare, Expect::One);
+        assert_eq!(ambiguous.error.unwrap()["code"], "DRIVER.AMBIGUOUS");
+    }
+}
+
+#[test]
+fn session_within_optional_missing_container_or_leaf_is_not_found() {
+    let (session, observation) = panel_session(None, false);
+    let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+    let find = |locator: Locator, expect| {
+        call(Operation::Find {
+            observation_id: observation["observation_id"].as_str().unwrap().into(),
+            locator: Box::new(locator),
+            expect,
+        })
+    };
+    let missing_container = Locator {
+        role: Some("push_button".into()),
+        name: Some("详情".into()),
+        within: Some(json!({"name": "不存在"})),
+        ..Default::default()
+    };
+    assert_eq!(
+        find(missing_container.clone(), Expect::Optional)
+            .data
+            .unwrap()["found"],
+        false
+    );
+    assert_eq!(
+        find(missing_container, Expect::One).error.unwrap()["code"],
+        "DRIVER.NOT_FOUND"
+    );
+
+    let missing_leaf = Locator {
+        role: Some("push_button".into()),
+        name: Some("不存在".into()),
+        within: Some(json!({"name": "库存面板"})),
+        ..Default::default()
+    };
+    assert_eq!(
+        find(missing_leaf.clone(), Expect::Optional).data.unwrap()["found"],
+        false
+    );
+    let failure = find(missing_leaf, Expect::One).error.unwrap();
+    assert_eq!(failure["code"], "DRIVER.NOT_FOUND");
+    assert_eq!(failure["details"]["layer"], "target");
+}
+
+#[test]
+fn session_within_duplicate_container_is_ambiguous_even_optional() {
+    let (session, observation) = panel_session(Some("extra_container"), false);
+    let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+    let locator = Locator {
+        role: Some("push_button".into()),
+        name: Some("详情".into()),
+        within: Some(json!({"name": "库存面板"})),
+        ..Default::default()
+    };
+    for expect in [Expect::One, Expect::Optional] {
+        let result = call(Operation::Find {
+            observation_id: observation["observation_id"].as_str().unwrap().into(),
+            locator: Box::new(locator.clone()),
+            expect,
+        });
+        let failure = result.error.unwrap();
+        assert_eq!(failure["code"], "DRIVER.AMBIGUOUS");
+        assert_eq!(failure["details"]["layer"], "container");
+    }
+}
+
+#[test]
+fn session_within_rejects_unsupported_locator_shapes() {
+    let (session, observation) = panel_session(None, false);
+    let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+    let find = |locator: Locator| {
+        call(Operation::Find {
+            observation_id: observation["observation_id"].as_str().unwrap().into(),
+            locator: Box::new(locator),
+            expect: Expect::One,
+        })
+    };
+    // `within` must be an object and the only extension: a string, an array,
+    // or another portable-extension sibling keeps the portable refusal.
+    for within in [
+        json!("库存面板"),
+        json!([{"name": "库存面板"}]),
+        json!({"name": "库存面板"}),
+    ] {
+        let mut locator = Locator {
+            role: Some("push_button".into()),
+            name: Some("详情".into()),
+            within: Some(within),
+            ..Default::default()
+        };
+        if locator.within.as_ref().unwrap().is_object() {
+            locator.value = Some("sibling-extension".into());
+        }
+        assert_eq!(
+            find(locator).error.unwrap()["code"],
+            "CONTROL.LOCATOR_UNSUPPORTED",
+        );
+    }
+    // The driver validates the container itself once it is forwarded.
+    for within in [
+        json!({"role": "panel"}),
+        json!({"name": "库存面板", "value": "x"}),
+    ] {
+        let locator = Locator {
+            role: Some("push_button".into()),
+            name: Some("详情".into()),
+            within: Some(within),
+            ..Default::default()
+        };
+        assert_eq!(
+            find(locator).error.unwrap()["code"],
+            "DRIVER.INVALID_REQUEST"
+        );
+    }
+}
+
+#[test]
+fn session_within_rejects_a_truncated_observation() {
+    let (session, observation) = panel_session(None, true);
+    assert_eq!(observation["truncated"], true);
+    let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+    let locator = Locator {
+        role: Some("push_button".into()),
+        name: Some("详情".into()),
+        within: Some(json!({"name": "库存面板"})),
+        ..Default::default()
+    };
+    let result = call(Operation::Find {
+        observation_id: observation["observation_id"].as_str().unwrap().into(),
+        locator: Box::new(locator),
+        expect: Expect::One,
+    });
+    assert_eq!(
+        result.error.unwrap()["code"],
+        "CONTROL.OBSERVATION_TRUNCATED"
+    );
 }
 
 #[test]
