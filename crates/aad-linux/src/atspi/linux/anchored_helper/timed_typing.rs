@@ -158,9 +158,16 @@ impl TimedTyping {
                 self.released = json!("unknown");
             }
             Some("stroke") => {
-                let index = frame["index"].as_u64().unwrap() as usize;
-                let down = frame["down_ms"].as_u64().unwrap();
-                let up = frame["up_ms"].as_u64().unwrap();
+                let index = frame["index"]
+                    .as_u64()
+                    .ok_or_else(|| protocol("invalid stroke index"))?
+                    as usize;
+                let down = frame["down_ms"]
+                    .as_u64()
+                    .ok_or_else(|| protocol("invalid stroke timestamp"))?;
+                let up = frame["up_ms"]
+                    .as_u64()
+                    .ok_or_else(|| protocol("invalid stroke timestamp"))?;
                 if index != self.measured.len()
                     || index >= self.plan.strokes.len()
                     || up < down
@@ -182,7 +189,9 @@ impl TimedTyping {
         if progress["released"] == true {
             self.released = json!(true);
         }
-        self.delivered = progress["delivered"].as_u64().unwrap_or(0);
+        if let Some(delivered) = progress["delivered"].as_u64() {
+            self.delivered = delivered;
+        }
         if complete {
             self.phase = "complete";
         }
@@ -197,9 +206,10 @@ impl TimedTyping {
             || self.measured.len() != self.plan.strokes.len()
             || self.released != true
         {
-            return Err(
-                protocol("helper omitted timed typing completion evidence").with_effect("unknown")
-            );
+            return Err(protocol("helper omitted timed typing completion evidence")
+                .with_effect("unknown")
+                .with_detail("input_progress", progress.clone())
+                .with_detail("dispatch_started", json!(self.delivered > 0)));
         }
         self.phase = "complete";
         Ok(())

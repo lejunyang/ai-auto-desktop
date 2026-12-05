@@ -104,7 +104,7 @@ fn human_typing_options_preserve_native_parameters_and_helper_prerequisites() {
             backend
                 .check_action_support(&snapshot, &action, false)
                 .unwrap();
-            backend
+            let result = backend
                 .act(
                     &snapshot,
                     &node,
@@ -112,6 +112,8 @@ fn human_typing_options_preserve_native_parameters_and_helper_prerequisites() {
                     &Context::new(Duration::from_secs(1), true),
                 )
                 .unwrap();
+            assert_eq!(result["input"]["input_progress"]["delivered"], 3);
+            assert_eq!(result["input_timing"]["schedule"], "timed_typing_v1");
             let mut calls = provider.calls.lock().unwrap();
             let (name, args) = calls.pop().unwrap();
             assert_eq!(name, "desktop.linux_atspi.type_text@1");
@@ -535,7 +537,19 @@ impl Provider for Fixture {
         &self.manifest
     }
     fn invoke(&self, action: &str, args: Value, _: Option<Duration>) -> Result<Value> {
-        self.calls.lock().unwrap().push((action.into(), args));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((action.into(), args.clone()));
+        if action.ends_with(".type_text@1")
+            && args["input_timing"].is_object()
+            && args["input_timing"].get("interval_ms").is_none()
+        {
+            return Ok(
+                json!({"ok":true,"input_timing":{"schedule":"timed_typing_v1","seed":args["input_timing"]["seed"]},
+                "backend_result":{"input":{"input_progress":{"unit":"codepoint","total":3,"delivered":3,"released":true}}}}),
+            );
+        }
         if action.contains("list_") {
             return Ok(match self.flavor {
                 Flavor::Windows => json!({"windows":[{"window_id":"hwnd:1","title":"test"}]}),
