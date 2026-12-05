@@ -360,10 +360,7 @@ pub fn bind_checkpoint(
                 .unwrap_or("Chromium discovery failed"),
         ));
     }
-    let resources: Vec<Value> = listed["resources"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let resources: Vec<Value> = listed["resources"].as_array().cloned().unwrap_or_default();
     let bound = select_bound_page(&resources, page_id)?;
     let resource_id = bound.resource_id.as_str();
     let observation = execute(
@@ -460,7 +457,10 @@ fn select_bound_page(resources: &[Value], page_id: &str) -> Result<BoundPage> {
         url: Some(page.clone()),
         ..Default::default()
     };
-    let found: Vec<&Value> = resources.iter().filter(|r| steps::matches(&app, r)).collect();
+    let found: Vec<&Value> = resources
+        .iter()
+        .filter(|r| steps::matches(&app, r))
+        .collect();
     let selected = steps::closest(&app, found);
     let resource_id = target["resource_id"].as_str().unwrap_or_default();
     match selected.as_slice() {
@@ -495,8 +495,7 @@ fn execute(session: &Session, operation: Operation, deadline: Instant) -> Result
         ));
     }
     let mut request = Request::new(Some(session.id().into()), operation);
-    request.timeout_ms = (remaining.as_millis() as u64)
-        .clamp(1, crate::MAX_TIMEOUT_MS);
+    request.timeout_ms = (remaining.as_millis() as u64).clamp(1, crate::MAX_TIMEOUT_MS);
     let response = session.execute(&request);
     match response.data {
         Some(data) => Ok(data),
@@ -886,7 +885,11 @@ mod tests {
 
     #[test]
     fn a_checkpoint_binds_the_one_page_replay_can_select_by_address() {
-        let resources = [resource("r1", "page-a", "https://example.test/checkout?step=2")];
+        let resources = [resource(
+            "r1",
+            "page-a",
+            "https://example.test/checkout?step=2",
+        )];
         let bound = select_bound_page(&resources, "page-a").unwrap();
         assert_eq!(bound.resource_id, "r1");
         assert_eq!(bound.page, "https://example.test/checkout");
@@ -932,7 +935,8 @@ mod tests {
     #[test]
     fn a_page_replay_cannot_access_does_not_bind() {
         let mut denied = resource("r1", "page-a", "https://example.test/checkout");
-        denied["metadata"]["access_error"] = json!({"code":"BROWSER.ACCESS_DENIED","message":"blocked"});
+        denied["metadata"]["access_error"] =
+            json!({"code":"BROWSER.ACCESS_DENIED","message":"blocked"});
         let failure = select_bound_page(&[denied], "page-a").unwrap_err();
         assert_eq!(failure.code, "BROWSER.ACCESS_DENIED");
         let mut unresponsive = resource("r2", "page-b", "https://example.test/checkout");

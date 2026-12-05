@@ -1825,7 +1825,11 @@ pub fn export_text(out: &Path, contents: &str) -> Result<()> {
                 action["within_ms"]
             ));
             if let Some(role) = locator["role"].as_str().filter(|role| !role.is_empty()) {
-                text.push_str(&format!("定位：role={}，name={}。\n", markdown(role), markdown(locator["name"].as_str().unwrap_or(""))));
+                text.push_str(&format!(
+                    "定位：role={}，name={}。\n",
+                    markdown(role),
+                    markdown(locator["name"].as_str().unwrap_or(""))
+                ));
             } else {
                 text.push_str(&format!(
                     "定位：name={}（未限定角色）。\n",
