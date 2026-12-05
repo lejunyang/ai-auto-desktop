@@ -527,3 +527,49 @@ fn a_blank_wait_name_is_rejected_before_connecting() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(!temp.path().join("commands.jsonl").exists());
 }
+
+#[test]
+fn a_bad_checkpoint_stops_steps_and_leaves_saved_products_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = vec![
+        baseline(),
+        click(1, "开始校验"),
+        step(
+            2,
+            "checkpoint",
+            json!({"schema":1,"mark_id":"m2","note":null,"locator":{"name":"校验完成"},
+                "within_ms":8000,"state":"bound","url":"about:blank"}),
+        ),
+        click(3, "继续"),
+    ];
+    write_recording(temp.path(), &rows, 4);
+    let recordings = tempfile::tempdir().unwrap();
+
+    let out = run(
+        temp.path(),
+        &[
+            "browser",
+            "record",
+            "steps",
+            "--out",
+            ".",
+            "--save",
+            "bad",
+            "--overwrite",
+        ],
+        Some(recordings.path()),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body = json(&out);
+    assert_eq!(body["error"]["code"], "RECORDING.CHECKPOINT_INVALID");
+    assert_eq!(body["error"]["checkpoints"][0]["source_row"], 2);
+    assert_eq!(
+        body["error"]["checkpoints"][0]["reason"],
+        "checkpoint page address cannot be replayed"
+    );
+    assert_eq!(
+        fs::read_dir(recordings.path()).unwrap().count(),
+        0,
+        "a refused conversion must not write a recording or workflow"
+    );
+}
