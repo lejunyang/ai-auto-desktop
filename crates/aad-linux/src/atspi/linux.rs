@@ -33,9 +33,11 @@ pub(super) mod gtk4_picker;
 pub(super) mod kde_picker;
 mod table;
 mod timed_click;
+mod timed_drag;
 mod wayland_input;
 use focus_discovery::FocusDiscovery;
 pub use timed_click::check_x11_timed_click_support;
+pub use timed_drag::check_x11_timed_drag_support;
 mod window_focus;
 use window_focus::{
     append_window_args, append_window_proof_args, AnchoredKeyboard, GEOMETRY_FEATURE,
@@ -1527,6 +1529,14 @@ impl AtspiBackend for LinuxBackend {
 
     fn timed_click(&self, request: super::TimedClickRequest<'_>) -> Result<Value, AutomationError> {
         self.run_timed_click(request)
+    }
+
+    fn check_timed_drag_support(&self, deadline: Instant) -> Result<(), AutomationError> {
+        self.timed_drag_helper(deadline).map(|_| ())
+    }
+
+    fn timed_drag(&self, request: super::TimedDragRequest<'_>) -> Result<Value, AutomationError> {
+        self.run_timed_drag(request)
     }
 
     fn pointer_gesture(

@@ -15,9 +15,12 @@ use std::time::{Duration, Instant};
 
 mod cross_resource;
 mod timed_click;
+mod timed_drag;
 pub use cross_resource::{DragBetweenEndpoint, DragBetweenRequest};
 #[doc(hidden)]
 pub use timed_click::{TimedClickOptions, TimedClickRequest, TimedClickValidation};
+#[doc(hidden)]
+pub use timed_drag::{TimedDragOptions, TimedDragRequest, TimedDragValidation};
 
 pub const PROVIDER_NAME: &str = "desktop.linux_atspi";
 pub const PROVIDER_VERSION: &str = "0.1.0";
@@ -389,6 +392,14 @@ pub trait AtspiBackend: Send + Sync {
     #[doc(hidden)]
     fn timed_click(&self, _request: TimedClickRequest<'_>) -> Result<Value, AutomationError> {
         Err(timed_click::unsupported())
+    }
+    #[doc(hidden)]
+    fn check_timed_drag_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+        Err(timed_drag::unsupported())
+    }
+    #[doc(hidden)]
+    fn timed_drag(&self, _request: TimedDragRequest<'_>) -> Result<Value, AutomationError> {
+        Err(timed_drag::unsupported())
     }
     fn pointer_click_in_window(
         &self,
@@ -1457,6 +1468,7 @@ impl AtspiProvider {
                 "modifiers",
                 "hold_ms",
                 "path",
+                "input_timing",
             ]),
             "key_chord" => allowed.extend(["keys", "hold_ms"]),
             _ => {}
@@ -1474,6 +1486,13 @@ impl AtspiProvider {
                     .transpose()?,
             ),
             _ => (None, None),
+        };
+        let drag_timing = if action == "drag" {
+            args.get("input_timing")
+                .map(TimedDragOptions::parse)
+                .transpose()?
+        } else {
+            None
         };
         let type_keys = if action == "type_text" {
             match args.get("mode") {
@@ -1510,6 +1529,19 @@ impl AtspiProvider {
                 ));
             }
             self.backend.check_timed_click_support(deadline)?;
+        }
+        if drag_timing.is_some() {
+            if !path.is_empty() {
+                return Err(invalid("input_timing cannot be combined with drag.path"));
+            }
+            if !matches!(
+                args.get("button").and_then(Value::as_str),
+                None | Some("left")
+            ) || !modifiers.is_empty()
+            {
+                return Err(invalid("input_timing requires an unmodified left drag"));
+            }
+            self.backend.check_timed_drag_support(deadline)?;
         }
         if hold_ms.is_some()
             && gesture.is_some_and(|gesture| !matches!(gesture, Gesture::Click { count: 1, .. }))
@@ -1601,6 +1633,7 @@ impl AtspiProvider {
         // The destination of a drag is re-verified exactly like the source.
         let mut qt_drop = None;
         let mut destination_window = None;
+        let mut destination_id = None;
         let destination = if action == "drag" {
             let mut to_args = Map::new();
             to_args.insert(
@@ -1618,6 +1651,7 @@ impl AtspiProvider {
                 Self::revalidate_target(&to_args, observed, &fresh, deadline)?;
             revalidate_x11_window(observed, &observed_to_id, &fresh, &to_id)?;
             destination_window = input_window(&fresh, &to_id);
+            destination_id = Some(to_id.clone());
             if node["provenance"]["wayland_input_window"].is_string() {
                 if !path.is_empty() || hold_ms.is_some() {
                     return Err(driver_error(
@@ -1763,9 +1797,9 @@ impl AtspiProvider {
             }
         };
         let result = (|| {
-            // Timed clicks report the helper's actual dispatch boundary.
+            // Timed actions report the helper's actual dispatch boundary.
             // Their planning and deadline checks can still refuse all input.
-            dispatched = timing.is_none();
+            dispatched = timing.is_none() && drag_timing.is_none();
             match action {
                 "focus" => self.backend.focus(&native, window.as_ref(), deadline),
                 "invoke" => match node["provenance"]["native_invoke_name"].as_str() {
@@ -1872,6 +1906,26 @@ impl AtspiProvider {
                             return Err(invalid("drag.button must be left, middle or right"));
                         }
                     };
+                    if let Some(timing) = drag_timing {
+                        let destination_id = destination_id
+                            .clone()
+                            .ok_or_else(|| stale("missing drag destination"))?;
+                        return self.dispatch_timed_drag(timed_drag::ObservedDrag {
+                            args,
+                            fresh: &fresh,
+                            id: &fresh_id,
+                            node: &node,
+                            target: &native,
+                            window: window.as_ref(),
+                            destination_window: destination_window.as_ref(),
+                            destination_id: &destination_id,
+                            source: pointer.expect("drag source"),
+                            destination: destination.expect("drag destination"),
+                            hold_ms,
+                            timing,
+                            deadline,
+                        });
+                    }
                     if let Some((points, validate)) = path_plan {
                         return self.backend.drag_path(
                             DragPathRequest {
@@ -3887,7 +3941,9 @@ pub(crate) use linux::gtk4_picker::Gtk4Picker;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::kde_picker::KdeDialog;
 #[cfg(target_os = "linux")]
-pub use linux::{check_x11_timed_click_support, require_x11_keyboard_features};
+pub use linux::{
+    check_x11_timed_click_support, check_x11_timed_drag_support, require_x11_keyboard_features,
+};
 
 #[cfg(test)]
 mod tests {

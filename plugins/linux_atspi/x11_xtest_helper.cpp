@@ -3412,6 +3412,8 @@ int RunGlobalKey(int argc, char **argv) {
 
 #include "x11_timed_click.hpp"
 
+#include "x11_timed_drag.hpp"
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -3427,7 +3429,7 @@ int main(int argc, char **argv) {
             return kExitInvalid;
         }
         // This protocol handshake does not open a display or touch input state.
-        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1"]})"
+        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1","timed-drag-v1"]})"
                   << std::endl;
         return 0;
     }
@@ -3437,16 +3439,17 @@ int main(int argc, char **argv) {
     std::vector<char *> filtered_destination;
     std::string_view anchor_token;
     const bool timed_click = command == "timed-click" || command == "timed-click-origin";
+    const bool timed_drag = command == "timed-drag";
     if ((command != "window-info" && command != "window-action" &&
          !ExtractWindowBinding(&argc, &argv, &filtered, &binding, "--", &anchor_token)) ||
         (!anchor_token.empty() &&
-         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click))) ||
+         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click && !timed_drag))) ||
         (binding.has_value() && command != "focus-info" && (binding->id == None || binding->request_proof))) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
     if (binding.has_value() && command != "focus-info" && command != "type-text" &&
-        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click) {
+        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click && !timed_drag) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
@@ -3475,6 +3478,7 @@ int main(int argc, char **argv) {
     }
     InputCancellation cancellation;
     if (timed_click) return TimedClickCommand(command, argc, argv, binding, anchor_token);
+    if (timed_drag) return TimedDragCommand(argc, argv, binding, anchor_token);
     std::optional<std::uint64_t> expected_pid;
     std::optional<std::uint64_t> deadline_ns;
     std::optional<int> click_x;
