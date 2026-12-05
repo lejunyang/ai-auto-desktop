@@ -221,6 +221,15 @@ pub struct ScrollArgs {
     notches: Option<u8>,
     #[command(flatten)]
     at: Position,
+    /// Use individually revalidated, timed wheel detents on X11.
+    #[arg(long)]
+    human: bool,
+    /// Scale wheel intervals from 0.5 to 2 (default 1).
+    #[arg(long, requires = "human")]
+    speed: Option<f64>,
+    /// Reproduce the wheel timing plan with a 32-bit seed.
+    #[arg(long, requires = "human")]
+    seed: Option<u32>,
 }
 
 #[derive(Args)]
@@ -732,10 +741,10 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         DoCommand::Focus(pick) => (pick, json!({"type": "focus"}), None),
         DoCommand::Invoke(pick) => (pick, json!({"type": "invoke"}), None),
         DoCommand::Click(args) => {
-            if args
-                .speed
-                .is_some_and(|speed| !(0.5..=2.0).contains(&speed))
-            {
+            if args.speed.is_some_and(|speed| {
+                !(aad_control::InputTiming::MIN_SPEED..=aad_control::InputTiming::MAX_SPEED)
+                    .contains(&speed)
+            }) {
                 return Err(usage("speed must be in 0.5..2"));
             }
             let timing = args.human.then_some(aad_control::ClickTiming {
@@ -769,11 +778,24 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
                 .collect();
             (&args.pick, json!({"type": "key", "keys": keys}), None)
         }
-        DoCommand::Scroll(args) => (
-            &args.pick,
-            json!({"type": "scroll", "direction": args.direction, "notches": args.notches, "fraction": args.at.fraction()}),
-            None,
-        ),
+        DoCommand::Scroll(args) => {
+            if args.speed.is_some_and(|speed| {
+                !(aad_control::InputTiming::MIN_SPEED..=aad_control::InputTiming::MAX_SPEED)
+                    .contains(&speed)
+            }) {
+                return Err(usage("speed must be in 0.5..2"));
+            }
+            let timing = args.human.then_some(aad_control::InputTiming {
+                seed: args.seed,
+                speed: args.speed,
+            });
+            (
+                &args.pick,
+                json!({"type": "scroll", "direction": args.direction, "notches": args.notches,
+                    "fraction": args.at.fraction(), "input_timing": timing}),
+                None,
+            )
+        }
         DoCommand::Hover(args) => (
             &args.pick,
             json!({"type": "hover", "ms": args.ms, "fraction": args.at.fraction()}),
@@ -1072,6 +1094,71 @@ mod tests {
         ])
         .unwrap();
         assert!(plan(&bad).is_err());
+    }
+
+    #[test]
+    fn timed_scroll_flags_preserve_semantics_and_reject_bad_speed() {
+        let command = parse(&[
+            "scroll",
+            "Fixture",
+            "--name",
+            "Target",
+            "--direction",
+            "left",
+            "--notches",
+            "5",
+            "--fx",
+            "0.25",
+            "--fy",
+            "0.5",
+            "--human",
+            "--seed",
+            "4294967295",
+            "--speed",
+            "2",
+        ])
+        .unwrap();
+        let action = plan(&command).unwrap().1;
+        assert_eq!(action["input_timing"], json!({"seed":u32::MAX,"speed":2.0}));
+        assert_eq!(action["direction"], "left");
+        assert_eq!(action["notches"], 5);
+        assert_eq!(action["fraction"], json!({"fx":0.25,"fy":0.5}));
+        let ordinary = parse(&[
+            "scroll",
+            "Fixture",
+            "--name",
+            "Target",
+            "--direction",
+            "down",
+        ])
+        .unwrap();
+        assert!(plan(&ordinary).unwrap().1.get("input_timing").is_none());
+        for speed in ["NaN", "inf", "0.49", "2.01"] {
+            let command = parse(&[
+                "scroll",
+                "Fixture",
+                "--name",
+                "Target",
+                "--direction",
+                "down",
+                "--human",
+                "--speed",
+                speed,
+            ])
+            .unwrap();
+            assert!(plan(&command).is_err());
+        }
+        assert!(parse(&["scroll", "Fixture", "--direction", "down", "--seed", "1"]).is_err());
+        assert!(parse(&[
+            "scroll",
+            "Fixture",
+            "--direction",
+            "down",
+            "--human",
+            "--seed",
+            "4294967296"
+        ])
+        .is_err());
     }
 
     #[test]

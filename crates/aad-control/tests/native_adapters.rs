@@ -664,6 +664,7 @@ fn windows_gestures_views_and_rich_locators_route_to_the_driver() {
         direction: Direction::Down,
         notches: Some(5),
         fraction: None,
+        input_timing: None,
     };
     backend.act(&snapshot, &node, &scroll, &context()).unwrap();
     assert_eq!(last().1["scroll"], json!({"direction":"down","notches":5}));

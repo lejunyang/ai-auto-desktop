@@ -33,9 +33,11 @@ pub(super) mod gtk4_picker;
 pub(super) mod kde_picker;
 mod table;
 mod timed_click;
+mod timed_scroll;
 mod wayland_input;
 use focus_discovery::FocusDiscovery;
 pub use timed_click::check_x11_timed_click_support;
+pub use timed_scroll::check_x11_timed_scroll_support;
 mod window_focus;
 use window_focus::{
     append_window_args, append_window_proof_args, AnchoredKeyboard, GEOMETRY_FEATURE,
@@ -1509,6 +1511,17 @@ impl AtspiBackend for LinuxBackend {
         self.run_timed_click(request)
     }
 
+    fn check_timed_scroll_support(&self, deadline: Instant) -> Result<(), AutomationError> {
+        self.timed_scroll_helper(deadline).map(|_| ())
+    }
+
+    fn timed_scroll(
+        &self,
+        request: super::TimedScrollRequest<'_>,
+    ) -> Result<Value, AutomationError> {
+        self.run_timed_scroll(request)
+    }
+
     fn pointer_gesture(
         &self,
         target: &NativeRef,
@@ -2690,7 +2703,7 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
     let released = progress["released"].as_bool()?;
     if !matches!(
         unit,
-        "codepoint" | "key" | "chord" | "paste" | "button" | "pointer_event"
+        "codepoint" | "key" | "chord" | "paste" | "button" | "pointer_event" | "wheel_detent"
     ) || delivered > total
         || proven_window > u64::from(u32::MAX)
     {
@@ -2698,6 +2711,34 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
     }
     let mut result = json!({"unit": unit, "delivered": delivered, "total": total,
                 "proven_window": proven_window, "released": released});
+    if unit == "wheel_detent" {
+        let moved = progress["pointer_moved"].as_bool()?;
+        let attempted = progress["attempted"].as_u64()?;
+        let dispatched = progress["dispatch_ms"].as_array()?;
+        let checks = progress["check_ms"].as_array()?;
+        if !(1..=30).contains(&total)
+            || attempted > total
+            || attempted < delivered
+            || attempted - delivered > 1
+            || (attempted > 0 && !moved)
+            || dispatched.len() as u64 != delivered
+            || checks.len() as u64 > total
+            || (checks.len() as u64) < attempted
+            || dispatched
+                .iter()
+                .chain(checks)
+                .any(|ms| ms.as_u64().is_none_or(|ms| ms > 7000))
+            || dispatched
+                .windows(2)
+                .any(|pair| pair[0].as_u64() > pair[1].as_u64())
+        {
+            return None;
+        }
+        result["pointer_moved"] = json!(moved);
+        result["attempted"] = json!(attempted);
+        result["dispatch_ms"] = json!(dispatched);
+        result["check_ms"] = json!(checks);
+    }
     if unit == "pointer_event" {
         let moves = progress["moves"].as_u64()?;
         let press_check_ms = progress["press_check_ms"].as_u64()?;
@@ -4148,6 +4189,56 @@ mod capture_tests {
                 redacted.details,
                 Map::from_iter([("redacted".into(), json!(true))])
             );
+        }
+    }
+
+    #[test]
+    fn scroll_receipts_bound_partial_detents_and_dispatch_times() {
+        let progress = json!({"event":"input_progress","unit":"wheel_detent","total":3,
+            "delivered":1,"attempted":1,"proven_window":42,"released":true,"pointer_moved":true,
+            "dispatch_ms":[9],"check_ms":[8],"point":{"x":10,"y":20}});
+        let safe = parse_helper_progress(&progress).unwrap();
+        assert!(safe.get("point").is_none());
+        for (field, value) in [
+            ("total", json!(31)),
+            ("attempted", json!(3)),
+            ("pointer_moved", json!(false)),
+            ("dispatch_ms", json!([7001])),
+            ("check_ms", json!([])),
+            ("dispatch_ms", json!([1, 2])),
+        ] {
+            let mut bad = progress.clone();
+            bad[field] = value;
+            assert!(parse_helper_progress(&bad).is_none(), "{bad}");
+        }
+        for (moved, delivered, exit) in [(false, 0, 73), (true, 0, 70), (true, 1, 70)] {
+            let mut frame = progress.clone();
+            frame["pointer_moved"] = json!(moved);
+            frame["delivered"] = json!(delivered);
+            frame["attempted"] = json!(delivered);
+            frame["dispatch_ms"] = if delivered == 0 {
+                json!([])
+            } else {
+                json!([9])
+            };
+            let stdout = format!(
+                "{frame}\n{}\n",
+                json!({"ok":false,"code":"target_point_mismatch","dispatch_started":moved})
+            );
+            let error = parse_input_helper(
+                HelperOutput {
+                    status: ExitStatus::from_raw(exit << 8),
+                    stdout: stdout.into_bytes(),
+                    stderr: vec![],
+                },
+                "timed_scroll",
+                3,
+                42,
+            )
+            .unwrap_err();
+            assert_eq!(error.effect, if moved { "unknown" } else { "not_applied" });
+            assert_eq!(error.details["input_progress"]["delivered"], delivered);
+            assert_eq!(error.details["input_progress"]["pointer_moved"], moved);
         }
     }
 

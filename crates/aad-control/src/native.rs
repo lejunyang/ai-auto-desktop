@@ -360,10 +360,14 @@ impl Backend for NativeBackend {
         cross_resource: bool,
     ) -> Result<()> {
         let helper = &snapshot["metadata"]["input_helper"];
-        if action.has_click_timing() {
+        if action.has_input_timing() {
             #[cfg(target_os = "linux")]
             if matches!(self.flavor, Flavor::Linux) {
-                return aad_linux::atspi::check_x11_timed_click_support(helper);
+                return if matches!(action, Action::Scroll { .. }) {
+                    aad_linux::atspi::check_x11_timed_scroll_support(helper)
+                } else {
+                    aad_linux::atspi::check_x11_timed_click_support(helper)
+                };
             }
             return Err(crate::click_timing_unsupported());
         }
@@ -811,6 +815,7 @@ impl Backend for NativeBackend {
                 direction,
                 notches,
                 fraction: at,
+                input_timing,
             } => {
                 let mut scroll = json!({"direction": direction});
                 if let Some(notches) = notches {
@@ -818,6 +823,7 @@ impl Backend for NativeBackend {
                 }
                 set("scroll", scroll);
                 set("fraction", fraction(at));
+                set("input_timing", json!(input_timing));
             }
             Action::Hover { ms, fraction: at } => {
                 set("hover_ms", json!(ms.unwrap_or(500)));
@@ -874,7 +880,7 @@ impl Backend for NativeBackend {
             _ => {}
         }
         let mut result = self.invoke_controlled(native, args, context)?;
-        if action.has_click_timing() {
+        if action.has_input_timing() {
             return Ok(result["backend_result"].take());
         }
         Ok(result)
