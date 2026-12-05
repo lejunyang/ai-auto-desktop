@@ -407,7 +407,7 @@ input attempt, invalidates earlier targets.",
             "Find exactly one node in an existing observation and return its target. \
 Several matches fail with the candidates listed so the locator can be narrowed; never \
 the first one. To ask whether something has gone away, pass expect: optional and read \
-`found`.",
+`found`. On Linux AT-SPI, locator.within names the unique container the target sits in.",
             json!({
                 "observation_id": {"type": "string"},
                 "locator": locator_schema(),
@@ -709,7 +709,7 @@ pub fn prepare(name: &str, arguments: &Value, endpoint: &dyn Endpoint) -> Result
 }
 
 /// The recovery that actually works for a failure, by error code.
-fn hint(code: &str) -> Option<&'static str> {
+fn hint(code: &str, details: &Value) -> Option<&'static str> {
     Some(match code {
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {
             "The interface changed since it was observed, or a newer observation or an \
@@ -728,11 +728,32 @@ the node_id of the right candidate."
         }
         // Browser and AX share CONTROL.AMBIGUOUS. With no provider context,
         // the portable locator fields are the recovery that works for both.
-        code if aad_control::is_ambiguous(code) => {
-            "The locator matched several elements, listed in details.candidates. Use exact \
+        // A Linux AT-SPI reply also names the failing layer, so it can point
+        // at `within` with the candidate's nearest named ancestor.
+        code if aad_control::is_ambiguous(code) => match details["layer"].as_str() {
+            // The leaf repeated inside the container the caller already named.
+            Some("target") if !details["within"].is_null() => {
+                "The named container still holds several matching elements. Use exact \
+role/name fields, or pass the wanted candidate's node_id in the locator with the \
+observation that supplied it."
+            }
+            Some("target") => {
+                "The locator matched several elements, listed in details.candidates with \
+their nearest named ancestor. Pass locator.within {\"name\": <ancestor.name>, \
+\"role\": <ancestor.role>} to keep the search inside that container, or pick the \
+wanted candidate's node_id from the same observation."
+            }
+            Some("container") => {
+                "The container named by within matched several elements. Add within.role \
+or choose a more specific container name, or pick the wanted candidate's node_id from \
+the same observation."
+            }
+            _ => {
+                "The locator matched several elements, listed in details.candidates. Use exact \
 role/name fields to distinguish them, or pass the wanted candidate's node_id in the locator. \
 Use node_id only with the observation that supplied the candidates."
-        }
+            }
+        },
         "CONTROL.NOT_FOUND" | "DRIVER.NOT_FOUND" => {
             "No element matched. Read an outline with control_observe to see what is \
 present, or observe again if it may still be appearing. To ask whether something is \
@@ -748,7 +769,8 @@ max_nodes (up to 2000) or observe a smaller window."
         }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
             "This provider does not evaluate one of the locator's fields (the message names \
-it). Drop it, narrow with the fields it does take, or take the node_id from an outline."
+it). Linux AT-SPI accepts role, name and within. Drop the other fields, narrow with the \
+ones it takes, or take the node_id from an outline."
         }
         "CONTROL.VIEW_UNSUPPORTED" => {
             "Regions are computed for Windows windows and browser pages, and the text view for \
@@ -935,7 +957,7 @@ and observe the field's current value before continuing with fill or type_text."
         {
             Some("Use fill or type_text to enter the text without replacing the clipboard.".into())
         }
-        (_, code) => code.and_then(hint).map(str::to_owned),
+        (_, code) => code.and_then(|code| hint(code, details)).map(str::to_owned),
     };
     if let Some(guidance) = guidance {
         value["error"]["hint"] = json!(guidance);
@@ -1352,6 +1374,29 @@ mod tests {
         assert!(payload(failure_response("CONTROL.SOMETHING_ELSE"))["error"]
             .get("hint")
             .is_none());
+    }
+
+    #[test]
+    fn ambiguous_hint_uses_the_failing_layer() {
+        let with_details = |details: Value| {
+            let mut response = failure_response("DRIVER.AMBIGUOUS");
+            response.error.as_mut().unwrap()["details"] = details;
+            payload(response)
+        };
+        // A leaf repeated across the scope: point at within with the ancestor.
+        let scope = with_details(json!({"layer": "target"}));
+        let hint = scope["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("within"), "{hint}");
+        assert!(hint.contains("ancestor"), "{hint}");
+        // The leaf still repeated inside a named container: role/name or node_id.
+        let inside = with_details(json!({"layer": "target", "within": {"name": "Stock panel"}}));
+        let hint = inside["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("role/name"), "{hint}");
+        assert!(!hint.contains("ancestor"), "{hint}");
+        // The container itself repeated: within.role.
+        let container = with_details(json!({"layer": "container"}));
+        let hint = container["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("within.role"), "{hint}");
     }
 
     #[test]

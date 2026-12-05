@@ -67,10 +67,18 @@ enum Command {
     /// Capture a window's full element tree.
     Snapshot(desk::ResourceArgs),
     /// Find the single element matching a locator.
+    ///
+    /// On Linux AT-SPI, `--in` and `--in-role` narrow the search to the unique
+    /// container of that name, for example:
+    /// `aad find <resource> --role push_button --name 'Details' --in 'Stock panel' --in-role panel`.
     Find(desk::FindArgs),
     /// Write a PNG screenshot of one observed element.
     ///
     /// Compare `digest` between captures to tell whether what it shows changed.
+    ///
+    /// On Linux AT-SPI, `--in` and `--in-role` pick a unique named container,
+    /// for example:
+    /// `aad capture <resource> --role push_button --name 'Details' --in 'Stock panel' --in-role panel --out shot.png`.
     ///
     /// Browser page capture is available when the browser provider supports it.
     /// Desktop window capture is available on Windows, Linux X11, and macOS.

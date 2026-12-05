@@ -106,12 +106,14 @@ pub struct LocatorArgs {
     /// Ignore anything further than this many pixels from `--near`.
     #[arg(long, requires = "near")]
     within: Option<i32>,
-    /// Search only inside the container with this name (Windows).
+    /// Search only inside the container with this name (Windows; Linux AT-SPI).
     ///
-    /// Deliberately not `--within`, which is already a distance from `--near`.
+    /// On Linux AT-SPI the name matches exactly and the container must be the
+    /// only one in scope. Deliberately not `--within`, which is already a
+    /// distance from `--near`.
     #[arg(long = "in", value_name = "NAME")]
     inside: Option<String>,
-    /// Narrow `--in` to a container of this role.
+    /// Narrow `--in` to a container of this role (Windows; Linux AT-SPI exact).
     #[arg(long = "in-role", requires = "inside", value_name = "ROLE")]
     inside_role: Option<String>,
     /// The whole locator as JSON, for shapes the flags cannot express.
@@ -448,13 +450,37 @@ that tells them apart."
         // CONTROL.AMBIGUOUS is shared by browser and portable native find
         // (including AX). Each CLI command observes anew, so a node_id from
         // this command cannot safely select a candidate in the next command.
-        code if aad_control::is_ambiguous(code) => {
-            "Several elements matched; details.candidates lists them. Use --role and --name \
+        // A Linux AT-SPI reply also names the failing layer, so the hint can
+        // point at a copyable container filter instead.
+        code if aad_control::is_ambiguous(code) => match details["layer"].as_str() {
+            // The leaf repeated inside the container the caller already named.
+            Some("target") if !details["within"].is_null() => {
+                "The named container still holds several matching elements. Tighten --role \
+and --name, or use a persistent `aad control serve` session: observe there, then select \
+a candidate using node_id and observation_id from that same observation."
+            }
+            // The leaf repeated across the scope; each candidate carries its
+            // nearest named ancestor, so the caller can copy that as --in.
+            Some("target") => {
+                "Several elements matched; details.candidates lists them with their nearest \
+named ancestor. Copy that container into --in '<ancestor.name>' (add --in-role \
+<ancestor.role> when container names repeat), or use a persistent `aad control serve` \
+session and select by node_id from the same observation."
+            }
+            // The container filter itself matched several elements.
+            Some("container") => {
+                "The container name matched several elements. Add --in-role <role> to --in, \
+or choose a more specific container name; if containers still repeat, use a persistent \
+`aad control serve` session and select by node_id."
+            }
+            _ => {
+                "Several elements matched; details.candidates lists them. Use --role and --name \
 for an exact match. If those fields cannot distinguish the candidates, use a persistent \
 `aad control serve` or MCP session: observe there, then select a candidate using node_id \
 and observation_id from that same observation. Do not reuse node_id across CLI commands; \
 each command takes a new observation."
-        }
+            }
+        },
         "CONTROL.NOT_FOUND" | "DRIVER.NOT_FOUND" => {
             "Nothing matched. `aad describe` shows what is there; `aad find --optional` asks \
 whether something is gone."
@@ -466,7 +492,8 @@ whether something is gone."
             "The window has more elements than were captured. Raise --max-nodes (up to 2000)."
         }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
-            "This platform matches --role and --name exactly; drop the other flags."
+            "This platform matches --role and --name exactly; Linux AT-SPI also accepts \
+--in and --in-role. Drop the other extended flags."
         }
         "CONTROL.VIEW_UNSUPPORTED" => {
             "Regions are computed for Windows windows only; use `aad describe` without --region."
@@ -1274,6 +1301,34 @@ mod tests {
             .unwrap()
             .contains("aad apps"));
         assert!(hint("CONTROL.SOMETHING_ELSE", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn ambiguous_hint_points_at_a_container_filter_by_layer() {
+        // A leaf repeated across the scope: candidates carry their ancestor,
+        // so the hint names a copyable --in/--in-role filter.
+        let scope = json!({"layer": "target"});
+        let recovery = hint("DRIVER.AMBIGUOUS", &scope).unwrap();
+        assert!(recovery.contains("--in '<ancestor.name>'"), "{recovery}");
+        assert!(recovery.contains("--in-role"), "{recovery}");
+
+        // The leaf still repeated inside a named container: point at role/name
+        // or a persistent session instead of the same --in again.
+        let inside = json!({"layer": "target", "within": {"name": "Stock panel"}});
+        let recovery = hint("DRIVER.AMBIGUOUS", &inside).unwrap();
+        assert!(recovery.contains("--role"), "{recovery}");
+        assert!(recovery.contains("aad control serve"), "{recovery}");
+        assert!(!recovery.contains("--in '<ancestor.name>'"), "{recovery}");
+
+        // The container itself repeated: suggest --in-role.
+        let container = json!({"layer": "container"});
+        let recovery = hint("DRIVER.AMBIGUOUS", &container).unwrap();
+        assert!(recovery.contains("--in-role"), "{recovery}");
+
+        // A reply with no layer keeps the original text.
+        let recovery = hint("DRIVER.AMBIGUOUS", &Value::Null).unwrap();
+        assert!(recovery.contains("Do not reuse node_id across CLI commands"));
+        assert!(!recovery.contains("--in '<ancestor.name>'"));
     }
 
     #[test]
