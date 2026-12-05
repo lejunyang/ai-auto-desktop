@@ -424,7 +424,16 @@ impl Backend for NativeBackend {
                 ..
             }
         ) {
-            return aad_linux::atspi::require_x11_timed_typing_features(has_feature);
+            return aad_linux::atspi::require_x11_timed_typing_features(
+                matches!(
+                    action.input_timing(),
+                    Some(crate::InputTiming::Timed {
+                        typo_correction: Some(true),
+                        ..
+                    })
+                ),
+                has_feature,
+            );
         }
         if helper["ready"] != true {
             return Ok(());

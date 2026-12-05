@@ -209,7 +209,7 @@ pub struct TextArgs {
     /// Reproduce the timing schedule with this unsigned 32-bit seed.
     #[arg(long, requires = "human")]
     seed: Option<u32>,
-    /// Allow one corrected typo in a provable single-line field with --mode keys and ASCII text.
+    /// Allow an occasional corrected typo (5%) in a provable single-line field with --mode keys and ASCII text.
     #[arg(long, requires = "human")]
     typo_correction: bool,
 }

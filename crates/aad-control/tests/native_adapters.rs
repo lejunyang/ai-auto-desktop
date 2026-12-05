@@ -99,8 +99,24 @@ fn human_typing_options_preserve_native_parameters_and_helper_prerequisites() {
             snapshot["metadata"]["input_helper"] = json!({"ready":true,"features":[
                 "timed-typing-v1","anchored-type-text","focus-info","window-focus",
                 "atomic-key-dispatch","window-geometry-proof-v1","text-event-barrier",
-                "text-confirmation-ack-v1","cooperative-cancel"
+                "text-confirmation-ack-v1","cooperative-cancel","timed-typing-correction-v1"
             ]});
+            if options["typo_correction"] == true {
+                let full = snapshot.clone();
+                snapshot["metadata"]["input_helper"]["features"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|feature| feature != "timed-typing-correction-v1");
+                let refused = backend
+                    .check_action_support(&snapshot, &action, false)
+                    .unwrap_err();
+                assert_eq!(
+                    refused.details["required_feature"],
+                    "timed-typing-correction-v1"
+                );
+                assert!(provider.calls.lock().unwrap().is_empty());
+                snapshot = full;
+            }
             backend
                 .check_action_support(&snapshot, &action, false)
                 .unwrap();

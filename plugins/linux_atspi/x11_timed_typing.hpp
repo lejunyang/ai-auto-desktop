@@ -3,6 +3,7 @@ struct TimedTypingPlan {
     struct Stroke { unsigned down, hold, role; std::uint32_t cp; };
     unsigned version = 0;
     std::uint32_t seed = 0;
+    std::optional<std::size_t> typo;
     std::vector<Stroke> strokes;
 
     static std::optional<TimedTypingPlan> Parse(const std::string &body,
@@ -11,12 +12,12 @@ struct TimedTypingPlan {
         TimedTypingPlan plan;
         unsigned count = 0;
         if (!(input >> plan.version >> plan.seed >> count) || plan.version != 2 ||
-            text.empty() || count != text.size() || count > kMaxInputBytes) return std::nullopt;
+            text.empty() || (count != text.size() && count != text.size()+2) || count > kMaxInputBytes) return std::nullopt;
         unsigned previous = 0;
         for (unsigned i = 0; i < count; ++i) {
             Stroke stroke{};
             if (!(input >> stroke.down >> stroke.hold >> stroke.role >> stroke.cp) ||
-                stroke.cp != text[i] || stroke.role != 0 || stroke.hold < 47 || stroke.hold > 300 ||
+                stroke.role > 3 || stroke.hold < 47 || stroke.hold > 300 ||
                 (i == 0 ? stroke.down != 0 : stroke.down <= previous) ||
                 stroke.down > 30000 - stroke.hold) return std::nullopt;
             plan.strokes.push_back(stroke);
@@ -24,6 +25,22 @@ struct TimedTypingPlan {
         }
         std::string extra;
         if (input >> extra) return std::nullopt;
+        std::size_t character = 0;
+        for (std::size_t i = 0; i < plan.strokes.size(); ++i) {
+            const auto &stroke = plan.strokes[i];
+            if (character >= text.size()) return std::nullopt;
+            if (stroke.role == 0) {
+                if (stroke.cp != text[character++]) return std::nullopt;
+            } else if (stroke.role == 1) {
+                if (plan.typo || i+2 >= plan.strokes.size() || stroke.cp == text[character] ||
+                    !((stroke.cp >= 'a' && stroke.cp <= 'z') || (stroke.cp >= 'A' && stroke.cp <= 'Z')) ||
+                    plan.strokes[i+1].role != 2 || plan.strokes[i+1].cp != 8 ||
+                    plan.strokes[i+2].role != 3 || plan.strokes[i+2].cp != text[character++]) return std::nullopt;
+                plan.typo = i;
+                i += 2;
+            } else return std::nullopt;
+        }
+        if (character != text.size()) return std::nullopt;
         return plan;
     }
 };
@@ -49,6 +66,7 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
     progress.proven_window = window.id;
     bool dispatched = false;
     KeyCode held = 0, held_shift = 0;
+    std::optional<KeyCode> repeat_disabled;
     unsigned long events = 0;
     XkbStateRec initial{};
     PhysicalMap initial_map(display);
@@ -57,6 +75,17 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
     std::vector<std::vector<KeySym>> original;
     int per_code = 0;
     bool mapping_changed = false;
+    auto restore_repeat = [&] {
+        if (!repeat_disabled) return true;
+        XKeyboardControl controls{};
+        controls.key = *repeat_disabled;
+        controls.auto_repeat_mode = AutoRepeatModeOn;
+        XChangeKeyboardControl(display, KBKey | KBAutoRepeatMode, &controls);
+        XSync(display, False);
+        if (g_x_error) return false;
+        repeat_disabled.reset();
+        return true;
+    };
     auto restore = [&] {
         if (!mapping_changed) return true;
         g_x_error = false;
@@ -70,10 +99,11 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
         if (held) {
             (void) AtomicBurst(display, []() -> std::string_view { return {}; }, [&] {
                 ReleaseKeystroke(display, held, held_shift);
-                return true;
+                return restore_repeat();
             }, [] {});
             held = held_shift = 0;
         }
+        if (!restore_repeat()) problem = "keyboard_restore_failed";
         if (!restore()) problem = "keyboard_restore_failed";
         progress.Emit(display);
         XCloseDisplay(display);
@@ -92,6 +122,11 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
     KeyCode shift = 0;
     for (int code = initial_map.value->min_key_code; code <= initial_map.value->max_key_code; ++code) {
         if (PhysicalShift(initial_map.value, static_cast<KeyCode>(code))) {
+            unsigned consumed = 0;
+            KeySym symbol = NoSymbol;
+            if (!XkbTranslateKeyCode(initial_map.value, static_cast<KeyCode>(code),
+                XkbBuildCoreState(initial.locked_mods,initial.group),&consumed,&symbol)
+                || (symbol != XK_Shift_L && symbol != XK_Shift_R)) continue;
             shift = static_cast<KeyCode>(code);
             break;
         }
@@ -151,6 +186,12 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
         if (g_x_error) return finish("keyboard_map_failed");
         if (mapping_changed) usleep(50'000);
     }
+    PhysicalMap prepared_map(display);
+    for (const auto &stroke : mapped) {
+        if ((stroke.shift && !shift) || !PhysicalSymbol(prepared_map.value, stroke.code, initial.group,
+            initial.locked_mods | (stroke.shift ? ShiftMask : 0), stroke.symbol))
+            return finish("unsupported_keyboard_mapping");
+    }
     const auto barrier = KeyboardEventBarrier::Open(display, window.id);
     if (!barrier) return finish("text_event_barrier_unavailable");
     auto live = [&](const PhysicalStroke &stroke, bool pressed) -> std::string_view {
@@ -188,12 +229,29 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
         if (const auto problem = wait(TypingDue(start, previous, plan, i), stroke, false); !problem.empty())
             return finish(problem);
         // Recheck the exact accessibility element after the interval wait.
+        char decision = 'g';
+        const bool correction = plan.strokes[i].role == 1 || plan.strokes[i].role == 2;
         if (const auto problem = ValidateSegment(token, i, deadline, [&] { return live(stroke, false); },
-                                                 1, true, i == 0 ? &confirmation : nullptr); !problem.empty())
+                                                 1, true, i == 0 ? &confirmation : nullptr,
+                                                 correction ? &decision : nullptr); !problem.empty())
             return finish(problem);
+        if (decision == 'x') return finish("caret_proof_failed");
         const auto problem = AtomicBurst(display, [&] { return live(stroke, false); }, [&] {
             held = stroke.code;
             held_shift = stroke.shift ? shift : 0;
+            // A long hold must still deliver one character or one BackSpace.
+            // Disable only the owned key's repeat, preserving its original bit.
+            XKeyboardState keyboard{};
+            if (!XGetKeyboardControl(display, &keyboard)) return false;
+            if (KeyIsDown(keyboard.auto_repeats, held)) {
+                repeat_disabled = held;
+                XKeyboardControl controls{};
+                controls.key = held;
+                controls.auto_repeat_mode = AutoRepeatModeOff;
+                XChangeKeyboardControl(display, KBKey | KBAutoRepeatMode, &controls);
+                XSync(display, False);
+                if (g_x_error) return false;
+            }
             progress.RecordKey(held, binding, held_shift);
             MarkDispatchStarted(dispatched);
             if (held_shift && !XTestFakeKeyEvent(display, held_shift, True, 0)) return false;
@@ -208,8 +266,9 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
         if (const auto problem = wait(down + TypingMs(plan.strokes[i].hold), stroke, true); !problem.empty())
             return finish(problem);
         const auto released = AtomicBurst(display, [&] { return live(stroke, true); }, [&] {
-            return XTestFakeKeyEvent(display, held, False, 0) &&
+            const bool released = XTestFakeKeyEvent(display, held, False, 0) &&
                    (!held_shift || XTestFakeKeyEvent(display, held_shift, False, 0));
+            return restore_repeat() && released;
         }, [&] { ReleaseKeystroke(display, held, held_shift); });
         if (!released.empty()) return finish(released);
         held = held_shift = 0;
@@ -250,6 +309,9 @@ int TimedTypingCommand(int argc, char **argv, const std::optional<WindowBinding>
     const auto chars = DecodeUtf8(text);
     const auto plan = chars ? TimedTypingPlan::Parse(body, *chars) : std::nullopt;
     if (!plan) return refuse("invalid_typing_plan");
+    if (plan->typo && (mode != "keys" || chars->size() < 3 ||
+        !std::all_of(chars->begin(), chars->end(), [](auto cp) {return cp >= 32 && cp <= 126;})))
+        return refuse("invalid_typing_plan");
     if (!SessionIsQualified()) return refuse("unsupported_session");
     if (!PidBelongsToCurrentUser(static_cast<unsigned long>(*pid))) return refuse("untrusted_process");
     if (DeadlineExpired(*deadline)) return refuse("deadline_exceeded");

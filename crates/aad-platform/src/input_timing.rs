@@ -402,7 +402,7 @@ pub fn typing_options_schema() -> Value {
                 "properties": {
                     "speed": {"type": "number", "minimum": MIN_TYPING_SPEED, "maximum": MAX_TYPING_SPEED, "default": 1},
                     "seed": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Generated and reported when omitted."},
-                    "typo_correction": {"type": "boolean", "default": false, "description": "Allow one corrected typo in a provable ordinary single-line field, with mode=keys and ASCII text."}
+                    "typo_correction": {"type": "boolean", "default": false, "description": "Allow at most one corrected typo, with a seeded 5% trigger, in a provable ordinary single-line field with mode=keys and ASCII text."}
                 }
             }
         ]
