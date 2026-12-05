@@ -19,11 +19,17 @@ fn ordinary(role: atspi::Role, states: atspi::StateSet, interfaces: atspi::Inter
     role != atspi::Role::PasswordText
         && interfaces.contains(Interface::Text)
         && interfaces.contains(Interface::EditableText)
-        && [State::Editable, State::Enabled, State::Sensitive]
-            .into_iter()
-            .all(|state| states.contains(state))
+        && [
+            State::Editable,
+            State::Focused,
+            State::Enabled,
+            State::Sensitive,
+        ]
+        .into_iter()
+        .all(|state| states.contains(state))
         && !states.contains(State::Defunct)
-        && (states.contains(State::SingleLine) || !states.contains(State::MultiLine))
+        && states.contains(State::SingleLine)
+        && !states.contains(State::MultiLine)
 }
 
 impl TypoProof {
@@ -263,6 +269,7 @@ mod tests {
     fn correction_requires_plain_editable_single_line_text_interfaces() {
         let states: atspi::StateSet = [
             State::Editable,
+            State::Focused,
             State::Enabled,
             State::Sensitive,
             State::SingleLine,
@@ -281,6 +288,7 @@ mod tests {
         ));
         let multiline: atspi::StateSet = [
             State::Editable,
+            State::Focused,
             State::Enabled,
             State::Sensitive,
             State::MultiLine,
@@ -288,5 +296,17 @@ mod tests {
         .into_iter()
         .collect();
         assert!(!ordinary(atspi::Role::Entry, multiline, interfaces));
+        for extra in [vec![], vec![State::SingleLine, State::MultiLine]] {
+            let uncertain: atspi::StateSet = [
+                State::Editable,
+                State::Focused,
+                State::Enabled,
+                State::Sensitive,
+            ]
+            .into_iter()
+            .chain(extra)
+            .collect();
+            assert!(!ordinary(atspi::Role::Entry, uncertain, interfaces));
+        }
     }
 }

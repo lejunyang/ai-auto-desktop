@@ -21,7 +21,10 @@ pub(super) enum Validation<'a> {
         validate: DragPathValidation,
     },
     Inline(&'a dyn Fn(Instant) -> Result<(), AutomationError>),
-    Keyboard(&'a dyn Fn(usize, Instant) -> Result<KeyboardDecision, AutomationError>),
+    Keyboard {
+        prove: &'a dyn Fn(usize, Instant) -> Result<KeyboardDecision, AutomationError>,
+        focus: &'a dyn Fn(Instant) -> Result<(), AutomationError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -513,13 +516,16 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                     validate(proof_deadline)?;
                     ready = true;
                 }
-                Validation::Keyboard(validate) => {
+                Validation::Keyboard { prove, focus } => {
                     let proof_deadline = timed
                         .as_ref()
                         .unwrap()
                         .proof_deadline(next, Instant::now())
                         .min(deadline);
-                    decision = validate(next, proof_deadline)?;
+                    decision = prove(next, proof_deadline)?;
+                    // Text reads can change the element focus while the X11
+                    // window remains focused. The final proof precedes the ACK.
+                    focus(proof_deadline)?;
                     ready = true;
                 }
                 Validation::Worker { validate, .. } => {
@@ -606,11 +612,13 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             stderr: diagnostics,
         }),
         Err(error) => {
-            let refused =
-                matches!(
-                    error.code.as_str(),
-                    "DRIVER.FOCUS_LOST" | "DRIVER.STALE_SNAPSHOT"
-                ) && matches!(validation, Validation::Inline(_) | Validation::Keyboard(_));
+            let refused = matches!(
+                error.code.as_str(),
+                "DRIVER.FOCUS_LOST" | "DRIVER.STALE_SNAPSHOT"
+            ) && matches!(
+                validation,
+                Validation::Inline(_) | Validation::Keyboard { .. }
+            );
             if refused {
                 // Let the helper observe EOF and report its native window
                 // check and cleanup before falling back to cancellation.
@@ -644,7 +652,10 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                     }
                 }
             }
-            let error = if matches!(validation, Validation::Inline(_) | Validation::Keyboard(_)) {
+            let error = if matches!(
+                validation,
+                Validation::Inline(_) | Validation::Keyboard { .. }
+            ) {
                 if let Some(code) = helper_error_code(&output) {
                     error.with_detail("helper_code", json!(code))
                 } else {
@@ -857,7 +868,10 @@ done
             cleanup_grace: RELEASE_RESERVE,
             deadline: timing.dispatch_deadline(),
             token: None,
-            validation: Validation::Keyboard(&decision),
+            validation: Validation::Keyboard {
+                prove: &decision,
+                focus: &|_| Ok(()),
+            },
             timing: None,
             timed: Some(&mut timing),
         })
@@ -938,7 +952,10 @@ printf '{{"ok":true,"dispatch_started":true,"events":34}}\n'
             cleanup_grace: RELEASE_RESERVE,
             deadline: timing.dispatch_deadline(),
             token: None,
-            validation: Validation::Keyboard(&decision),
+            validation: Validation::Keyboard {
+                prove: &decision,
+                focus: &|_| Ok(()),
+            },
             timing: None,
             timed: Some(&mut timing),
         })
@@ -953,6 +970,75 @@ printf '{{"ok":true,"dispatch_started":true,"events":34}}\n'
         );
         assert_eq!(timing.receipt()["seed"], 18);
         assert_eq!(timing.receipt()["delivered"], count);
+    }
+
+    #[test]
+    fn correction_rechecks_element_focus_after_the_text_read_before_acknowledging() {
+        use aad_platform::input_timing::{plan_typing, TypingRequest};
+        let script = Script::new(&format!(
+            r#"
+printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
+if IFS= read -r ack; then printf '{{"event":"dispatch_started"}}\n'; exit 70; fi
+printf '{{"event":"input_progress","unit":"codepoint","delivered":0,"total":3,"proven_window":42,"released":true}}\n'
+printf '{{"ok":false,"code":"path_ack_eof","dispatch_started":false}}\n'
+exit 1
+"#
+        ));
+        let mut timing = TimedTyping::new(
+            plan_typing(TypingRequest {
+                chars: &['a', 'b', 'c'],
+                seed: 42,
+                speed: 1.0,
+                typo: true,
+            })
+            .unwrap(),
+            1.0,
+            true,
+            Instant::now() + Duration::from_secs(3),
+        );
+        let focused = AtomicBool::new(true);
+        let order = Mutex::new(Vec::new());
+        let text = |_: usize, _| {
+            order.lock().unwrap().push("text");
+            // Same-window sibling takes focus while the old text/caret still match.
+            focused.store(false, Ordering::SeqCst);
+            Ok(KeyboardDecision::Go)
+        };
+        let focus = |_| {
+            order.lock().unwrap().push("focus");
+            if focused.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(driver_error(
+                    "DRIVER.FOCUS_LOST",
+                    "the observed control lost keyboard focus",
+                )
+                .with_detail("cause", json!("focused_element_changed")))
+            }
+        };
+        let result = run(Request {
+            path: &script.0,
+            args: &[],
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: 3,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: timing.dispatch_deadline(),
+            token: None,
+            validation: Validation::Keyboard {
+                prove: &text,
+                focus: &focus,
+            },
+            timing: None,
+            timed: Some(&mut timing),
+        });
+        let error = result.err().unwrap();
+        assert_eq!(error.code, "DRIVER.FOCUS_LOST");
+        assert_eq!(error.details["dispatch_started"], false);
+        assert_eq!(error.details["input_progress"]["delivered"], 0);
+        assert_eq!(*order.lock().unwrap(), vec!["text", "focus"]);
     }
 
     #[test]

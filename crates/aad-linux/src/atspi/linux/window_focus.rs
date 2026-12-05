@@ -174,10 +174,6 @@ impl LinuxBackend {
         ]);
         let validate =
             |proof_deadline| self.verify_keyboard_anchor(target, process_id, proof_deadline);
-        let validate_text = |index, proof_deadline| {
-            validate(proof_deadline)?;
-            extra_proof.unwrap()(index, proof_deadline)
-        };
         // Clipboard handoff is allowed to finish on its own two-second
         // deadline, even if the request was cancelled or timed out.
         let cleanup_grace = if timing.is_some() || timed.is_some() {
@@ -198,8 +194,11 @@ impl LinuxBackend {
             cleanup_grace,
             deadline,
             token: self.cancellation.as_ref(),
-            validation: if extra_proof.is_some() {
-                anchored_helper::Validation::Keyboard(&validate_text)
+            validation: if let Some(prove) = extra_proof {
+                anchored_helper::Validation::Keyboard {
+                    prove,
+                    focus: &validate,
+                }
             } else {
                 anchored_helper::Validation::Inline(&validate)
             },
