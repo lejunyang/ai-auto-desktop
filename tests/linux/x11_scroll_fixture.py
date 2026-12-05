@@ -23,10 +23,13 @@ def fixture(event_path):
     window.set_default_size(740, 325)
     panels = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
     panels.set_border_width(16)
-    window.add(panels)
+    overlay = Gtk.Overlay()
+    overlay.add(panels)
+    window.add(overlay)
     trial = 0
     lists = {}
     cover = None
+    same_cover = None
 
     def capture(widget, event, label):
         capture_ns = time.monotonic_ns()
@@ -97,7 +100,7 @@ def fixture(event_path):
         return GLib.SOURCE_REMOVE
 
     def on_command(fd, condition):
-        nonlocal trial, cover
+        nonlocal trial, cover, same_cover
         line = sys.stdin.readline()
         if not line:
             Gtk.main_quit()
@@ -106,6 +109,7 @@ def fixture(event_path):
         command = request["command"]
         if command == "reset":
             trial = request["trial"]
+            lists["target"][0].set_sensitive(True)
             for label, (box, _, _) in lists.items():
                 box.get_vadjustment().set_value(request.get("offset", 0) if label == "target" else 600)
             GLib.timeout_add(80, publish, "reset")
@@ -126,6 +130,29 @@ def fixture(event_path):
             cover.destroy()
             cover = None
             GLib.timeout_add(80, publish, "uncover")
+        elif command == "same-window-cover":
+            allocation = lists["target"][0].get_allocation()
+            same_cover = Gtk.EventBox()
+            same_cover.get_accessible().set_name("Same window covering sibling")
+            same_cover.add(Gtk.Label(label="Same window covered target"))
+            same_cover.set_halign(Gtk.Align.START)
+            same_cover.set_valign(Gtk.Align.START)
+            same_cover.set_margin_start(allocation.x)
+            same_cover.set_margin_top(allocation.y)
+            same_cover.set_size_request(allocation.width, allocation.height)
+            same_cover.add_events(Gdk.EventMask.SCROLL_MASK)
+            same_cover.connect("scroll-event", capture, "same-window-cover")
+            overlay.add_overlay(same_cover)
+            overlay.set_overlay_pass_through(same_cover, False)
+            same_cover.show_all()
+            GLib.timeout_add(80, publish, command)
+        elif command == "same-window-uncover":
+            same_cover.destroy()
+            same_cover = None
+            GLib.timeout_add(80, publish, command)
+        elif command == "disable":
+            lists["target"][0].set_sensitive(False)
+            GLib.timeout_add(80, publish, command)
         elif command == "horizontal":
             box, tree, _ = lists["target"]
             box.set_policy(Gtk.PolicyType.ALWAYS, Gtk.PolicyType.ALWAYS)

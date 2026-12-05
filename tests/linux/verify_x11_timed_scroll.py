@@ -12,12 +12,17 @@ import statistics
 import subprocess
 import sys
 import time
+import traceback
 
 from verify_x11_timed_click import Control, Mcp, process, run, schema_check, until
 
 TITLE = "AAD X11 wheel baseline"
 TARGET = "Wheel target container"
 PROVIDER = "desktop.linux_atspi"
+# GDK/helper/check timestamps are integer milliseconds (up to 3 ms rounding).
+# Allow another 7 ms for the 1 ms handshake polling and X/GTK scheduling.
+# This 10 ms bound stays below the shortest 12 ms speed=1/2 plan difference.
+INTERVAL_JITTER_MS = 10
 
 
 class ScrollControl(Control):
@@ -62,6 +67,29 @@ def action(speed=1, seed=42, direction="down", notches=3):
             "input_timing": {"speed": speed, "seed": seed}}
 
 
+def verify_default_rows(before, after):
+    assert before["target"]["first_visible_index"] == 1, before
+    assert before["comparison"]["first_visible_index"] == 24, before
+    assert after["target"]["first_visible_index"] == 6, after
+    assert after["comparison"]["first_visible_index"] == 24, after
+
+
+def verify_speed_samples(results):
+    plans = {speed: [r["reply"]["backend_result"]["input_timing"] for r in results
+                    if r["name"].startswith(f"speed-{speed}-")] for speed in (1, 2)}
+    for speed, repeated in plans.items():
+        assert len(repeated) == 5 and all(p == repeated[0] for p in repeated), (speed, repeated)
+    # plan_scroll divides the seeded integer draw by speed, rounding half up.
+    assert plans[2][0]["intervals_ms"] == [(ms + 1) // 2 for ms in plans[1][0]["intervals_ms"]], plans
+    adjusted = {speed: [gap - checked for r in results if r["name"].startswith(f"speed-{speed}-")
+        for gap, checked in zip(r["receive_gaps_ms"],
+            r["reply"]["backend_result"]["input"]["input_progress"]["check_ms"][1:])]
+        for speed in (1, 2)}
+    pairs = [slow - fast for slow, fast in zip(adjusted[1], adjusted[2])]
+    return {"plans": plans, "adjusted_gaps_ms": adjusted, "paired_savings_ms": pairs,
+            "speed_ordering": "passed" if statistics.median(pairs) > 0 else "failed"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("aad", type=Path)
@@ -69,6 +97,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / "checks.ndjson").write_text("")
     display = os.environ["DISPLAY"]
     assert re.fullmatch(r":[0-9]+", display) and int(display[1:]) >= 118, display
     assert os.environ["DBUS_SESSION_BUS_ADDRESS"] and Path(os.environ["XAUTHORITY"]).is_file()
@@ -91,6 +121,13 @@ def main():
         errors = stack.enter_context((args.output / "processes.log").open("w"))
         log = stack.enter_context((args.output / "public-replies.ndjson").open("w", buffering=1))
         records = stack.enter_context((args.output / "samples.ndjson").open("w", buffering=1))
+        completed = stack.enter_context((args.output / "checks.ndjson").open("w", buffering=1))
+        checks = []
+
+        def passed(name):
+            check = {"name": name, "status": "passed"}
+            completed.write(json.dumps(check) + "\n")
+            checks.append(check)
         options = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": errors, "bufsize": 0}
         stack.enter_context(process(["xfwm4", "--compositor=off"], stdout=errors, stderr=errors))
         until(lambda: re.search("0x[1-9a-f]", run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")), "xfwm4")
@@ -120,6 +157,8 @@ def main():
                 assert 0 < len(received) < count, received
             else:
                 assert len(received) == count, (name, reply, received)
+            if name.startswith("default-"):
+                verify_default_rows(before, after)
             axis = "horizontal_offset_px" if direction in ("left", "right") else "vertical_offset_px"
             delta = after["target"][axis] - before["target"][axis]
             assert (delta > 0) == (direction in ("down", "right")) and delta != 0, (name, before, after)
@@ -134,9 +173,10 @@ def main():
                 assert progress["delivered"] == progress["attempted"] == len(received), progress
                 assert progress["released"] == (direction in ("up", "down")), progress
                 assert len(progress["check_ms"]) == count, progress
-                for gap, planned, checked in zip(gaps, timing["intervals_ms"], progress["check_ms"][1:]):
-                    # Measured validation pauses are part of the actual interval.
-                    assert -3 <= gap - planned - checked <= 100, (name, gap, planned, checked)
+                for source, measured in (("gdk", gaps), ("gtk-received", receive_gaps)):
+                    for gap, planned, checked in zip(measured, timing["intervals_ms"], progress["check_ms"][1:]):
+                        # Measured validation pauses are part of the actual interval.
+                        assert -3 <= gap - planned - checked <= INTERVAL_JITTER_MS, (name, source, gap, planned, checked)
             result = {"name": name, "trial": fixture.trial, "action": requested, "reply": reply,
                       "before": before, "after": after, "events": received,
                       "gdk_gaps_ms": gaps, "receive_gaps_ms": receive_gaps}
@@ -156,18 +196,24 @@ def main():
                 del requested["input_timing"]
             reply = control.call("act", name, target=anchor, action=requested)
             verify(name, before, reply, requested, reply["backend_result"] if mode else None)
+            passed(name)
         if not args.baseline:
-            previous = [r["reply"]["backend_result"]["input_timing"] for r in results if r["name"].startswith("speed-1-")]
-            assert all(p == previous[0] for p in previous), previous
+            speed_check = verify_speed_samples(results)
+            plans = speed_check["plans"]
+            (args.output / "speed-check.json").write_text(json.dumps(speed_check, indent=2) + "\n")
+            assert speed_check["speed_ordering"] == "passed", speed_check
+            passed("paired-speed-and-seed")
             before = fixture.reset()
             requested = action(seed=43)
             reply = control.call("act", target=target(control, resource, locator), action=requested)
             verify("different-seed", before, reply, requested, reply["backend_result"])
-            assert reply["backend_result"]["input_timing"]["intervals_ms"] != previous[0]["intervals_ms"]
+            assert reply["backend_result"]["input_timing"]["intervals_ms"] != plans[1][0]["intervals_ms"]
+            passed("different-seed")
             before = fixture.reset(offset=600)
             requested = action(direction="up", notches=1)
             reply = control.call("act", target=target(control, resource, locator), action=requested)
             verify("up-one", before, reply, requested, reply["backend_result"])
+            passed("up-one")
 
             anchor = target(control, resource, locator)
             control.call("observe", resource_id=resource)
@@ -177,6 +223,7 @@ def main():
             assert fixture.command("read") == before and not fixture.received()
             records.write(json.dumps({"name": "stale-reference", "reply": stale}) + "\n")
             results.append({"name": "stale-reference", "reply": stale})
+            passed("stale-reference")
 
             before = fixture.reset()
             short = control.read(control.request("act", timeout=220, target=target(control, resource, locator),
@@ -185,6 +232,7 @@ def main():
             assert fixture.command("read") == before and not fixture.received()
             records.write(json.dumps({"name": "short-budget", "reply": short}) + "\n")
             results.append({"name": "short-budget", "reply": short})
+            passed("short-budget")
 
             before = fixture.reset()
             requested = action(notches=30)
@@ -196,8 +244,9 @@ def main():
             assert progress["released"] and progress["delivered"] == len(result["events"]), limit
             time.sleep(0.2)
             assert fixture.received() == result["events"], "detents after deadline"
+            passed("thirty-detent-limit")
 
-            for interrupt in ("cancel", "cover", "move"):
+            for interrupt in ("cancel", "cover", "same-window-cover", "disable", "move"):
                 before = fixture.reset()
                 requested = action(speed=0.5, notches=30)
                 ticket = control.request("act", interrupt, target=target(control, resource, locator), action=requested)
@@ -208,20 +257,31 @@ def main():
                     fixture.command(interrupt)
                 reply = control.read(ticket, interrupt)
                 assert reply["error"] and reply["effect"] == "unknown", reply
+                expected = {"cancel": "DRIVER.CANCELLED", "same-window-cover": "DRIVER.POINT_NOT_PROVEN",
+                            "disable": "DRIVER.STALE_SNAPSHOT", "move": "DRIVER.STALE_SNAPSHOT"}
+                if interrupt == "cover":
+                    assert reply["error"]["code"] == "DRIVER.UNKNOWN_EFFECT", reply
+                    assert reply["error"]["details"]["helper_code"] == "target_point_mismatch", reply
+                else:
+                    assert reply["error"]["code"] == expected[interrupt], (interrupt, reply)
                 progress = reply["error"]["details"]["input_progress"]
-                assert progress["released"] and progress["delivered"] < 30, reply
+                assert progress["released"] and progress["delivered"] == progress["attempted"] < 30, reply
                 result = verify(interrupt, before, reply, requested, partial=True)
                 assert progress["delivered"] == len(result["events"]), result
                 time.sleep(0.2)
                 assert fixture.received() == result["events"], "detents after interruption"
                 if interrupt == "cover":
                     fixture.command("uncover")
+                elif interrupt == "same-window-cover":
+                    fixture.command("same-window-uncover")
+                passed(interrupt)
 
             control.call("close")
             before = fixture.reset()
             cli = json.loads(run(args.aad, "do", "scroll", resource, "--name", TARGET, "--human",
                                  "--direction", "down", "--notches", "3", "--seed", "42", "--speed", "1"))
             verify("cli", before, cli, action(), cli["result"]["backend_result"])
+            passed("cli")
             mcp = Mcp(stack.enter_context(process([args.aad, "mcp", "--allow-input"], **options)), log)
             mcp.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                    "clientInfo": {"name": "timed-scroll-fixture", "version": "1"}})
@@ -233,12 +293,14 @@ def main():
             before = fixture.reset()
             reply = mcp.tool("control_act", {"target": anchor, "action": action()})
             verify("mcp-act", before, reply, action(), reply["data"]["backend_result"])
+            passed("mcp-act")
             step = {"id": "scroll", "app": {"process": "x11_scroll_fixture.py", "provider": PROVIDER},
                     "locator": locator, "action": action()}
             before = fixture.reset()
             inline = mcp.tool("run_steps", {"steps": [step]})
             verify("mcp-inline", before, inline, action())
             assert inline["steps"][0]["input_timing"]["seed"] == 42, inline
+            passed("mcp-inline")
             mcp.tool("save_workflow", {"name": "timed_scroll_fixture", "steps": [step]})
             described = mcp.tool("describe_workflow", {"name": "timed_scroll_fixture"})
             assert described["actions"][0]["parameters"]["input_timing"] == action()["input_timing"], described
@@ -247,12 +309,14 @@ def main():
             replay = mcp.tool("run_workflow", {"name": "timed_scroll_fixture"})
             verify("mcp-replay-moved", before, replay, action())
             assert replay["status"] == "succeeded" and replay["steps"][0]["input_timing"]["seed"] == 42, replay
+            passed("mcp-replay-moved")
             mcp.tool("control_close", {})
             before = fixture.reset()
             replay = json.loads(run(args.aad, "run", "timed_scroll_fixture", "--permission", "desktop.input",
                                     "--permission", "desktop.observe"))
             verify("cli-replay-moved", before, replay, action())
             assert replay["step_input_timing"]["scroll"]["input_timing"]["seed"] == 42, replay
+            passed("cli-replay-moved")
             control, resource = open_control()
             fixture.command("horizontal")
             for direction, offset in (("right", 0), ("left", 600)):
@@ -260,17 +324,18 @@ def main():
                 requested = action(direction=direction)
                 reply = control.call("act", target=target(control, resource, locator), action=requested)
                 verify(direction, before, reply, requested, reply["backend_result"])
+                passed(direction)
             control.call("close")
-        summary = {"passed": len(results), "failed": 0, "display": display,
+        summary = {"passed": sum(c["status"] == "passed" for c in checks),
+                   "failed": sum(c["status"] == "failed" for c in checks), "checks": checks, "display": display,
                    "gdk_gap_medians_ms": {mode: statistics.median([gap for r in results
                        if r["name"].startswith(mode) for gap in r.get("gdk_gaps_ms", [])])
                        for mode in (["default"] if args.baseline else ["default", "speed-1-", "speed-2-"])}}
         if not args.baseline:
-            medians = summary["gdk_gap_medians_ms"]
-            summary["speed_ordering"] = "passed" if medians["speed-2-"] < medians["speed-1-"] else "failed"
+            summary["speed_ordering"] = speed_check["speed_ordering"]
             summary["validation_adjusted_medians_ms"] = {
                 mode: statistics.median([gap - checked for r in results if r["name"].startswith(mode)
-                    for gap, checked in zip(r["gdk_gaps_ms"],
+                    for gap, checked in zip(r["receive_gaps_ms"],
                         r["reply"]["backend_result"]["input"]["input_progress"]["check_ms"][1:])])
                 for mode in ("speed-1-", "speed-2-")}
         (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -278,4 +343,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        # Keep the failed run reviewable, including failures before the final summary.
+        output = Path(sys.argv[3])
+        completed = output / "checks.ndjson"
+        checks = [json.loads(line) for line in completed.read_text().splitlines()] if completed.exists() else []
+        checks.append({"name": "interrupted-check", "status": "failed", "failure": str(error)})
+        summary = {"passed": sum(c["status"] == "passed" for c in checks), "checks": checks,
+                   "failed": 1, "failure": str(error), "traceback": traceback.format_exc()}
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        raise
