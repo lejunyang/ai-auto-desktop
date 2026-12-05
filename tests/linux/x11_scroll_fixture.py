@@ -62,7 +62,9 @@ def fixture(event_path):
             request, armed = armed, None
             # Mutate after the stock GTK handler consumes this detent, before
             # the next interval. Polling from another process can miss a group.
-            GLib.idle_add(mutate, request["mode"], received_count)
+            # Run immediately after the stock handler, ahead of the next
+            # GDK ping or AT-SPI request; a normal idle may trail that proof.
+            GLib.idle_add(mutate, request["mode"], received_count, priority=GLib.PRIORITY_HIGH)
         return False  # Let the stock GTK scrolling handlers consume the event.
 
     for label, accessible_name in [("target", TARGET), ("comparison", CONTROL)]:
@@ -200,17 +202,17 @@ def fixture(event_path):
 
     def dispatch(event, *_):
         if event.type == Gdk.EventType.SCROLL:
-            _, root_x, root_y = event.get_root_coords()
+            recipient = Gtk.get_event_widget(event)
             label = "outside-lists"
             for name, (box, _, _) in lists.items():
-                _, x, y = box.get_window().get_origin()
-                area = box.get_allocation()
-                if x + area.x <= root_x < x + area.x + area.width and y + area.y <= root_y < y + area.y + area.height:
-                    label = "same-window-cover" if same_cover and name == "target" else name
+                if recipient == box or recipient.is_ancestor(box):
+                    label = name
                     break
+            if same_cover and (recipient == same_cover or recipient.is_ancestor(same_cover)):
+                label = "same-window-cover"
             # Observe application receipt even when GTK suppresses propagation
             # to an insensitive child; then let the stock handler act normally.
-            capture(None, event, label)
+            capture(recipient, event, label)
         Gtk.main_do_event(event)
 
     Gdk.event_handler_set(dispatch, None)

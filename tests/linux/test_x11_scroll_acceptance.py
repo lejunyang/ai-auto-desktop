@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from verify_x11_timed_scroll import (verify_default_rows, verify_speed_samples,
-                                    verify_group_progress, verify_group_interruption)
+                                    verify_group_progress, verify_group_interruption, verify_event_timing)
 
 
 class AcceptanceChecks(unittest.TestCase):
@@ -29,7 +29,7 @@ class AcceptanceChecks(unittest.TestCase):
                  "receive_gaps_ms": [700 + gap for gap in ([32, 33] if speed == 1 else [16, 17])],
                  "reply": {"backend_result": {
                      "input_timing": {"seed": 42, "speed": speed, "intervals_ms": [32, 33] if speed == 1 else [16, 17]},
-                     "input": {"input_progress": {"check_ms": [700, 700, 700]}}}}}
+                     "input": {"input_progress": {"check_ms": [700, 700, 700], "barrier_wait_ms": [0, 0, 0]}}}}}
                 for attempt in range(5) for speed in (1, 2)]
 
     def test_both_speeds_must_repeat_their_plan(self):
@@ -52,6 +52,30 @@ class AcceptanceChecks(unittest.TestCase):
         for row in samples[1::2]:
             row["receive_gaps_ms"] = [740, 740]
         self.assertEqual(verify_speed_samples(samples)["speed_ordering"], "failed")
+
+    def test_barrier_only_deducts_wait_exceeding_the_planned_interval(self):
+        events = [{"gdk_time_ms": ms, "received_monotonic_ns": (ms + 2) * 1_000_000}
+                  for ms in (100, 135, 270)]
+        timing = {"intervals_ms": [32, 33]}
+        progress = {"check_ms": [700, 1, 1], "barrier_wait_ms": [20, 130, 0]}
+        verify_event_timing(events, [35, 135], timing, progress)
+        # Subtracting the entire barrier would incorrectly accept this short gap.
+        with self.assertRaises(AssertionError):
+            verify_event_timing(events, [15, 135], timing, progress)
+        with self.assertRaises(AssertionError):
+            verify_event_timing(events, [35, 135], timing, {**progress, "barrier_wait_ms": [0, 0, 0]})
+
+    def test_each_event_rejects_receipt_backlog_even_with_equal_neighbor_delays(self):
+        progress = {"check_ms": [700, 1], "barrier_wait_ms": [0, 0]}
+        timing = {"intervals_ms": [32]}
+        events = [{"gdk_time_ms": ms, "received_monotonic_ns": (ms + 180) * 1_000_000}
+                  for ms in (100, 134)]
+        with self.assertRaises(AssertionError):
+            verify_event_timing(events, [34], timing, progress)
+        # The server's uint32 timestamp can wrap within a run.
+        for event in events:
+            event["received_monotonic_ns"] = (event["gdk_time_ms"] + 2**32 + 3) * 1_000_000
+        verify_event_timing(events, [34], timing, progress)
 
     def test_n3_requires_complete_bounded_delivery_and_light_group_interiors(self):
         progress = {"delivered": 4, "attempted": 4, "total": 4,
@@ -82,12 +106,14 @@ class AcceptanceChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir="target") as directory:
             output = Path(directory)
             (output / "checks.ndjson").write_text('{"name":"old-run","status":"passed"}\n')
+            (output / "fixture-stalls.ndjson").write_text('{"trial":99,"start_ns":1,"end_ns":2}\n')
             env = {**os.environ, "DISPLAY": ":10"}  # Rejected before any GUI process can start.
             child = subprocess.run([sys.executable, str(Path(__file__).with_name("verify_x11_timed_scroll.py")),
                                     "/unused-aad", "/unused-helper", directory], env=env, capture_output=True)
             self.assertNotEqual(child.returncode, 0)
             summary = json.loads((output / "summary.json").read_text())
             self.assertEqual((summary["passed"], summary["failed"]), (0, 1))
+            self.assertEqual(summary["fixture_stalls"], [])
 
 
 if __name__ == "__main__":
