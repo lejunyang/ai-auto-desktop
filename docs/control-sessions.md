@@ -83,7 +83,7 @@ MCP `control_act`、`run_steps` 和 `save_workflow` 使用同一动作对象：
 第一档不增加计划等待。规划器版本 1 用固定种子生成后续档间的 25–45 ms 延迟，再除以速度并取整。
 回包 `backend_result.input_timing` 给出实际种子、规划器版本、速度、档数、`intervals_ms` 和
 `planned_duration_ms`。种子省略时生成一次并回报。同版本、种子、速度和档数得到相同计划。
-每档在上一档确认释放后等待，再复核容器身份、几何、输入状态、窗口、实际指针和命中。
+每档在上一档释放提交成功后等待，再复核容器身份、几何、输入状态、窗口、实际指针和命中。
 复核耗时加入实际档间时长，后续档不会集中补发。窗口无需获得键盘焦点。
 
 有效时限取请求、步骤、工作流截止和动作开始后 7 秒的最早值，预留 250 ms 清理。
@@ -91,6 +91,8 @@ MCP `control_act`、`run_steps` 和 `save_workflow` 使用同一动作对象：
 `backend_result.input.input_progress` 或失败时的 `details.input_progress` 使用 `unit: wheel_detent`：
 `delivered` 是已确认完整派发的档数，`attempted` 包含提交状态未确认的那一档，`total` 是请求档数。
 `pointer_moved` 区分移动后的零档；`released` 表示本动作释放是否确认。
+横向滚轮（X11 按钮 6/7）没有可用于证明释放状态的按钮掩码，`released` 恒为 `false`，
+即使释放事件已提交成功；上下滚轮（按钮 4/5）保留现有回执语义。
 `dispatch_ms` 记录从 helper 开始到各完整档派发确认的单调毫秒数，`check_ms` 单独记录各档复核耗时。
 这些时间描述派发；GTK 收到事件的时间与最终列表位置需独立回读。`effect: unknown` 时先观察实际效果，
 不自动补发剩余档。
