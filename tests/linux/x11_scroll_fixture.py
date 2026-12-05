@@ -18,6 +18,7 @@ def fixture(event_path):
     from gi.repository import Gdk, GLib, Gtk
 
     event_log = event_path.open("w", buffering=1)
+    mutations = event_path.with_name("gtk-mutations.ndjson").open("w", buffering=1)
     Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
     window = Gtk.Window(title=TITLE)
     window.set_default_size(740, 325)
@@ -30,8 +31,11 @@ def fixture(event_path):
     lists = {}
     cover = None
     same_cover = None
+    armed = None
+    received_count = 0
 
     def capture(widget, event, label):
+        nonlocal received_count, armed
         capture_ns = time.monotonic_ns()
         discrete, direction = event.get_scroll_direction()
         smooth, dx, dy = event.get_scroll_deltas()
@@ -45,6 +49,12 @@ def fixture(event_path):
             "modifiers": int(event.get_state()),
         }
         event_log.write(json.dumps(row) + "\n")
+        received_count += 1
+        if armed and received_count == armed["after"]:
+            request, armed = armed, None
+            # Mutate after the stock GTK handler consumes this detent, before
+            # the next interval. Polling from another process can miss a group.
+            GLib.idle_add(mutate, request["mode"], received_count)
         return False  # Let the stock GTK scrolling handlers consume the event.
 
     for label, accessible_name in [("target", TARGET), ("comparison", CONTROL)]:
@@ -90,32 +100,10 @@ def fixture(event_path):
     def reply(command, **fields):
         print(json.dumps({"fixture": command, "trial": trial, **fields}), flush=True)
 
-    def publish(command):
-        if trial in (1, 6, 11) and command in ("reset", "read"):
-            win = window.get_window()
-            width, height = win.get_width(), win.get_height()
-            image = Gdk.pixbuf_get_from_window(win, 0, 0, width, height)
-            image.savev(str(event_path.with_name(f"trial-{trial}-{command}.png")), "png", [], [])
-        reply(command, lists=state())
-        return GLib.SOURCE_REMOVE
-
-    def on_command(fd, condition):
-        nonlocal trial, cover, same_cover
-        line = sys.stdin.readline()
-        if not line:
-            Gtk.main_quit()
-            return GLib.SOURCE_REMOVE
-        request = json.loads(line)
-        command = request["command"]
-        if command == "reset":
-            trial = request["trial"]
-            lists["target"][0].set_sensitive(True)
-            for label, (box, _, _) in lists.items():
-                box.get_vadjustment().set_value(request.get("offset", 0) if label == "target" else 600)
-            GLib.timeout_add(80, publish, "reset")
-        elif command == "move":
+    def mutate(command, after=None):
+        nonlocal cover, same_cover
+        if command == "move":
             panels.reorder_child(lists["target"][0], 1 if panels.get_children()[0] == lists["target"][0] else 0)
-            GLib.timeout_add(80, publish, "move")
         elif command == "cover":
             cover = Gtk.Window(type=Gtk.WindowType.POPUP)
             box = lists["target"][0]
@@ -125,11 +113,6 @@ def fixture(event_path):
             cover.set_default_size(allocation.width, allocation.height)
             cover.add(Gtk.Label(label="Covered target"))
             cover.show_all()
-            GLib.timeout_add(80, publish, "cover")
-        elif command == "uncover":
-            cover.destroy()
-            cover = None
-            GLib.timeout_add(80, publish, "uncover")
         elif command == "same-window-cover":
             allocation = lists["target"][0].get_allocation()
             same_cover = Gtk.EventBox()
@@ -145,13 +128,51 @@ def fixture(event_path):
             overlay.add_overlay(same_cover)
             overlay.set_overlay_pass_through(same_cover, False)
             same_cover.show_all()
+        elif command == "disable":
+            lists["target"][0].set_sensitive(False)
+        else:
+            raise ValueError(command)
+        mutations.write(json.dumps({"trial": trial, "mode": command, "after": after,
+                                   "monotonic_ns": time.monotonic_ns()}) + "\n")
+        return GLib.SOURCE_REMOVE
+
+    def publish(command):
+        if trial in (1, 6, 11) and command in ("reset", "read"):
+            win = window.get_window()
+            width, height = win.get_width(), win.get_height()
+            image = Gdk.pixbuf_get_from_window(win, 0, 0, width, height)
+            image.savev(str(event_path.with_name(f"trial-{trial}-{command}.png")), "png", [], [])
+        reply(command, lists=state())
+        return GLib.SOURCE_REMOVE
+
+    def on_command(fd, condition):
+        nonlocal trial, cover, same_cover, armed, received_count
+        line = sys.stdin.readline()
+        if not line:
+            Gtk.main_quit()
+            return GLib.SOURCE_REMOVE
+        request = json.loads(line)
+        command = request["command"]
+        if command == "reset":
+            trial = request["trial"]
+            armed, received_count = None, 0
+            lists["target"][0].set_sensitive(True)
+            for label, (box, _, _) in lists.items():
+                box.get_vadjustment().set_value(request.get("offset", 0) if label == "target" else 600)
+            GLib.timeout_add(80, publish, "reset")
+        elif command == "arm-interruption":
+            armed = {"after": request["after"], "mode": request["mode"]}
             GLib.timeout_add(80, publish, command)
+        elif command in ("move", "cover", "same-window-cover", "disable"):
+            mutate(command)
+            GLib.timeout_add(80, publish, command)
+        elif command == "uncover":
+            cover.destroy()
+            cover = None
+            GLib.timeout_add(80, publish, "uncover")
         elif command == "same-window-uncover":
             same_cover.destroy()
             same_cover = None
-            GLib.timeout_add(80, publish, command)
-        elif command == "disable":
-            lists["target"][0].set_sensitive(False)
             GLib.timeout_add(80, publish, command)
         elif command == "horizontal":
             box, tree, _ = lists["target"]
