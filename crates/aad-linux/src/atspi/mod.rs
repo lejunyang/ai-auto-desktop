@@ -3793,6 +3793,18 @@ fn manifest_document() -> Value {
         }
     });
     actions.insert("drag".into(), contract("分别重新验证起点与终点后执行拖拽。KDE/X11 使用 XTest helper；Wayland Qt Widgets 要求两个端点和直线路径均命中同一控件。", "non_idempotent", "modify", "high", &["desktop.observe", "desktop.input"], point_input(json!({"to": target_schema(), "to_locator": locator_schema(), "button": button, "fraction": fraction, "to_fraction": fraction}), &["to", "to_locator"]), write_output(), true, true));
+    // Human-like drag timing shares the click timing object. It only applies to
+    // one unmodified left drag whose endpoints are in the same window, and it
+    // cannot be combined with an explicit path (the curve replaces the path).
+    actions["drag"]["input_schema"]["properties"]["input_timing"] = json!({
+        "type":"object","additionalProperties":false,"properties":{
+            "seed":{"type":"integer","minimum":0,"maximum":u32::MAX},
+            "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1}
+        }
+    });
+    actions["drag"]["description"] = json!(
+        "分别重新验证起点与终点后执行拖拽。KDE/X11 使用 XTest helper；Wayland Qt Widgets 要求两个端点和直线路径均命中同一控件。input_timing 仅用于同一窗口内、无修饰的左键拖拽，不能与 path 同时使用。"
+    );
     actions.insert("key_chord".into(), contract("重新验证元素后向其发送组合键；KDE/X11 验证原生焦点，Wayland Qt Widgets 需要已聚焦的元素和显式启用的窗口定向输入。", "non_idempotent", "input", "high", &["desktop.observe", "desktop.input"], point_input(json!({"keys": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string", "minLength": 1, "maxLength": 32}}}), &["keys"]), write_output(), true, true));
     for name in ["pointer_gesture", "drag"] {
         actions[name]["input_schema"]["properties"]["modifiers"] = json!({"type": "array", "maxItems": 4, "uniqueItems": true, "items": {"enum": ["ctrl", "shift", "alt", "meta"]}});
@@ -5282,6 +5294,110 @@ mod tests {
         assert_eq!(result["backend_result"]["source"], json!([40, 40]));
         assert_eq!(result["backend_result"]["destination"], json!([160, 40]));
         assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+    }
+
+    fn timed_drag_args(observed: &Value) -> Value {
+        let endpoint = |node_id: &str| {
+            json!({"snapshot_id": observed["snapshot_id"],
+            "revision": observed["revision"], "node_id": node_id})
+        };
+        json!({
+            "target": endpoint("n2"), "locator": {"name": "Source Row"},
+            "to": endpoint("n3"), "to_locator": {"name": "Destination Slot"},
+            "input_timing": {"seed": 42, "speed": 1.0}
+        })
+    }
+
+    #[test]
+    fn drag_manifest_and_native_entry_accept_strict_input_timing() {
+        // The published drag contract must accept the `with` object the workflow
+        // engine validates before the provider runs, or the native entry can
+        // never reach the timing parser.
+        let document = manifest_document();
+        let schema = &document["actions"]["drag"]["input_schema"];
+        let compiled = jsonschema::JSONSchema::compile(schema).expect("drag schema compiles");
+        let valid = json!({
+            "target": {"snapshot_id": "snap", "revision": 1, "node_id": "n2"},
+            "locator": {"name": "Source Row"},
+            "to": {"snapshot_id": "snap", "revision": 1, "node_id": "n3"},
+            "to_locator": {"name": "Destination Slot"},
+            "input_timing": {"seed": 42, "speed": 1.0}
+        });
+        assert!(compiled.validate(&valid).is_ok(), "{valid}");
+        let mutators: [fn(&mut Value); 3] = [
+            |v| v["input_timing"]["speed"] = json!(0.4),
+            |v| v["input_timing"]["seed"] = json!(-1),
+            |v| v["input_timing"]["unexpected"] = json!(true),
+        ];
+        for mutate in mutators {
+            let mut candidate = valid.clone();
+            mutate(&mut candidate);
+            assert!(
+                compiled.validate(&candidate).is_err(),
+                "strict schema must reject {candidate}"
+            );
+        }
+        // Cross-resource drag copies the drag contract but stays on the straight
+        // path, so timing must be absent there and rejected if supplied.
+        let cross = cross_resource::enabled_manifest();
+        let cross_schema = &cross["actions"]["drag_between"]["input_schema"];
+        assert!(cross_schema["properties"].get("input_timing").is_none());
+        let cross_compiled = jsonschema::JSONSchema::compile(cross_schema).unwrap();
+        assert!(cross_compiled.validate(&valid).is_err());
+    }
+
+    #[test]
+    fn native_drag_input_timing_reaches_the_provider_and_rejects_bad_options() {
+        // Valid native parameters dispatch the timed drag once.
+        let backend = Arc::new(FakeBackend {
+            timed_drag_windows: true,
+            timed_drag_supported: true,
+            ..Default::default()
+        });
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let observed = take_snapshot(&provider);
+        provider
+            .invoke(
+                "desktop.linux_atspi.drag@1",
+                timed_drag_args(&observed),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+
+        // Bad speed, bad seed, and path+timing are rejected before any input.
+        let mutators: [fn(&mut Value); 3] = [
+            |v| v["input_timing"]["speed"] = json!(0.4),
+            |v| v["input_timing"]["seed"] = json!(-1),
+            |v| {
+                v["to"] = v["target"].clone();
+                v["to_locator"] = v["locator"].clone();
+                v["fraction"] = json!({"fx": 0.2, "fy": 0.5});
+                v["to_fraction"] = json!({"fx": 0.8, "fy": 0.5});
+                v["path"] =
+                    json!([{"target": v["target"].clone(), "fraction": {"fx": 0.5, "fy": 0.5}}]);
+            },
+        ];
+        for mutate in mutators {
+            let backend = Arc::new(FakeBackend {
+                timed_drag_windows: true,
+                timed_drag_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let observed = take_snapshot(&provider);
+            let mut args = timed_drag_args(&observed);
+            mutate(&mut args);
+            let error = provider
+                .invoke(
+                    "desktop.linux_atspi.drag@1",
+                    args.clone(),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "DRIVER.INVALID_REQUEST", "{args}");
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0, "{args}");
+        }
     }
 
     fn path_args(observed: &Value) -> Value {
