@@ -182,6 +182,117 @@ pub fn plan_click(
     Some(plan)
 }
 
+pub const DRAG_PLANNER_VERSION: u32 = 1;
+
+/// Fresh pointer origin and both observed endpoint rectangles for one drag.
+/// The window is the bound client area; each hit box is the observed element.
+#[derive(Clone, Copy, Debug)]
+pub struct DragGeometry {
+    pub start: Point,
+    pub source: Point,
+    pub destination: Point,
+    pub window: ClickBounds,
+    pub source_hit: ClickBounds,
+    pub destination_hit: ClickBounds,
+    /// Seeded overshoot is allowed only on the approach, where no button is
+    /// down yet and every overshoot point stays inside the source element.
+    pub allow_overshoot: bool,
+}
+
+/// Two click plans joined by a held carry. Timings are in dispatch order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DragPlan {
+    pub approach: Vec<ClickMove>,
+    pub approach_ms: u32,
+    /// After reaching the source, before the button goes down.
+    pub settle_ms: u32,
+    /// Button held at the source, before the first carry move.
+    pub hold_ms: u32,
+    pub carry: Vec<ClickMove>,
+    pub carry_ms: u32,
+    /// After reaching the destination, before the button comes up.
+    pub release_settle_ms: u32,
+}
+
+impl DragPlan {
+    pub fn duration_ms(&self) -> u32 {
+        self.approach_ms + self.settle_ms + self.hold_ms + self.carry_ms + self.release_settle_ms
+    }
+}
+
+/// The carry draws its own deterministic sequence from the input seed so the
+/// approach and carry do not share a random stream.
+fn carry_seed(seed: u32) -> u32 {
+    seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+}
+
+/// Plan the pointer approach, the press, the held curve and the release from
+/// one fresh observation. Returns None when any endpoint is outside the bound
+/// client or its element, so the caller rejects before any input.
+pub fn plan_drag(
+    geometry: DragGeometry,
+    seed: u32,
+    speed: f64,
+    hold_ms: Option<u16>,
+) -> Option<DragPlan> {
+    let DragGeometry {
+        start,
+        source,
+        destination,
+        window,
+        source_hit,
+        destination_hit,
+        allow_overshoot,
+    } = geometry;
+    if !(MIN_CLICK_SPEED..=MAX_CLICK_SPEED).contains(&speed)
+        || !window.contains(start)
+        || !window.contains(source)
+        || !window.contains(destination)
+        || !source_hit.contains(source)
+        || !destination_hit.contains(destination)
+        || matches!(hold_ms, Some(0 | 5001..))
+    {
+        return None;
+    }
+    // The approach reuses the click model. Its generated hold is exactly the
+    // pre-carry pause, and an explicit hold keeps its own value.
+    let approach = plan_click(
+        ClickGeometry {
+            start,
+            target: source,
+            window,
+            hit: source_hit,
+            allow_overshoot,
+        },
+        seed,
+        speed,
+        hold_ms,
+    )?;
+    // The carry accelerates and decelerates on a seeded curve but never
+    // overshoots the destination; it ends exactly on the destination point.
+    let carry = plan_click(
+        ClickGeometry {
+            start: source,
+            target: destination,
+            window,
+            hit: destination_hit,
+            allow_overshoot: false,
+        },
+        carry_seed(seed),
+        speed,
+        None,
+    )?;
+    Some(DragPlan {
+        approach: approach.moves,
+        approach_ms: approach.movement_ms,
+        settle_ms: approach.settle_ms,
+        hold_ms: approach.hold_ms,
+        carry: carry.moves,
+        carry_ms: carry.movement_ms,
+        release_settle_ms: carry.settle_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +336,113 @@ mod tests {
             .unwrap();
         let last = &far.moves[far.moves.len() - 2..];
         assert!((last[1].point.0 - last[0].point.0).abs() < largest_step);
+    }
+
+    fn drag_geometry() -> DragGeometry {
+        DragGeometry {
+            start: (120, 100),
+            source: (200, 100),
+            destination: (820, 100),
+            window: ClickBounds {
+                min: (0, 0),
+                max: (900, 300),
+            },
+            source_hit: ClickBounds {
+                min: (180, 90),
+                max: (219, 110),
+            },
+            destination_hit: ClickBounds {
+                min: (800, 90),
+                max: (839, 110),
+            },
+            allow_overshoot: true,
+        }
+    }
+
+    #[test]
+    fn drag_plan_joins_approach_and_carry_on_their_endpoints() {
+        let g = drag_geometry();
+        let plan = plan_drag(g, 42, 1.0, None).unwrap();
+        assert_eq!(plan, plan_drag(g, 42, 1.0, None).unwrap());
+        assert_eq!(plan.approach.last().unwrap().point, g.source);
+        assert_eq!(plan.carry.last().unwrap().point, g.destination);
+        assert!(plan.carry.iter().all(|m| !m.overshoot));
+        assert_eq!(
+            plan.duration_ms(),
+            plan.approach_ms
+                + plan.settle_ms
+                + plan.hold_ms
+                + plan.carry_ms
+                + plan.release_settle_ms
+        );
+        assert!(plan.approach.len() <= 165);
+        assert!(plan.carry.len() <= 165);
+    }
+
+    #[test]
+    fn drag_approach_overshoot_stays_inside_the_source_hit() {
+        let g = drag_geometry();
+        let seed = (0..256)
+            .find(|s| {
+                plan_drag(g, *s, 1.0, None)
+                    .unwrap()
+                    .approach
+                    .iter()
+                    .any(|m| m.overshoot)
+            })
+            .unwrap();
+        let plan = plan_drag(g, seed, 1.0, None).unwrap();
+        assert!(plan
+            .approach
+            .iter()
+            .filter(|m| m.overshoot)
+            .all(|m| g.source_hit.contains(m.point)));
+        assert_eq!(plan.approach.last().unwrap().point, g.source);
+        assert!(plan.carry.iter().all(|m| !m.overshoot));
+    }
+
+    #[test]
+    fn drag_speed_scales_motion_but_not_an_explicit_hold() {
+        let g = drag_geometry();
+        let slow = plan_drag(g, 7, 0.5, Some(300)).unwrap();
+        let fast = plan_drag(g, 7, 2.0, Some(300)).unwrap();
+        assert_eq!(slow.hold_ms, 300);
+        assert_eq!(fast.hold_ms, 300);
+        assert!(fast.approach_ms < slow.approach_ms);
+        assert!(fast.carry_ms < slow.carry_ms);
+        assert!(fast.settle_ms < slow.settle_ms);
+        assert!(fast.release_settle_ms < slow.release_settle_ms);
+    }
+
+    #[test]
+    fn drag_with_pointer_already_on_source_has_no_approach_moves() {
+        let mut g = drag_geometry();
+        g.start = g.source;
+        let plan = plan_drag(g, 42, 1.0, Some(80)).unwrap();
+        assert!(plan.approach.is_empty());
+        assert_eq!(plan.approach_ms, 0);
+        assert_eq!(plan.hold_ms, 80);
+        assert_eq!(plan.carry.last().unwrap().point, g.destination);
+    }
+
+    #[test]
+    fn drag_rejects_bad_speed_and_out_of_bounds_endpoints() {
+        let g = drag_geometry();
+        assert!(plan_drag(g, 1, 1.0, None).is_some());
+        assert!(plan_drag(g, 1, f64::NAN, None).is_none());
+        assert!(plan_drag(g, 1, 0.4, None).is_none());
+        assert!(plan_drag(g, 1, 2.5, None).is_none());
+        assert!(plan_drag(g, 1, 1.0, Some(0)).is_none());
+        assert!(plan_drag(g, 1, 1.0, Some(5001)).is_none());
+        let mut outside = g;
+        outside.start = (1000, 100);
+        assert!(plan_drag(outside, 1, 1.0, None).is_none());
+        let mut off_source = g;
+        off_source.source = (250, 100);
+        assert!(plan_drag(off_source, 1, 1.0, None).is_none());
+        let mut off_dest = g;
+        off_dest.destination = (850, 100);
+        assert!(plan_drag(off_dest, 1, 1.0, None).is_none());
     }
 
     #[test]
