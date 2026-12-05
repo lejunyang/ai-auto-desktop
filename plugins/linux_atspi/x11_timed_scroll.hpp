@@ -67,6 +67,9 @@ int RunTimedScroll(Display *display, unsigned long pid, Atom pid_atom,
             }, [] {});
             if (!cleanup.empty()) scroll.release_confirmed = false;
         }
+        // XQueryPointer has no release-state mask for horizontal wheel buttons.
+        // Keep submission/cleanup success intact, but never claim confirmation.
+        if (plan.button > 5) scroll.release_confirmed = false;
         progress.Emit(display, nullptr, &scroll);
         XCloseDisplay(display);
         if (!problem.empty()) {
