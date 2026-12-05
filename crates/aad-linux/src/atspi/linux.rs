@@ -49,6 +49,7 @@ const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const ANCHORED_KEYBOARD: &str = "anchored-type-text";
 const TEXT_EVENT_BARRIER: &str = "text-event-barrier";
 const TEXT_CONFIRMATION_ACK: &str = "text-confirmation-ack-v1";
+const TIMED_TYPING: &str = "timed-typing-v1";
 const XTEST_OUTPUT_LIMIT: usize = 64 * 1024;
 const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
@@ -1166,6 +1167,17 @@ impl AtspiBackend for LinuxBackend {
             support.require(GEOMETRY_FEATURE)?;
         }
         Ok(())
+    }
+
+    fn check_timed_typing_support(&self, deadline: Instant) -> Result<(), AutomationError> {
+        if crate::wayland_portal::is_wayland_session() {
+            return Err(driver_error(
+                "DRIVER.ACTION_UNSUPPORTED",
+                "human typing rhythm is only available on Linux X11",
+            ));
+        }
+        let support = self.probe_input(deadline)?;
+        require_x11_timed_typing_features(|feature| support.has(feature))
     }
 
     fn list_applications(
@@ -2301,7 +2313,10 @@ fn anchored_keyboard_features(feature: &str) -> impl Iterator<Item = &str> {
     std::iter::once(feature)
         .chain([ANCHORED_KEYBOARD])
         .chain(KEYBOARD_ROUTE_FEATURES)
-        .chain(matches!(feature, "type-text" | "type-text-keys").then_some(TEXT_EVENT_BARRIER))
+        .chain(
+            matches!(feature, "type-text" | "type-text-keys" | TIMED_TYPING)
+                .then_some(TEXT_EVENT_BARRIER),
+        )
 }
 
 /// Check the XTest keyboard route against features from a successful helper handshake.
@@ -2312,6 +2327,22 @@ pub fn require_x11_keyboard_features(
     if let Some(missing) = anchored_keyboard_features(command).find(|feature| !has_feature(feature))
     {
         return Err(missing_helper_feature(missing));
+    }
+    Ok(())
+}
+
+/// Use the same helper capability check for native workflows and control.
+pub fn require_x11_timed_typing_features(
+    mut has_feature: impl FnMut(&str) -> bool,
+) -> Result<(), AutomationError> {
+    if !has_feature(TIMED_TYPING) {
+        return Err(super::timed_typing_unavailable());
+    }
+    require_x11_keyboard_features(TIMED_TYPING, &mut has_feature)?;
+    for feature in [TEXT_CONFIRMATION_ACK, "cooperative-cancel"] {
+        if !has_feature(feature) {
+            return Err(missing_helper_feature(feature));
+        }
     }
     Ok(())
 }

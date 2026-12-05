@@ -198,8 +198,30 @@ pub struct TextArgs {
     #[arg(long, value_parser = ["unicode", "keys"], default_value = "unicode")]
     mode: String,
     /// Fixed milliseconds between character keystrokes (Linux X11 only).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(i64::from(aad_control::MIN_TYPE_INTERVAL_MS)..=i64::from(aad_control::MAX_TYPE_INTERVAL_MS)))]
+    #[arg(long, conflicts_with = "human", value_parser = clap::value_parser!(u32).range(i64::from(aad_control::MIN_TYPE_INTERVAL_MS)..=i64::from(aad_control::MAX_TYPE_INTERVAL_MS)))]
     interval_ms: Option<u32>,
+    /// Use seeded typing rhythm and hold each key (Linux X11 only).
+    #[arg(long)]
+    human: bool,
+    /// Typing speed multiplier, 0.5–2 (default 1).
+    #[arg(long, requires = "human", value_parser = typing_speed)]
+    speed: Option<f64>,
+    /// Reproduce the timing schedule with this unsigned 32-bit seed.
+    #[arg(long, requires = "human")]
+    seed: Option<u32>,
+    /// Allow one corrected typo in a provable single-line field with --mode keys and ASCII text.
+    #[arg(long, requires = "human")]
+    typo_correction: bool,
+}
+
+fn typing_speed(value: &str) -> Result<f64, &'static str> {
+    value
+        .parse()
+        .ok()
+        .filter(|speed| {
+            (aad_control::MIN_TYPING_SPEED..=aad_control::MAX_TYPING_SPEED).contains(speed)
+        })
+        .ok_or("speed must be 0.5..=2")
 }
 
 #[derive(Args)]
@@ -759,8 +781,21 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         ),
         DoCommand::TypeText(args) => {
             let mut action = json!({"type": "type_text", "text": args.text, "mode": args.mode});
-            if let Some(interval_ms) = args.interval_ms {
-                action["input_timing"] = json!({"interval_ms": interval_ms});
+            let timing = if args.human {
+                Some(aad_control::InputTiming::Timed {
+                    speed: args.speed,
+                    seed: args.seed,
+                    typo_correction: args.typo_correction.then_some(true),
+                })
+            } else {
+                args.interval_ms
+                    .map(|interval_ms| aad_control::InputTiming::Fixed { interval_ms })
+            };
+            if let Some(timing) = timing {
+                timing
+                    .validate_text(args.mode == "keys", &args.text)
+                    .map_err(usage)?;
+                action["input_timing"] = json!(timing);
             }
             (&args.pick, action, None)
         }
@@ -1194,6 +1229,48 @@ mod tests {
             args[7] = invalid;
             assert!(parse(&args).is_err());
         }
+    }
+
+    #[test]
+    fn type_text_human_flags_follow_the_shared_action_contract() {
+        let base = ["type-text", "window", "--name", "Entry", "--text", "abc"];
+        for (flags, expected) in [
+            (vec!["--human"], json!({})),
+            (
+                vec![
+                    "--human",
+                    "--speed",
+                    "0.5",
+                    "--seed",
+                    "4294967295",
+                    "--mode",
+                    "keys",
+                    "--typo-correction",
+                ],
+                json!({"speed":0.5,"seed":u32::MAX,"typo_correction":true}),
+            ),
+        ] {
+            let command = parse(&[base.as_slice(), &flags].concat()).unwrap();
+            let action = plan(&command).unwrap().1;
+            assert_eq!(action["input_timing"], expected);
+            assert!(serde_json::from_value::<Action>(action).is_ok());
+        }
+        for flags in [
+            vec!["--seed", "42"],
+            vec!["--speed", "2"],
+            vec!["--typo-correction"],
+            vec!["--human", "--interval-ms", "50"],
+            vec!["--human", "--speed", "NaN"],
+            vec!["--human", "--speed", "2.01"],
+        ] {
+            assert!(
+                parse(&[base.as_slice(), &flags].concat()).is_err(),
+                "{flags:?}"
+            );
+        }
+        let command =
+            parse(&[base.as_slice(), &["--human", "--typo-correction"]].concat()).unwrap();
+        assert!(plan(&command).is_err());
     }
 
     #[test]

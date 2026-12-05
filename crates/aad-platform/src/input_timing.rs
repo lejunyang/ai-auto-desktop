@@ -259,10 +259,155 @@ mod tests {
     }
 }
 
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+
+pub const MIN_TYPE_INTERVAL_MS: u32 = 1;
+pub const MAX_TYPE_INTERVAL_MS: u32 = 2_000;
 pub const TYPING_PLANNER_VERSION: u32 = 2;
 pub const MIN_TYPING_SPEED: f64 = 0.5;
 pub const MAX_TYPING_SPEED: f64 = 2.0;
 pub const MAX_TYPING_HOLD_MS: u32 = 300;
+
+/// Keeping the wire shape here gives native workflows and control the same
+/// validation rules without a dependency on either runner.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum InputTiming {
+    Fixed {
+        interval_ms: u32,
+    },
+    Timed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        speed: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seed: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        typo_correction: Option<bool>,
+    },
+}
+
+impl InputTiming {
+    pub fn validate(self) -> Result<(), &'static str> {
+        match self {
+            Self::Fixed { interval_ms }
+                if !(MIN_TYPE_INTERVAL_MS..=MAX_TYPE_INTERVAL_MS).contains(&interval_ms) =>
+            {
+                Err("interval_ms must be 1..=2000")
+            }
+            Self::Timed {
+                speed: Some(speed), ..
+            } if !(MIN_TYPING_SPEED..=MAX_TYPING_SPEED).contains(&speed) => {
+                Err("speed must be 0.5..=2")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn validate_text(self, keys: bool, text: &str) -> Result<(), &'static str> {
+        self.validate()?;
+        if matches!(
+            self,
+            Self::Timed {
+                typo_correction: Some(true),
+                ..
+            }
+        ) && (!keys || !text.bytes().all(|byte| matches!(byte, b' '..=b'~')))
+        {
+            return Err("typo_correction requires mode=keys and single-line ASCII text");
+        }
+        Ok(())
+    }
+
+    pub fn unsupported_message(self) -> &'static str {
+        match self {
+            Self::Fixed { .. } => "a fixed keystroke interval is only available on Linux X11",
+            Self::Timed { .. } => "human typing rhythm is only available on Linux X11",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputTiming {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{value::MapAccessDeserializer, Error, MapAccess, Visitor};
+
+        // A present null differs from an omitted field in the public schema.
+        fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default, deserialize_with = "present")]
+            interval_ms: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            speed: Option<f64>,
+            #[serde(default, deserialize_with = "present")]
+            seed: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            typo_correction: Option<bool>,
+        }
+
+        struct TimingObject;
+        impl<'de> Visitor<'de> for TimingObject {
+            type Value = Fields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an input_timing object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(MapAccessDeserializer::new(fields))
+            }
+        }
+
+        let Fields {
+            interval_ms,
+            speed,
+            seed,
+            typo_correction,
+        } = deserializer.deserialize_map(TimingObject)?;
+        let timing = if let Some(interval_ms) = interval_ms {
+            if speed.is_some() || seed.is_some() || typo_correction.is_some() {
+                return Err(D::Error::custom(
+                    "interval_ms is mutually exclusive with speed, seed and typo_correction",
+                ));
+            }
+            Self::Fixed { interval_ms }
+        } else {
+            Self::Timed {
+                speed,
+                seed,
+                typo_correction,
+            }
+        };
+        timing.validate().map_err(D::Error::custom)?;
+        Ok(timing)
+    }
+}
+
+pub fn typing_options_schema() -> Value {
+    json!({
+        "description": "Optional Linux X11 timing. Use a fixed interval or enable human typing rhythm with a seeded schedule.",
+        "oneOf": [
+            {
+                "type": "object", "additionalProperties": false, "required": ["interval_ms"],
+                "properties": {"interval_ms": {"type": "integer", "minimum": MIN_TYPE_INTERVAL_MS, "maximum": MAX_TYPE_INTERVAL_MS}}
+            },
+            {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "speed": {"type": "number", "minimum": MIN_TYPING_SPEED, "maximum": MAX_TYPING_SPEED, "default": 1},
+                    "seed": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Generated and reported when omitted."},
+                    "typo_correction": {"type": "boolean", "default": false, "description": "Allow one corrected typo in a provable ordinary single-line field, with mode=keys and ASCII text."}
+                }
+            }
+        ]
+    })
+}
 
 pub struct TypingRequest<'a> {
     pub chars: &'a [char],
