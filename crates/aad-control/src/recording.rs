@@ -780,14 +780,21 @@ fn checkpoint_wait(step: &Value) -> std::result::Result<CheckpointOutcome, Strin
     if name.contains("${{") {
         return Err("checkpoint element name contains template markers".into());
     }
-    let role = match action["locator"]["role"].as_str() {
-        Some(role) if role.trim().is_empty() => {
-            return Err("checkpoint element role is blank".into())
+    // A missing role keeps the locator optional; a present role must be a
+    // usable string. A wrong type must not silently fall back to name-only,
+    // which would replay a weaker condition than the operator declared.
+    let role = match action["locator"].get("role") {
+        None => None,
+        Some(Value::String(role)) => {
+            if role.trim().is_empty() {
+                return Err("checkpoint element role is blank".into());
+            }
+            if role.contains("${{") {
+                return Err("checkpoint element role contains template markers".into());
+            }
+            Some(role.clone())
         }
-        Some(role) if role.contains("${{") => {
-            return Err("checkpoint element role contains template markers".into())
-        }
-        role => role.map(str::to_string),
+        Some(_) => return Err("checkpoint element role must be a string".into()),
     };
     let within = action["within_ms"]
         .as_u64()
@@ -1461,5 +1468,43 @@ mod tests {
         let checkpoints = failure.details["checkpoints"].as_array().unwrap();
         assert_eq!(checkpoints[0]["source_row"], 2);
         assert_eq!(checkpoints[0]["reason"], "unsupported checkpoint schema");
+    }
+
+    #[test]
+    fn a_non_string_checkpoint_role_blocks_conversion() {
+        for wrong in [
+            json!(3),
+            json!(true),
+            json!(["status"]),
+            json!({"role": "status"}),
+        ] {
+            let mut broken = bound_checkpoint(2, Value::Null);
+            broken["action"]["locator"]["role"] = wrong.clone();
+            let recorded = rows(&[click_row(1, 100, "开始校验"), broken]);
+            let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+            assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID", "{wrong}");
+            let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+            assert_eq!(checkpoints[0]["source_row"], 2, "{wrong}");
+            assert_eq!(
+                checkpoints[0]["reason"], "checkpoint element role must be a string",
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_without_a_role_keeps_an_optional_locator() {
+        let mut checkpoint = bound_checkpoint(2, Value::Null);
+        checkpoint["action"]["locator"]
+            .as_object_mut()
+            .unwrap()
+            .remove("role");
+        let recorded = rows(&[click_row(1, 100, "开始校验"), checkpoint]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let wait = serde_json::to_value(&batch.steps[1]).unwrap();
+        assert_eq!(
+            wait["read"],
+            json!([{"as":"wait2_present","locator":{"name":"校验完成"},"property":"present"}])
+        );
     }
 }

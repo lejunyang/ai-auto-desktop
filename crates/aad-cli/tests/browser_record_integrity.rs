@@ -573,3 +573,59 @@ fn a_bad_checkpoint_stops_steps_and_leaves_saved_products_alone() {
         "a refused conversion must not write a recording or workflow"
     );
 }
+
+#[test]
+fn a_non_string_checkpoint_role_stops_steps_and_keeps_saved_products() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = vec![
+        baseline(),
+        click(1, "开始校验"),
+        step(
+            2,
+            "checkpoint",
+            json!({"schema":1,"mark_id":"m2","note":null,
+                "locator":{"role":42,"name":"校验完成"},
+                "within_ms":8000,"state":"bound","url":"https://example.test/"}),
+        ),
+        click(3, "继续"),
+    ];
+    write_recording(temp.path(), &rows, 4);
+    let recordings = tempfile::tempdir().unwrap();
+    let workflow = recordings.path().join("keep.workflow.json");
+    let recording = recordings.path().join("keep.recording.json");
+    fs::write(&workflow, "{\"kept\":\"workflow\"}").unwrap();
+    fs::write(&recording, "{\"kept\":\"recording\"}").unwrap();
+
+    let out = run(
+        temp.path(),
+        &[
+            "browser",
+            "record",
+            "steps",
+            "--out",
+            ".",
+            "--save",
+            "keep",
+            "--overwrite",
+        ],
+        Some(recordings.path()),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body = json(&out);
+    assert_eq!(body["error"]["code"], "RECORDING.CHECKPOINT_INVALID");
+    assert_eq!(body["error"]["checkpoints"][0]["source_row"], 2);
+    assert_eq!(
+        body["error"]["checkpoints"][0]["reason"],
+        "checkpoint element role must be a string"
+    );
+    assert_eq!(
+        fs::read_to_string(&workflow).unwrap(),
+        "{\"kept\":\"workflow\"}",
+        "a refused conversion must not replace the saved workflow"
+    );
+    assert_eq!(
+        fs::read_to_string(&recording).unwrap(),
+        "{\"kept\":\"recording\"}",
+        "a refused conversion must not replace the saved recording"
+    );
+}
