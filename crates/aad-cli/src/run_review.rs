@@ -23,7 +23,9 @@ fn inspect(mut input: impl BufRead) -> Result<Value, String> {
     let mut last = Value::Null;
     let mut action = Value::Null;
     let mut failed = Value::Null;
+    let mut failed_absorbed = false;
     let mut terminal = None;
+    let mut terminal_error = Value::Null;
     let mut torn = false;
     let mut line = Vec::new();
     let mut slowest = Vec::<(u64, Value)>::with_capacity(6);
@@ -105,12 +107,27 @@ fn inspect(mut input: impl BufRead) -> Result<Value, String> {
                     entry["wait"] = wait.clone();
                 }
                 failed = entry;
+                // The failure is unhandled until a matching handler absorbs it.
+                failed_absorbed = false;
+            }
+            // A handler that absorbs the failure lets the workflow continue or
+            // return, so the error stays as history but no longer stops the run.
+            Some("handler.finished") => {
+                if payload["absorbed"] == true && payload["id"] == failed["step"] {
+                    failed_absorbed = true;
+                }
             }
             Some("step.finished") if payload["status"] == "succeeded" => {
                 last = payload["id"].clone()
             }
-            Some("run.finished") => terminal = Some(payload["status"].clone()),
-            Some("run.failed") => terminal = Some(json!("failed")),
+            Some("run.finished") => {
+                terminal = Some(payload["status"].clone());
+                terminal_error = payload["error"].clone();
+            }
+            Some("run.failed") => {
+                terminal = Some(json!("failed"));
+                terminal_error = payload["error"].clone();
+            }
             _ => {}
         }
     }
@@ -118,10 +135,20 @@ fn inspect(mut input: impl BufRead) -> Result<Value, String> {
         return Err("no complete journal header".into());
     }
     let slowest_steps: Vec<_> = slowest.into_iter().map(|(_, step)| step).collect();
+    // Only the final, unabsorbed terminal error can say why the run stopped.
+    // A wait timeout that a handler absorbed and the workflow continued past
+    // stays in `last_action_error` as history but does not become the stop
+    // reason; neither does a later error of another kind.
+    let stopped_on_wait_timeout = terminal
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|status| status != "succeeded")
+        && terminal_error["details"]["wait"]["reason"] == "timeout"
+        && !failed_absorbed;
     let mut result = json!({"run_id":run,"plan_digest":digest,"status":terminal.unwrap_or(json!("no_final_event")),
         "last_completed_step":last,"unconfirmed_action":action,"last_action_error":failed,
         "last_complete_event":sequence,"partial_final_line":torn,"slowest_steps":slowest_steps});
-    if failed["wait"]["reason"] == "timeout" {
+    if stopped_on_wait_timeout {
         result["stopped_because"] = json!("wait_timeout");
     }
     Ok(result)
@@ -130,6 +157,23 @@ fn inspect(mut input: impl BufRead) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A wait that ran out, as both `action.failed` and the terminal
+    // `run.finished` error carry it.
+    const WAIT_ERROR: &str = r#"{"code":"STEP.CHECK_FAILED","message":"wait_validation 等待「校验完成」出现，2 秒内未满足","effect":"not_applied","details":{"wait":{"reason":"timeout","budget_ms":2000,"field":"validation_complete","locator":{"name":"校验完成"},"property":"present","expected":true}}}"#;
+    // A journal from before waits carried details: same failure, no wait.
+    const OLD_ERROR: &str = r#"{"code":"STEP.CHECK_FAILED","message":"field validation_complete did not match the expected value","effect":"not_applied"}"#;
+
+    fn event(seq: u64, kind: &str, payload: &str) -> String {
+        format!(
+            r#"{{"kind":"RunEvent","seq":{seq},"type":"{kind}","runId":"r","payload":{payload}}}"#
+        )
+    }
+
+    fn inspect_events(events: &[String]) -> Value {
+        inspect(format!("{}\n", events.join("\n")).as_bytes()).unwrap()
+    }
+
     #[test]
     fn tolerates_only_a_torn_final_line_and_keeps_unknown_input_visible() {
         let header = r#"{"kind":"RunEvent","seq":1,"type":"run.started","runId":"r","payload":{"plan_digest":"digest"}}"#;
@@ -146,14 +190,36 @@ mod tests {
     #[test]
     fn a_wait_timeout_reads_back_the_condition_and_budget() {
         let events = [
-            r#"{"kind":"RunEvent","seq":1,"type":"run.started","runId":"r","payload":{"plan_digest":"d"}}"#,
-            r#"{"kind":"RunEvent","seq":2,"type":"step.finished","runId":"r","payload":{"id":"rec1","status":"succeeded","elapsed_ms":120}}"#,
-            r#"{"kind":"RunEvent","seq":3,"type":"action.started","runId":"r","payload":{"id":"wait_validation","uses":"control.session.read@1"}}"#,
-            r#"{"kind":"RunEvent","seq":4,"type":"action.failed","runId":"r","payload":{"id":"wait_validation","uses":"control.session.read@1","error":{"code":"STEP.CHECK_FAILED","message":"wait_validation 等待「校验完成」出现，2 秒内未满足","effect":"not_applied","details":{"wait":{"reason":"timeout","budget_ms":2000,"field":"validation_complete","locator":{"name":"校验完成"},"property":"present","expected":true}}}}}"#,
-            r#"{"kind":"RunEvent","seq":5,"type":"step.finished","runId":"r","payload":{"id":"wait_validation","status":"failed","elapsed_ms":2001}}"#,
-            r#"{"kind":"RunEvent","seq":6,"type":"run.finished","runId":"r","payload":{"status":"failed"}}"#,
+            event(1, "run.started", r#"{"plan_digest":"d"}"#),
+            event(
+                2,
+                "step.finished",
+                r#"{"id":"rec1","status":"succeeded","elapsed_ms":120}"#,
+            ),
+            event(
+                3,
+                "action.started",
+                r#"{"id":"wait_validation","uses":"control.session.read@1"}"#,
+            ),
+            event(
+                4,
+                "action.failed",
+                &format!(
+                    r#"{{"id":"wait_validation","uses":"control.session.read@1","error":{WAIT_ERROR}}}"#
+                ),
+            ),
+            event(
+                5,
+                "step.finished",
+                r#"{"id":"wait_validation","status":"failed","elapsed_ms":2001}"#,
+            ),
+            event(
+                6,
+                "run.finished",
+                &format!(r#"{{"status":"failed","error":{WAIT_ERROR}}}"#),
+            ),
         ];
-        let result = inspect(format!("{}\n", events.join("\n")).as_bytes()).unwrap();
+        let result = inspect_events(&events);
         assert_eq!(result["status"], "failed");
         assert_eq!(result["last_completed_step"], "rec1");
         assert_eq!(result["stopped_because"], "wait_timeout");
@@ -170,16 +236,165 @@ mod tests {
         assert_eq!(error["wait"]["locator"], json!({"name": "校验完成"}));
         assert_eq!(error["wait"]["property"], "present");
         assert_eq!(error["wait"]["expected"], true);
+    }
 
-        // A journal written before waits carried details keeps its fields and
-        // gains neither a wait nor a stop reason.
-        let old = r#"{"kind":"RunEvent","seq":4,"type":"action.failed","runId":"r","payload":{"id":"wait_validation","uses":"control.session.read@1","error":{"code":"STEP.CHECK_FAILED","message":"field validation_complete did not match the expected value","effect":"not_applied"}}}"#;
-        let old_events: Vec<&str> = events
-            .iter()
-            .map(|event| if *event == events[3] { old } else { *event })
-            .collect();
-        let result = inspect(format!("{}\n", old_events.join("\n")).as_bytes()).unwrap();
+    #[test]
+    fn a_journal_from_before_wait_details_gains_no_stop_reason() {
+        let events = [
+            event(1, "run.started", r#"{"plan_digest":"d"}"#),
+            event(
+                2,
+                "action.started",
+                r#"{"id":"wait_validation","uses":"control.session.read@1"}"#,
+            ),
+            event(
+                3,
+                "action.failed",
+                &format!(
+                    r#"{{"id":"wait_validation","uses":"control.session.read@1","error":{OLD_ERROR}}}"#
+                ),
+            ),
+            event(
+                4,
+                "step.finished",
+                r#"{"id":"wait_validation","status":"failed","elapsed_ms":2001}"#,
+            ),
+            event(
+                5,
+                "run.finished",
+                &format!(r#"{{"status":"failed","error":{OLD_ERROR}}}"#),
+            ),
+        ];
+        let result = inspect_events(&events);
         assert_eq!(result["last_action_error"]["step"], "wait_validation");
+        assert!(result["last_action_error"].get("wait").is_none());
+        assert!(result.get("stopped_because").is_none());
+    }
+
+    #[test]
+    fn an_absorbed_wait_timeout_that_the_workflow_continues_past_is_not_a_stop_reason() {
+        let events = [
+            event(1, "run.started", r#"{"plan_digest":"d"}"#),
+            event(
+                2,
+                "action.started",
+                r#"{"id":"wait_validation","uses":"control.session.read@1"}"#,
+            ),
+            event(
+                3,
+                "action.failed",
+                &format!(
+                    r#"{{"id":"wait_validation","uses":"control.session.read@1","error":{WAIT_ERROR}}}"#
+                ),
+            ),
+            event(
+                4,
+                "handler.started",
+                r#"{"id":"wait_validation","mode":"continue"}"#,
+            ),
+            event(
+                5,
+                "handler.finished",
+                r#"{"id":"wait_validation","absorbed":true}"#,
+            ),
+            // An absorbed step emits no succeeded `step.finished`; the next
+            // step's completion is what moves `last_completed_step` forward.
+            event(
+                6,
+                "step.finished",
+                r#"{"id":"rec2","status":"succeeded","elapsed_ms":40}"#,
+            ),
+            event(7, "run.finished", r#"{"status":"succeeded","error":null}"#),
+        ];
+        let result = inspect_events(&events);
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["last_completed_step"], "rec2");
+        // The absorbed failure stays visible as history...
+        assert_eq!(result["last_action_error"]["step"], "wait_validation");
+        assert_eq!(result["last_action_error"]["wait"]["reason"], "timeout");
+        // ...but it did not stop the run.
+        assert!(result.get("stopped_because").is_none());
+    }
+
+    #[test]
+    fn a_handler_that_returns_successfully_is_not_a_stop_reason() {
+        let events = [
+            event(1, "run.started", r#"{"plan_digest":"d"}"#),
+            event(
+                2,
+                "action.started",
+                r#"{"id":"wait_validation","uses":"control.session.read@1"}"#,
+            ),
+            event(
+                3,
+                "action.failed",
+                &format!(
+                    r#"{{"id":"wait_validation","uses":"control.session.read@1","error":{WAIT_ERROR}}}"#
+                ),
+            ),
+            event(
+                4,
+                "handler.started",
+                r#"{"id":"wait_validation","mode":"return"}"#,
+            ),
+            event(
+                5,
+                "handler.finished",
+                r#"{"id":"wait_validation","absorbed":true}"#,
+            ),
+            event(6, "run.finished", r#"{"status":"succeeded","error":null}"#),
+        ];
+        let result = inspect_events(&events);
+        assert_eq!(result["status"], "succeeded");
+        assert!(result.get("stopped_because").is_none());
+    }
+
+    #[test]
+    fn a_later_error_of_another_kind_is_the_stop_reason_not_the_absorbed_wait() {
+        let later = r#"{"code":"CONTROL.NOT_FOUND","message":"missing","effect":"not_applied"}"#;
+        let events = [
+            event(1, "run.started", r#"{"plan_digest":"d"}"#),
+            event(
+                2,
+                "action.started",
+                r#"{"id":"wait_validation","uses":"control.session.read@1"}"#,
+            ),
+            event(
+                3,
+                "action.failed",
+                &format!(
+                    r#"{{"id":"wait_validation","uses":"control.session.read@1","error":{WAIT_ERROR}}}"#
+                ),
+            ),
+            event(
+                4,
+                "handler.finished",
+                r#"{"id":"wait_validation","absorbed":true}"#,
+            ),
+            event(
+                5,
+                "action.started",
+                r#"{"id":"rec2","uses":"control.session.act@1"}"#,
+            ),
+            event(
+                6,
+                "action.failed",
+                &format!(r#"{{"id":"rec2","uses":"control.session.act@1","error":{later}}}"#),
+            ),
+            event(
+                7,
+                "step.finished",
+                r#"{"id":"rec2","status":"failed","elapsed_ms":30}"#,
+            ),
+            event(
+                8,
+                "run.finished",
+                &format!(r#"{{"status":"failed","error":{later}}}"#),
+            ),
+        ];
+        let result = inspect_events(&events);
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["last_action_error"]["step"], "rec2");
         assert!(result["last_action_error"].get("wait").is_none());
         assert!(result.get("stopped_because").is_none());
     }
