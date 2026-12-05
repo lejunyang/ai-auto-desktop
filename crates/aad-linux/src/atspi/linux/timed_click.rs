@@ -208,6 +208,7 @@ impl LinuxBackend {
             cleanup_grace: CLEANUP,
             deadline: dispatch_deadline,
             token: self.cancellation.as_ref(),
+            timing: None,
             validation: anchored_helper::Validation::Worker {
                 busy: self.path_validation_busy.clone(),
                 validate: validate_phase,

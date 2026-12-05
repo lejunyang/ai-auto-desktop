@@ -87,7 +87,7 @@ def fixture(role, state_file):
     window.add(box)
     entries = {}
     switched = set()
-    delayed = set()
+    delayed = {}
     current_case = None
     trigger = state_file.with_suffix(".switch")
     pause_x_queue = state_file.with_suffix(".pause-x-queue")
@@ -99,7 +99,8 @@ def fixture(role, state_file):
         return current
 
     def delay_x_events(current, source):
-        delayed.add(current["case"])
+        case = current["case"]
+        delayed[case] = delayed.get(case, 0) + 1
         # Keep X events queued while the main loop can still answer AT-SPI.
         assert source.get_name().startswith("GDK X11 Event source")
         priority = source.get_priority()
@@ -126,7 +127,7 @@ def fixture(role, state_file):
         current = event("key_" + phase, target=tag, key=Gdk.keyval_name(ev.keyval),
                         keycode=ev.hardware_keycode, state=int(ev.state), x_time_ms=ev.time)
         if (owner and tag == "Target entry" and phase == "down" and current.get("queue_delay_ms")
-                and current["case"] not in delayed):
+                and delayed.get(current["case"], 0) < current.get("queue_delay_strokes", 1)):
             delay_x_events(current, GLib.main_current_source())
         if owner and tag == "Target entry" and phase == "up" and current.get("switch"):
             if current["case"] not in switched:
@@ -260,9 +261,13 @@ class MCP:
 
 
 def helper_proxy(state_file, helper, args):
-    """Switch focus at a native preflight or first element proof."""
+    """Stage fixture conditions at a native preflight or first element proof."""
     current = json.loads(state_file.read_text())
     case = current["case"]
+    if args[0] == "type-text" and "helper_start_remaining_ms" in current:
+        deadline = int(args[args.index("--deadline-monotonic-ns") + 1])
+        start_at = deadline - current["helper_start_remaining_ms"] * 1_000_000
+        time.sleep(max(0, start_at - time.monotonic_ns()) / 1_000_000_000)
     if case == "first_stroke_cross_window" and args[0] == "focus-info":
         x = X11()
         assert x.focused() == current["owner_xid"]
@@ -301,6 +306,16 @@ def helper_proxy(state_file, helper, args):
         return child.wait()
 
 
+def install_helper_proxy(state_file, helper):
+    proxy = state_file.with_name("helper")
+    proxy_args = [sys.executable, str(Path(__file__).resolve()), "helper-proxy",
+                  str(state_file), helper]
+    proxy.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                     f"os.execv({sys.executable!r}, {proxy_args!r} + sys.argv[1:])\n")
+    proxy.chmod(0o700)
+    return str(proxy)
+
+
 def trial(aad, helper, out, baseline, scenario):
     with tempfile.TemporaryDirectory(prefix="aad-element-focus-") as scratch, ExitStack() as stack:
         root = Path(scratch)
@@ -322,13 +337,7 @@ def trial(aad, helper, out, baseline, scenario):
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                             str(Path(__file__).with_name("x11_text_ping_marker.c")),
                             "-ldl", "-o", str(root / "text-ping-marker.so")], check=True)
-        proxy = root / "helper"
-        proxy_args = [sys.executable, str(Path(__file__).resolve()), "helper-proxy",
-                      str(state_file), helper]
-        proxy.write_text(f"#!{sys.executable}\nimport os, sys\n"
-                         f"os.execv({sys.executable!r}, {proxy_args!r} + sys.argv[1:])\n")
-        proxy.chmod(0o700)
-        os.environ["AAD_LINUX_XTEST_HELPER"] = str(proxy)
+        os.environ["AAD_LINUX_XTEST_HELPER"] = install_helper_proxy(state_file, helper)
         log = stack.enter_context((out / "mcp.ndjson").open("w"))
         checkpoints = stack.enter_context((out / "checks.ndjson").open("w"))
         diagnostics = stack.enter_context((out / "diagnostics.log").open("w"))
