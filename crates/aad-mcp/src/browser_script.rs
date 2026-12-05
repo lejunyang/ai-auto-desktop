@@ -166,6 +166,7 @@ impl Page {
         self.request(Operation::Act {
             target,
             action: Action::Click {
+                input_timing: None,
                 fraction: Some(Fraction { fx: 0.5, fy: 0.5 }),
                 button: None,
                 count: None,
@@ -252,7 +253,7 @@ impl Page {
         self.resource_id = self.openers.pop().unwrap();
         Ok(Value::Null)
     }
-    fn request(&self, operation: Operation) -> Result<Value> {
+    fn request_timeout_ms(&self) -> Result<u64> {
         let ms = self
             .deadline
             .saturating_duration_since(Instant::now())
@@ -260,8 +261,13 @@ impl Page {
         if ms == 0 || self.stop.is_cancelled() {
             return Err(stopped(&self.stop));
         }
+        Ok(ms.min(aad_control::MAX_TIMEOUT_MS.into()) as u64)
+    }
+
+    fn request(&self, operation: Operation) -> Result<Value> {
+        let timeout_ms = self.request_timeout_ms()?;
         let mut request = Request::new(Some(self.session.id().to_owned()), operation);
-        request.timeout_ms = ms.min(aad_control::MAX_TIMEOUT_MS.into()) as u64;
+        request.timeout_ms = timeout_ms;
         let reply = self
             .session
             .execute_cancellable(&request, self.stop.clone());

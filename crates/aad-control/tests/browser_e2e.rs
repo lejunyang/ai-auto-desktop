@@ -43,7 +43,7 @@ const PAGE: &str = r#"<!doctype html><html><body>
 <div aria-label="Log" style="height:40px;overflow:auto" onscroll="document.getElementById('status').value='scrolled:'+(this.scrollTop>0)"><div style="height:400px">rows</div></div>
 <div style="position:relative"><button aria-label="Covered">Covered</button><div style="position:absolute;inset:0;background:white"></div></div>
 <a href="/second" aria-label="Second page">second</a>
-<a href="/download" aria-label="Get report">report</a>
+<a href="/download?token=fixture-token&amp;signature=fixture-signature" aria-label="Get report">report</a>
 <button aria-label="Popup" onclick="window.open('/second','_blank','popup')">Popup</button>
 <button aria-label="Ask" onclick="document.getElementById('status').value='answer:'+prompt('Your name?','guest')">Ask</button>
 <button aria-label="Sure" onclick="document.getElementById('status').value='confirm:'+confirm('Sure?')">Sure</button>
@@ -1332,6 +1332,7 @@ fn fractions_stay_relative_to_the_full_element_when_the_viewport_clips_it() {
         true
     );
     let click = |fraction| Action::Click {
+        input_timing: None,
         button: None,
         count: None,
         fraction,
@@ -1423,6 +1424,7 @@ fn bounded_holds_have_real_durations_and_release_on_focus_occlusion_and_cancel()
         hold_ms: Some(180),
     };
     let held_click = || Action::Click {
+        input_timing: None,
         button: None,
         count: None,
         fraction: None,
@@ -1717,10 +1719,12 @@ fn drag_paths_preflight_every_anchor_and_release_after_mutation_timeout_or_cance
         document.addEventListener('mouseup',e=>window.pathEvents.push(['up',e.buttons,e.isTrusted]));
         pathCanvas.addEventListener('mousemove',e=>{
             if(e.buttons!==1)return;window.pathEvents.push(['move',e.buttons,e.isTrusted]);
+            // Slow each move enough for the long path to exceed its deadline, but
+            // let the renderer handle cleanup between moves.
+            if(window.pathFailure==='timeout'){const until=performance.now()+60;while(performance.now()<until){}}
             if(window.pathEvents.filter(e=>e[0]==='move').length!==1)return;
             if(window.pathFailure==='overlay'){const b=pathCanvas.getBoundingClientRect(),cover=document.createElement('div');cover.id='path-cover';cover.style=`position:fixed;left:${b.left+250}px;top:${b.top+160}px;width:40px;height:40px;background:white;z-index:999`;document.body.append(cover);}
             if(window.pathFailure==='move')pathCanvas.style.marginLeft='20px';
-            if(window.pathFailure==='timeout'){const until=performance.now()+400;while(performance.now()<until){}}
         });true"#
         ),
         true
@@ -1766,10 +1770,27 @@ fn drag_paths_preflight_every_anchor_and_release_after_mutation_timeout_or_cance
         ),
         true
     );
+    let wait_for_event = |kind: &str| {
+        let mut client = fixture.client();
+        let until = Instant::now() + Duration::from_secs(3);
+        client.set_deadline(until);
+        let mut events = Vec::new();
+        loop {
+            let observed = client
+                .eval("window.pathEvents")
+                .unwrap_or_else(|e| panic!("waiting for {kind}: {e}; last events: {events:?}"));
+            events = serde_json::from_value::<Vec<Value>>(observed["result"]["value"].clone())
+                .unwrap_or_else(|e| panic!("reading path events: {e}; response: {observed}"));
+            if events.iter().any(|event| event[0] == kind) {
+                break events;
+            }
+            assert!(Instant::now() < until, "waiting for {kind}: {events:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     for (mode, code) in [
         ("overlay", "CONTROL.OCCLUDED"),
         ("move", "CONTROL.STALE_TARGET"),
-        ("timeout", "BROWSER.CDP_ERROR"),
     ] {
         assert_eq!(
             page_value(
@@ -1786,33 +1807,28 @@ fn drag_paths_preflight_every_anchor_and_release_after_mutation_timeout_or_cance
                 action: surface_path(&target, &[(0.1, 0.9), (0.9, 0.9)], None),
                 verify: None,
             },
-            if mode == "timeout" { 300 } else { 3000 },
+            3000,
         );
-        assert_eq!(result.error.as_ref().unwrap()["code"], code, "{result:?}");
-        if mode == "timeout" {
-            assert!(
-                result.error.as_ref().unwrap()["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("deadline"),
-                "{result:?}"
-            );
-        }
+        let error = result
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("{mode}: {result:?}"));
+        assert_eq!(error["code"], code, "{mode}: {result:?}");
         assert_eq!(
-            result.error.unwrap()["details"]["pointer_button_released"],
-            true
+            error["details"]["pointer_button_released"], true,
+            "{mode}: {result:?}"
         );
         assert_eq!(
-            page_value(&fixture, "window.pathEvents"),
-            json!([["down", 1, true], ["move", 1, true], ["up", 0, true]])
+            wait_for_event("up"),
+            [
+                json!(["down", 1, true]),
+                json!(["move", 1, true]),
+                json!(["up", 0, true])
+            ],
+            "{mode}: {result:?}"
         );
         assert_eq!(page_value(&fixture,"document.getElementById('path-cover')?.remove();pathCanvas.style.marginLeft='0';true"),true);
     }
-    assert_eq!(
-        page_value(&fixture, "window.pathEvents=[];window.pathFailure='';true"),
-        true
-    );
-    let target = get_target();
     let points: Vec<_> = (0..32)
         .map(|index| {
             if index % 2 == 0 {
@@ -1822,36 +1838,70 @@ fn drag_paths_preflight_every_anchor_and_release_after_mutation_timeout_or_cance
             }
         })
         .collect();
-    let request = Request::new(
-        Some(session.id().into()),
-        Operation::Act {
+    for (mode, code) in [
+        ("timeout", "CONTROL.TIMEOUT"),
+        ("cancel", "CONTROL.CANCELLED"),
+    ] {
+        assert_eq!(
+            page_value(
+                &fixture,
+                &format!("window.pathEvents=[];window.pathFailure='{mode}';true")
+            ),
+            true
+        );
+        let target = get_target();
+        let operation = Operation::Act {
             target: target.clone(),
             action: surface_path(&target, &points, None),
             verify: None,
-        },
-    );
-    let request_id = request.request_id.clone();
-    let worker_session = session.clone();
-    let worker = std::thread::spawn(move || worker_session.execute(&request));
-    let until = Instant::now() + Duration::from_secs(3);
-    while page_value(&fixture, "window.pathEvents.some(e=>e[0]==='move')") != true {
-        assert!(Instant::now() < until, "path never started");
-        std::thread::sleep(Duration::from_millis(5));
+        };
+        let result = if mode == "timeout" {
+            call_within(&session, operation, 1500)
+        } else {
+            let request = Request::new(Some(session.id().into()), operation);
+            let request_id = request.request_id.clone();
+            let worker_session = session.clone();
+            let worker = std::thread::spawn(move || worker_session.execute(&request));
+            let events = wait_for_event("move");
+            assert!(
+                session.cancel(&request_id),
+                "cancel {request_id}: {events:?}"
+            );
+            worker.join().unwrap()
+        };
+        let error = result
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("{mode}: {result:?}"));
+        assert_eq!(error["code"], code, "{mode}: {result:?}");
+        if mode == "timeout" {
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("deadline")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            error["details"]["pointer_button_released"], true,
+            "{mode}: {result:?}"
+        );
+        let events = wait_for_event("up");
+        // The complete path has one move per anchor plus the destination.
+        assert!(
+            (3..points.len() + 3).contains(&events.len()),
+            "{mode}: {events:?}"
+        );
+        assert_eq!(events[0], json!(["down", 1, true]), "{mode}: {events:?}");
+        for event in &events[1..events.len() - 1] {
+            assert_eq!(*event, json!(["move", 1, true]), "{mode}: {events:?}");
+        }
+        assert_eq!(
+            events.last(),
+            Some(&json!(["up", 0, true])),
+            "{mode}: {events:?}"
+        );
     }
-    assert!(session.cancel(&request_id));
-    let result = worker.join().unwrap();
-    assert_eq!(result.error.as_ref().unwrap()["code"], "CONTROL.CANCELLED");
-    assert_eq!(
-        result.error.unwrap()["details"]["pointer_button_released"],
-        true
-    );
-    let events = page_value(&fixture, "window.pathEvents");
-    let events = events.as_array().unwrap();
-    assert_eq!(events.last().unwrap(), &json!(["up", 0, true]));
-    assert!(
-        events.len() < 35,
-        "cancelled path should not finish all its moves"
-    );
 }
 
 #[test]
@@ -2132,6 +2182,7 @@ fn pointer_modifiers_reach_click_drag_and_drop_without_keyboard_state() {
             "canvas",
             "Modified surface",
             Action::Click {
+                input_timing: None,
                 hold_ms: None,
                 button: None,
                 count: None,
@@ -2342,6 +2393,7 @@ fn controls_inside_open_shadow_roots_are_observed_and_operated() {
         "button",
         "Go",
         Action::Click {
+            input_timing: None,
             hold_ms: None,
             modifiers: Vec::new(),
             button: None,
@@ -2383,6 +2435,7 @@ fn frame_of(session: &Session, wanted: impl Fn(&Value) -> bool) -> Value {
 }
 fn trusted_click() -> Action {
     Action::Click {
+        input_timing: None,
         hold_ms: None,
         modifiers: Vec::new(),
         button: None,
@@ -2431,6 +2484,7 @@ fn frames_in_and_out_of_process_take_trusted_pointer_and_keyboard_input() {
         "button",
         "CrossButton",
         Action::Click {
+            input_timing: None,
             hold_ms: None,
             modifiers: Vec::new(),
             button: Some(Button::Right),
@@ -3481,6 +3535,7 @@ fn tabs_open_front_and_close_and_popups_name_their_opener() {
         &session,
         popup,
         Action::Click {
+            input_timing: None,
             hold_ms: None,
             modifiers: Vec::new(),
             button: None,
@@ -3633,26 +3688,31 @@ fn downloads_land_in_the_session_directory_and_are_listed() {
     // The fixture launched this one, so the session routes its downloads.
     // Chromium resets the download setting when any browser-level DevTools
     // client goes away, here the one above; the session sets it again.
-    let backend = Arc::new(BrowserBackend::launched(fixture.port));
-    let session = Session::new(
-        vec![backend.clone()],
+    let session = Session::native_with_browser(
         Policy {
             allow_input: true,
             ..Default::default()
         },
+        None,
     );
+    session.attach_launched_browser(fixture.port).unwrap();
     let main = main_of(&session, &fixture.page_id);
     let ready = wait_until(&session, &main, "Name", WaitCondition::Appears);
     assert!(ready.error.is_none(), "{ready:?}");
-    let before = backend.downloads(Duration::from_secs(5)).unwrap();
+    let before = session.browser_downloads(Duration::from_secs(5)).unwrap();
     assert_eq!(before["tracking"], true, "{before}");
     assert_eq!(before["downloads"], json!([]));
     let observed = observe(&session, &main);
     let link = find(&session, &observed, "link", "Get report");
-    assert!(act(&session, link, Action::click()).error.is_none());
+    let clicked = act(&session, link, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    let clicked = clicked.data.unwrap();
+    assert!(clicked["backend_result"].get("download_source").is_none());
+    assert!(!clicked.to_string().contains("fixture-token"));
+    assert!(!clicked.to_string().contains("fixture-signature"));
     let deadline = Instant::now() + Duration::from_secs(10);
     let item = loop {
-        let listed = backend.downloads(Duration::from_secs(5)).unwrap();
+        let listed = session.browser_downloads(Duration::from_secs(5)).unwrap();
         if let Some(done) = listed["downloads"]
             .as_array()
             .unwrap()
@@ -3665,18 +3725,62 @@ fn downloads_land_in_the_session_directory_and_are_listed() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(item["suggested_filename"], "report.txt");
-    assert!(item["url"].as_str().unwrap().ends_with("/download"));
+    assert_eq!(
+        item["url"],
+        format!(
+            "{}download?token=fixture-token&signature=fixture-signature",
+            fixture.url
+        )
+    );
     assert_eq!(item["received_bytes"], 15);
     let saved = PathBuf::from(item["path"].as_str().unwrap());
     assert!(saved.starts_with(before["directory"].as_str().unwrap()));
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "downloaded body");
     // The page itself stayed where it was.
-    assert_eq!(status(&observe(&session, &main)), "ready");
+    let observed = observe(&session, &main);
+    assert_eq!(status(&observed), "ready");
+    // Export can still attribute a second download from the exact same link.
+    let cursor = session.download_cursor(Duration::from_secs(5)).unwrap();
+    cursor.require_idle().unwrap();
+    let link = find(&session, &observed, "link", "Get report");
+    let expected = aad_control::browser::export::ExpectedFile {
+        filename: "report.txt".into(),
+        bytes: None,
+        sha256: None,
+    };
+    let source = session
+        .click_for_export(link, &expected, 5000, Default::default())
+        .unwrap();
+    let frame = observed["metadata"]["frame_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let verified = loop {
+        if let Some(file) = session
+            .poll_export(
+                &cursor,
+                frame,
+                source.as_ref(),
+                &expected,
+                Duration::from_secs(5),
+                || Ok(()),
+            )
+            .unwrap()
+        {
+            break file;
+        }
+        assert!(Instant::now() < deadline, "no verified export");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(verified["attribution"], "link_url");
+    assert_ne!(verified["guid"], item["guid"]);
+    assert_eq!(
+        std::fs::read_to_string(verified["path"].as_str().unwrap()).unwrap(),
+        "downloaded body"
+    );
     // Releasing hands the browser its own setting back; nothing is routed after.
-    backend.release_downloads();
-    let released = backend.downloads(Duration::from_secs(5)).unwrap();
+    session.release_browser_downloads();
+    let released = session.browser_downloads(Duration::from_secs(5)).unwrap();
     assert_eq!(released["tracking"], false, "{released}");
-    assert_eq!(released["downloads"].as_array().unwrap().len(), 1);
+    assert_eq!(released["downloads"].as_array().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(before["directory"].as_str().unwrap());
 }
 
@@ -3932,7 +4036,11 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
     let observed = observe(&session, main);
     assert_eq!(status(&observed), "key:true");
     let target = find(&session, &observed, "button", "Save");
-    assert!(act(&session, target, Action::click()).error.is_none());
+    let clicked = act(&session, target, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    assert!(clicked.data.unwrap()["backend_result"]
+        .get("download_source")
+        .is_none());
     let observed = observe(&session, main);
     assert_eq!(status(&observed), "clicked:false");
     // Choices: a list box by label or value, a checkbox both ways, a radio only on.
@@ -3988,6 +4096,7 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
         &session,
         target,
         Action::Click {
+            input_timing: None,
             hold_ms: None,
             modifiers: Vec::new(),
             button: Some(Button::Right),
@@ -4003,6 +4112,7 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
         &session,
         target,
         Action::Click {
+            input_timing: None,
             hold_ms: None,
             modifiers: Vec::new(),
             button: None,
@@ -4076,6 +4186,7 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
         &session,
         target,
         Action::Click {
+            input_timing: None,
             hold_ms: None,
             modifiers: Vec::new(),
             button: None,

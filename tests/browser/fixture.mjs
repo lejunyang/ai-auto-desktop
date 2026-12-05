@@ -2,8 +2,10 @@ import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+
+export const cli = process.env.AAD_TEST_CLI || resolve('target/debug/aad');
 
 export async function connect(url) {
   const ws = new WebSocket(url), pending = new Map(), events = [];

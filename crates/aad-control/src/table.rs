@@ -345,6 +345,7 @@ impl Session {
                 verify: None,
             },
             context,
+            None,
         )?;
 
         // Wait for a changed row window (or a moved virtual viewport).

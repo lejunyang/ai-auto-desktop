@@ -1,6 +1,6 @@
 use super::{failure, Page, Result};
 use aad_control::browser::export::ExpectedFile;
-use aad_control::{Action, Expect, Locator, Operation, Target, View};
+use aad_control::{Expect, Locator, Operation, Target, View};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -147,11 +147,15 @@ impl Page {
             .download_cursor(remaining("before download click")?)
             .map_err(|err| err.to_json())?;
         cursor.require_idle().map_err(|err| err.to_json())?;
-        self.request(Operation::Act {
-            target,
-            action: Action::click(),
-            verify: None,
-        })?;
+        let source = self
+            .session
+            .click_for_export(
+                target,
+                &spec.expected,
+                self.request_timeout_ms()?,
+                self.stop.clone(),
+            )
+            .map_err(|err| err.to_json())?;
         self.writes += 1;
         loop {
             let left = remaining(
@@ -159,17 +163,30 @@ impl Page {
             )?;
             let file = self
                 .session
-                .poll_export(&cursor, &frame, &spec.expected, left, || {
-                    if self.stop.is_cancelled() || Instant::now() >= self.deadline {
-                        Err(aad_control::error(
-                            "BROWSER.EXPORT_INTERRUPTED",
-                            "file verification interrupted",
-                        ))
+                .poll_export(
+                    &cursor,
+                    &frame,
+                    source.as_ref(),
+                    &spec.expected,
+                    left,
+                    || {
+                        if self.stop.is_cancelled() || Instant::now() >= self.deadline {
+                            Err(aad_control::error(
+                                "BROWSER.EXPORT_INTERRUPTED",
+                                "file verification interrupted",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .map_err(|err| {
+                    if err.code == "BROWSER.EXPORT_AMBIGUOUS" {
+                        err.with_effect("applied").to_json()
                     } else {
-                        Ok(())
+                        err.to_json()
                     }
-                })
-                .map_err(|err| err.to_json())?;
+                })?;
             if let Some(file) = file {
                 return Ok(
                     json!({"verified":true,"task_id":spec.task_id,"scope":{"role":scope.role,"name":scope.name},

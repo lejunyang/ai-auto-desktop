@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
-import {clickPickerButton, fixture} from './fixture.mjs';
+import {clickPickerButton, cli, fixture} from './fixture.mjs';
 import {verifyDirectory} from './portal-directory.mjs';
 
 const exec=promisify(execFile);
@@ -53,7 +53,7 @@ test('Chromium reads and saves files through an already-open KDE Wayland portal'
   t.after(()=>p.close());
   const source=join(root,'source 文 件.txt'), destination=join(root,'new 文 件.txt'), denied=join(root,'empty');
   await mkdir(denied);await writeFile(source,'KDE source bytes');
-  const run=(command,file,{grant=root,browser=p,native=false}={})=>exec(process.env.AAD_TEST_CLI,[
+  const run=(command,file,{grant=root,browser=p,native=false}={})=>exec(cli,[
     '--compact','browser',command,'--cdp-port',String(browser.port),'--page',browser.target.id,'--allow-input',
     command==='save-as'?'--allow-save-dir':'--allow-upload-dir',grant,'--file',file,...(native?['--native-file']:[])
   ],{env:{...process.env,AAD_CONTROL_LEASE_DIR:join(root,'leases')}});

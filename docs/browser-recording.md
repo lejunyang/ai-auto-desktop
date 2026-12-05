@@ -184,13 +184,22 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 ### 回放时换一份附件
 
-网页通过 HTML 文件输入框打开选择器时，可以手动选择文件。录制器将确认的选择导出为一个 `upload` 步骤，回放时再指定这一批要用的文件。用 `aad browser record steps` 查看该步的 `input.name`。例如录到的名字是 `rec1_files`，可这样换一份附件再运行：
+网页通过 HTML 文件输入框打开选择器时，可以手动选择文件。录制器将确认的选择导出为一个 `upload` 步骤。
+回放时，附件输入必填。用 `aad workflows 报销附件` 查看保存的工作流，`inputs` 中对应项的
+`schema` 是字符串数组。`cli_example` 给出带实际键名的 `--inputs`、上传目录授权和回放所需的两项桌面权限。
+将占位值替换成一个或多个已授权目录内的绝对文件路径。假设输入键为 `rec1_files`，可这样换一份附件再运行。
 
 ```powershell
 $dir = (Resolve-Path ./invoices).Path
 $inputs = @{rec1_files = @((Join-Path $dir '新版发票.pdf'))} | ConvertTo-Json -Compress
 aad run 报销附件 --permission desktop.observe --permission desktop.input --allow-upload-dir $dir --inputs $inputs
 ```
+
+漏填附件或传入单个路径字符串时，`error.details.inputs_json` 给出同一格式的模板，`error.hint` 提示所需授权。
+将附件键补进原输入对象后，提交完整对象重试。
+通过 MCP 回放时，从 `describe_workflow` 的 `inputs_template` 构造 `run_workflow` 的 `inputs`。
+上传目录由服务方在启动时用 `aad mcp --allow-input --allow-upload-dir <DIR>` 授权，
+可用 `control_capabilities` 查看 `upload_dirs`。
 
 上传步骤只保存控件位置和参数名。页面自己显示的文件名、网络正文和截图仍按这次录制的证据设置采集。取消选择时会跳过该次上传。无法确认哪个文件框完成了选择时，会给出原因供审阅。
 

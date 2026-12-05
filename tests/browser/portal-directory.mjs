@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
-import {clickPickerButton, fixture} from './fixture.mjs';
+import {clickPickerButton, cli, fixture} from './fixture.mjs';
 
 const exec = promisify(execFile);
 
@@ -19,7 +19,7 @@ export async function verifyDirectory(page, root, handle, t) {
   await writeFile(join(directory, 'marker.txt'), 'directory upload fixture');
   const args = ['--compact', 'browser', 'choose-directory', '--page', page.target.id,
     '--cdp-port', String(page.port), '--allow-input', '--directory', directory, '--allow-directory'];
-  const run = grant => exec(process.env.AAD_TEST_CLI, [...args, grant],
+  const run = grant => exec(cli, [...args, grant],
     {env: {...process.env, AAD_CONTROL_LEASE_DIR: join(root, 'leases')}});
   const other = join(root, 'other');
   await mkdir(other);
@@ -60,7 +60,7 @@ export async function verifyFolderUpload(t, getHandle) {
   await mkdir(source);
   const marker = join(source, 'marker.txt');
   await writeFile(marker, 'original bytes');
-  const run = (...args) => exec(process.env.AAD_TEST_CLI,
+  const run = (...args) => exec(cli,
     ['--compact','browser','choose-directory','--page',page.target.id,'--cdp-port',String(page.port),
       '--allow-input', ...args], {env:{...process.env, AAD_CONTROL_LEASE_DIR:join(root,'leases')}});
   const upload = () => run('--allow-upload-tree',source,'--upload-tree-stage',stage);

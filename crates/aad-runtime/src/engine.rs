@@ -11,6 +11,7 @@
 //! * **Cleanup always runs.**  `finally` blocks execute on every exit path,
 //!   and a failure inside cleanup is suppressed onto the original error.
 
+use crate::inputs::{attach_error_guidance, attach_step_error_guidance};
 use crate::journal::{now_rfc3339, EventSink, Journal, RunResult, RunStatus};
 use crate::provider::ProviderRegistry;
 use crate::template;
@@ -252,6 +253,7 @@ impl<'a> Run<'a> {
                 Ok(flow)
             }
             Err(error) => {
+                let error = attach_step_error_guidance(&self.descriptor.raw, step, error);
                 let located = error.at_step(
                     &step.id,
                     Some(&step.path),
@@ -1454,14 +1456,15 @@ fn prepare_inputs(
         }
     }
     if !missing.is_empty() {
-        return Err(AutomationError::new(
+        let error = AutomationError::new(
             "INPUT.MISSING",
             format!("required inputs are missing: {}", missing.join(", ")),
         )
         .with_category("input")
         .with_phase("prepare")
         .with_effect("not_applied")
-        .with_detail("missing", json!(missing)));
+        .with_detail("missing", json!(missing));
+        return Err(attach_error_guidance(&descriptor.raw, error));
     }
 
     // An undeclared input is a typo far more often than an intention.
@@ -1751,6 +1754,7 @@ impl<'a> Segmented<'a> {
                 })
             }
             Err(error) => {
+                let error = attach_step_error_guidance(&self.state.descriptor.raw, &step, error);
                 let error = error.at_step(
                     &step.id,
                     Some(&step.path),

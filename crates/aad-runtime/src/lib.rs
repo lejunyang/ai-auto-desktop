@@ -10,6 +10,7 @@ pub mod cancellation;
 pub mod durable;
 pub mod durable_exec;
 pub mod engine;
+pub mod inputs;
 pub mod journal;
 pub mod provider;
 pub mod recordings;

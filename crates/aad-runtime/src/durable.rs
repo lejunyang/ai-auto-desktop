@@ -36,6 +36,9 @@ use sha2::{Digest, Sha256};
 mod writers;
 use writers::Writers;
 
+#[cfg(all(test, target_os = "linux"))]
+mod forked_writer_tests;
+
 /// The run store used when none is named.
 ///
 /// One per user, beside the saved workflows in `~/.ai-auto-desktop`, so a run
@@ -490,6 +493,15 @@ impl JournalStore {
         Ok(store)
     }
 
+    /// The file SQLite opened, including resolution of relative paths and file URIs.
+    pub fn database_path(&self) -> &Path {
+        self.connection
+            .path()
+            .filter(|name| !name.is_empty())
+            .map(Path::new)
+            .unwrap_or(&self.path)
+    }
+
     pub(crate) fn heartbeat_connection(&self, ttl_seconds: f64) -> Result<Self> {
         let wait_ms = self.busy_timeout.as_millis() as u32;
         Self::open_with_timeout(&self.path, wait_ms.min((ttl_seconds * 500.0) as u32))
@@ -584,11 +596,12 @@ impl JournalStore {
     fn write<T>(&self, body: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let deadline = Instant::now() + self.busy_timeout;
         let _turn = self.writers.enter(deadline)?;
-        let reservation = self.writers.reserve(deadline)?;
-        let transaction = self.retry_busy(deadline, || {
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
-        })?;
-        drop(reservation);
+        let transaction = {
+            let _reservation = self.writers.reserve(deadline)?;
+            self.retry_busy(deadline, || {
+                Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+            })?
+        };
         let result = body(&transaction)?;
         transaction.commit()?;
         Ok(result)

@@ -14,7 +14,10 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 mod cross_resource;
+mod timed_click;
 pub use cross_resource::{DragBetweenEndpoint, DragBetweenRequest};
+#[doc(hidden)]
+pub use timed_click::{TimedClickOptions, TimedClickRequest, TimedClickValidation};
 
 pub const PROVIDER_NAME: &str = "desktop.linux_atspi";
 pub const PROVIDER_VERSION: &str = "0.1.0";
@@ -82,10 +85,19 @@ pub struct NativeRef {
 
 /// A top-level window from the same freshly captured tree as an input target.
 /// This is an internal anchor, never a caller-provided coordinate or window id.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WindowAnchor {
     pub native: NativeRef,
     pub bounds: Bounds,
+    x11: Option<X11WindowBinding>,
+}
+
+/// Private platform state returned by the Linux backend for this observation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct X11WindowBinding {
+    client: u32,
+    proof: Value,
 }
 
 /// Private native path: source, intermediate anchors, then destination. Every
@@ -125,6 +137,26 @@ pub struct BackendSnapshot {
     pub truncated: bool,
     /// Bounded, content-free explanations for an incomplete capture.
     pub truncation_reasons: Vec<Value>,
+    /// Private geometry inventory used only for Qt/X11 window proof.
+    #[doc(hidden)]
+    pub qt_x11_windows: Option<Vec<QtX11Window>>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct QtX11Window {
+    native: NativeRef,
+    name: String,
+    raw: Bounds,
+    candidates: Vec<QtX11Client>,
+    unique_client: Option<QtX11Client>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QtX11Client {
+    xid: u32,
+    bounds: Bounds,
+    viewable: bool,
 }
 
 /// A pointer gesture, already validated, in X11's own button numbering.
@@ -160,6 +192,14 @@ impl Bounds {
 }
 
 pub trait AtspiBackend: Send + Sync {
+    #[doc(hidden)]
+    fn observe_x11_windows(
+        &self,
+        _snapshot: &mut BackendSnapshot,
+        _deadline: Instant,
+    ) -> BTreeMap<usize, X11WindowBinding> {
+        BTreeMap::new()
+    }
     fn read_table(
         &self,
         _target: &NativeRef,
@@ -173,6 +213,9 @@ pub trait AtspiBackend: Send + Sync {
         ))
     }
     fn supports_cross_resource_drag(&self) -> bool {
+        false
+    }
+    fn retains_resource_observations(&self) -> bool {
         false
     }
     fn qt_text_drop(&self, _request: DragBetweenRequest<'_>) -> Result<Value, AutomationError> {
@@ -337,6 +380,14 @@ pub trait AtspiBackend: Send + Sync {
             "native pointer_gesture helper is unavailable",
         ))
     }
+    #[doc(hidden)]
+    fn check_timed_click_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+        Err(timed_click::unsupported())
+    }
+    #[doc(hidden)]
+    fn timed_click(&self, _request: TimedClickRequest<'_>) -> Result<Value, AutomationError> {
+        Err(timed_click::unsupported())
+    }
     fn pointer_click_in_window(
         &self,
         target: &NativeRef,
@@ -387,6 +438,7 @@ pub trait AtspiBackend: Send + Sync {
         &self,
         target: &NativeRef,
         _window: Option<&WindowAnchor>,
+        _destination_window: Option<&WindowAnchor>,
         from: (i32, i32),
         to: (i32, i32),
         button: u8,
@@ -513,6 +565,7 @@ pub trait AtspiBackend: Send + Sync {
     fn window_action(
         &self,
         _target: &NativeRef,
+        _window: Option<&WindowAnchor>,
         _action: &str,
         _bounds: Bounds,
         _process_id: u32,
@@ -571,6 +624,7 @@ struct Scope {
 struct Record {
     public: Value,
     handles: BTreeMap<String, NativeRef>,
+    x11_windows: BTreeMap<String, X11WindowBinding>,
     fingerprints: BTreeMap<String, String>,
     members: BTreeSet<String>,
     application_selector: Map<String, Value>,
@@ -600,12 +654,16 @@ pub struct AtspiProvider {
 
 impl AtspiProvider {
     pub fn new(backend: Arc<dyn AtspiBackend>) -> Result<Self, AutomationError> {
-        let retain_resources = backend.supports_cross_resource_drag();
-        let document = if retain_resources {
+        let cross_resource_drag = backend.supports_cross_resource_drag();
+        let retain_resources = cross_resource_drag || backend.retains_resource_observations();
+        let mut document = if cross_resource_drag {
             cross_resource::enabled_manifest()
         } else {
             manifest_document()
         };
+        if retain_resources {
+            document["retains_resource_observations"] = json!(true);
+        }
         Ok(Self {
             backend,
             manifest: manifest::parse(&document).map_err(|reason| {
@@ -752,7 +810,7 @@ impl AtspiProvider {
                     200000,
                     "max_characters",
                 )? as usize;
-                let (_, _, node, native) = self.fresh_target(args, deadline, false)?;
+                let (_, _, node, native) = self.fresh_target(args, deadline, false, false)?;
                 if node["states"]["protected"] != false
                     || node["provenance"]["scope_context"] == true
                 {
@@ -966,7 +1024,19 @@ impl AtspiProvider {
         scope: Option<Scope>,
         deadline: Instant,
     ) -> Result<Record, AutomationError> {
-        let raw = match scope.as_ref() {
+        self.capture_scoped_with_window(selector, max_depth, max_nodes, scope, deadline, None)
+    }
+
+    fn capture_scoped_with_window(
+        &self,
+        selector: &Map<String, Value>,
+        max_depth: u32,
+        max_nodes: usize,
+        scope: Option<Scope>,
+        deadline: Instant,
+        pinned: Option<&WindowAnchor>,
+    ) -> Result<Record, AutomationError> {
+        let mut raw = match scope.as_ref() {
             Some(scope) => {
                 self.backend
                     .capture_scope(selector, &scope.root, max_depth, max_nodes, deadline)?
@@ -981,6 +1051,21 @@ impl AtspiProvider {
                 "backend exceeded the requested node limit",
             ));
         }
+        let mut observed_windows = match pinned {
+            None => self.backend.observe_x11_windows(&mut raw, deadline),
+            // The running helper rechecks the pinned XID and geometry before
+            // every event. Here the fresh AX tree must still contain the same
+            // native top-level accessible at that geometry.
+            Some(window) => raw
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| {
+                    node.native == window.native && node.bounds == Some(window.bounds)
+                })
+                .filter_map(|(index, _)| window.x11.clone().map(|proof| (index, proof)))
+                .collect(),
+        };
         let mut state = self
             .state
             .lock()
@@ -990,6 +1075,7 @@ impl AtspiProvider {
         let snapshot_id = format!("{}:{revision}", self.generation);
         let mut nodes = Vec::with_capacity(raw.nodes.len());
         let mut handles = BTreeMap::new();
+        let mut x11_windows = BTreeMap::new();
         let mut fingerprints = BTreeMap::new();
         let mut members = BTreeSet::new();
         let mut structural_members = BTreeSet::new();
@@ -1009,6 +1095,9 @@ impl AtspiProvider {
                 })
                 .transpose()?;
             let node_id = format!("n{index}");
+            if let Some(binding) = observed_windows.remove(&index) {
+                x11_windows.insert(node_id.clone(), binding);
+            }
             let in_scope = scope.as_ref().is_none_or(|scope| item.native == scope.root)
                 || parent_id
                     .as_ref()
@@ -1120,6 +1209,7 @@ impl AtspiProvider {
         let record = Record {
             public,
             handles,
+            x11_windows,
             fingerprints,
             members,
             application_selector: selector.clone(),
@@ -1271,11 +1361,12 @@ impl AtspiProvider {
         args: &Map<String, Value>,
         deadline: Instant,
         pin_invoke_name: bool,
+        pin_x11_window: bool,
     ) -> Result<(Record, String, Value, NativeRef), AutomationError> {
         let record = self.observed_record(args)?;
         // Reject invalid observed references before asking the backend for a
         // fresh tree. Both checks use the same identity/fingerprint rules.
-        let (_, observed, _) = Self::revalidate_target(args, &record, &record, deadline)?;
+        let (observed_id, observed, _) = Self::revalidate_target(args, &record, &record, deadline)?;
         let fresh = self.capture_scoped(
             &record.application_selector,
             record.max_depth,
@@ -1285,6 +1376,9 @@ impl AtspiProvider {
         )?;
         let (fresh_id, resolved, native) =
             Self::revalidate_target(args, &record, &fresh, deadline)?;
+        if pin_x11_window {
+            revalidate_x11_window(&record, &observed_id, &fresh, &fresh_id)?;
+        }
         // On a Chromium checkbox the default action can reverse while the
         // object, role and locator all remain identical.
         if pin_invoke_name {
@@ -1310,7 +1404,7 @@ impl AtspiProvider {
         let observed = self.observed_record(args)?;
         let (_, observed_node, _) = Self::revalidate_target(args, &observed, &observed, deadline)?;
         check_secret_target(&observed_node)?;
-        let (fresh, fresh_id, node, native) = self.fresh_target(args, deadline, false)?;
+        let (fresh, fresh_id, node, native) = self.fresh_target(args, deadline, false, false)?;
         check_secret_target(&node)?;
         remaining(deadline, false)?;
         let result = self.backend.secret_input(&native, text, deadline);
@@ -1350,6 +1444,7 @@ impl AtspiProvider {
                 "hover_ms",
                 "modifiers",
                 "hold_ms",
+                "input_timing",
             ]),
             "drag" => allowed.extend([
                 "to",
@@ -1387,6 +1482,24 @@ impl AtspiProvider {
         };
         let modifiers = parse_modifiers(args.get("modifiers"))?;
         let hold_ms = parse_hold_ms(args.get("hold_ms"))?;
+        let timing = args
+            .get("input_timing")
+            .map(TimedClickOptions::parse)
+            .transpose()?;
+        if timing.is_some() {
+            if gesture
+                != Some(Gesture::Click {
+                    button: 1,
+                    count: 1,
+                })
+                || !modifiers.is_empty()
+            {
+                return Err(invalid(
+                    "input_timing requires a single unmodified left click",
+                ));
+            }
+            self.backend.check_timed_click_support(deadline)?;
+        }
         if hold_ms.is_some()
             && gesture.is_some_and(|gesture| !matches!(gesture, Gesture::Click { count: 1, .. }))
         {
@@ -1413,8 +1526,12 @@ impl AtspiProvider {
         } else {
             None
         };
+        let pin_x11_window = matches!(action, "type_text" | "key_chord" | "paste" | "drag")
+            || WINDOW_ACTIONS.contains(&action)
+            || !modifiers.is_empty()
+            || timing.is_some();
         let (fresh, fresh_id, node, native) =
-            self.fresh_target(args, deadline, action == "invoke")?;
+            self.fresh_target(args, deadline, action == "invoke", pin_x11_window)?;
         let available = node["actions"].as_array().expect("normalized action array");
         if !available.iter().any(|value| value == action) {
             self.backend.check_action_support(action, deadline)?;
@@ -1472,6 +1589,7 @@ impl AtspiProvider {
         }
         // The destination of a drag is re-verified exactly like the source.
         let mut qt_drop = None;
+        let mut destination_window = None;
         let destination = if action == "drag" {
             let mut to_args = Map::new();
             to_args.insert(
@@ -1482,12 +1600,13 @@ impl AtspiProvider {
                 "locator".into(),
                 args.get("to_locator").cloned().unwrap_or(Value::Null),
             );
-            let (to_id, to_node, to_native) = Self::revalidate_target(
-                &to_args,
-                drag_observation.as_ref().expect("captured for drag"),
-                &fresh,
-                deadline,
-            )?;
+            let observed = drag_observation.as_ref().expect("captured for drag");
+            let (observed_to_id, _, _) =
+                Self::revalidate_target(&to_args, observed, observed, deadline)?;
+            let (to_id, to_node, to_native) =
+                Self::revalidate_target(&to_args, observed, &fresh, deadline)?;
+            revalidate_x11_window(observed, &observed_to_id, &fresh, &to_id)?;
+            destination_window = input_window(&fresh, &to_id);
             if node["provenance"]["wayland_input_window"].is_string() {
                 if !path.is_empty() || hold_ms.is_some() {
                     return Err(driver_error(
@@ -1581,9 +1700,7 @@ impl AtspiProvider {
                     return Err(stale("drag surface geometry or input state changed"));
                 }
                 let current_window = input_window(&now, &id);
-                if expected_window.as_ref().map(|w| (&w.native, w.bounds))
-                    != current_window.as_ref().map(|w| (&w.native, w.bounds))
-                {
+                if expected_window != current_window {
                     return Err(stale("drag window identity or geometry changed"));
                 }
                 let checked = if index == 0 {
@@ -1604,7 +1721,13 @@ impl AtspiProvider {
                     .map(|(record, id)| (record, id.as_str()))
                     .unwrap_or((&now, id.as_str()));
                 for point in checked {
-                    validator.validate_path_point(visibility, visibility_id, *point, deadline)?;
+                    validator.validate_path_point(
+                        visibility,
+                        visibility_id,
+                        *point,
+                        None,
+                        deadline,
+                    )?;
                 }
                 remaining(deadline, false)?;
                 Ok(())
@@ -1629,7 +1752,9 @@ impl AtspiProvider {
             }
         };
         let result = (|| {
-            dispatched = true;
+            // Timed clicks report the helper's actual dispatch boundary.
+            // Their planning and deadline checks can still refuse all input.
+            dispatched = timing.is_none();
             match action {
                 "focus" => self.backend.focus(&native, window.as_ref(), deadline),
                 "invoke" => match node["provenance"]["native_invoke_name"].as_str() {
@@ -1676,6 +1801,20 @@ impl AtspiProvider {
                     );
                     self.validate_point(&fresh, &fresh_id, point, deadline)?;
                     click(point)
+                }
+                "pointer_gesture" if let Some(timing) = timing => {
+                    self.dispatch_timed_click(timed_click::ObservedClick {
+                        args,
+                        fresh: &fresh,
+                        id: &fresh_id,
+                        node: &node,
+                        target: &native,
+                        window: window.as_ref(),
+                        point: pointer.expect("timed click landing"),
+                        hold_ms,
+                        timing,
+                        deadline,
+                    })
                 }
                 "pointer_gesture"
                     if gtk_pointer && matches!(gesture, Some(Gesture::Click { .. })) =>
@@ -1766,6 +1905,7 @@ impl AtspiProvider {
                     self.backend.drag_modified(
                         &native,
                         window.as_ref(),
+                        destination_window.as_ref(),
                         pointer.expect("computed above"),
                         destination.expect("computed above"),
                         button,
@@ -1792,11 +1932,17 @@ impl AtspiProvider {
                     self.backend
                         .paste(&native, window.as_ref(), text, process, deadline)
                 }
-                window if WINDOW_ACTIONS.contains(&window) => {
+                window_action if WINDOW_ACTIONS.contains(&window_action) => {
                     let process = process_id(&node, &fresh)?;
                     let bounds = parse_bounds(node.get("bounds"))?;
-                    self.backend
-                        .window_action(&native, window, bounds, process, deadline)
+                    self.backend.window_action(
+                        &native,
+                        window.as_ref(),
+                        window_action,
+                        bounds,
+                        process,
+                        deadline,
+                    )
                 }
                 "toggle" => self.backend.named_action(&native, "click", deadline),
                 "expand" | "collapse" => self.backend.named_action(&native, "activate", deadline),
@@ -1915,7 +2061,7 @@ impl AtspiProvider {
         args: &Map<String, Value>,
         deadline: Instant,
     ) -> Result<(Vec<u8>, Map<String, Value>), AutomationError> {
-        let (fresh, fresh_id, node, native) = self.fresh_target(args, deadline, false)?;
+        let (fresh, fresh_id, node, native) = self.fresh_target(args, deadline, false, false)?;
         let expanded = self.private_window_record(&fresh, &fresh_id, "capture", deadline)?;
         let (visibility, visibility_id) = expanded
             .as_ref()
@@ -2141,6 +2287,7 @@ impl AtspiProvider {
         record: &Record,
         node_id: &str,
         point: (i32, i32),
+        native_hit_window: Option<&NativeRef>,
         deadline: Instant,
     ) -> Result<(), AutomationError> {
         self.validate_point(record, node_id, point, deadline)?;
@@ -2150,9 +2297,25 @@ impl AtspiProvider {
         // order is not assumed; this deliberately rejects uncertain overlaps.
         let allowed = descendants(record, node_id);
         let ancestors = ancestor_chain(record, node_id);
+        // Cross-resource drag proves top-level stacking in the X11 helper, which
+        // can distinguish an active drag icon from a window that intercepts input.
+        // AT-SPI still checks every covering branch inside the endpoint window.
+        let within_window = native_hit_window
+            .map(|window| {
+                ancestors
+                    .iter()
+                    .map(String::as_str)
+                    .find(|id| record.handles[*id] == *window)
+                    .map(|id| descendants(record, id))
+                    .ok_or_else(|| stale("drag endpoint window missing during hit validation"))
+            })
+            .transpose()?;
         for candidate in record.public["nodes"].as_array().expect("normalized nodes") {
             let id = candidate["node_id"].as_str().expect("normalized node id");
-            if allowed.contains(id)
+            if within_window
+                .as_ref()
+                .is_some_and(|nodes| !nodes.contains(id))
+                || allowed.contains(id)
                 || ancestors.iter().any(|ancestor| ancestor == id)
                 || candidate["states"]["visible"] == false
                 || candidate["states"]["showing"] == false
@@ -2848,10 +3011,24 @@ fn input_window(record: &Record, node_id: &str) -> Option<WindowAnchor> {
             return Some(WindowAnchor {
                 native: record.handles.get(&id)?.clone(),
                 bounds,
+                x11: record.x11_windows.get(&id).cloned(),
             });
         }
     }
     None
+}
+
+fn revalidate_x11_window(
+    observed: &Record,
+    observed_id: &str,
+    fresh: &Record,
+    fresh_id: &str,
+) -> Result<(), AutomationError> {
+    let binding = |record, id| input_window(record, id).filter(|window| window.x11.is_some());
+    if binding(observed, observed_id) != binding(fresh, fresh_id) {
+        return Err(stale("observed X11 window geometry or identity changed"));
+    }
+    Ok(())
 }
 
 fn descendants(record: &Record, node_id: &str) -> BTreeSet<String> {
@@ -3521,6 +3698,12 @@ fn manifest_document() -> Value {
     let fraction = json!({"type": "object", "required": ["fx", "fy"], "properties": {"fx": {"type": "number", "minimum": 0, "maximum": 1}, "fy": {"type": "number", "minimum": 0, "maximum": 1}}, "additionalProperties": false});
     let button = json!({"enum": ["left", "middle", "right"]});
     actions.insert("pointer_gesture".into(), contract("重新验证目标和比例位置的命中后，按节点公布的模式执行单击、双击、滚轮或悬停。Wayland GTK 3 支持已验证控件上的无修饰左键单击和滚轮。", "non_idempotent", "modify", "high", &["desktop.observe", "desktop.input"], point_input(json!({"button": button, "count": {"enum": [1, 2]}, "fraction": fraction, "scroll": {"type": "object", "required": ["direction"], "properties": {"direction": {"enum": ["up", "down", "left", "right"]}, "notches": {"type": "integer", "minimum": 1, "maximum": 30}}, "additionalProperties": false}, "hover_ms": {"type": "integer", "minimum": 1, "maximum": 5000}}), &[]), write_output(), true, true));
+    actions["pointer_gesture"]["input_schema"]["properties"]["input_timing"] = json!({
+        "type":"object","additionalProperties":false,"properties":{
+            "seed":{"type":"integer","minimum":0,"maximum":u32::MAX},
+            "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1}
+        }
+    });
     actions.insert("drag".into(), contract("分别重新验证起点与终点后执行拖拽。KDE/X11 使用 XTest helper；Wayland Qt Widgets 要求两个端点和直线路径均命中同一控件。", "non_idempotent", "modify", "high", &["desktop.observe", "desktop.input"], point_input(json!({"to": target_schema(), "to_locator": locator_schema(), "button": button, "fraction": fraction, "to_fraction": fraction}), &["to", "to_locator"]), write_output(), true, true));
     actions.insert("key_chord".into(), contract("重新验证元素后向其发送组合键；KDE/X11 验证原生焦点，Wayland Qt Widgets 需要已聚焦的元素和显式启用的窗口定向输入。", "non_idempotent", "input", "high", &["desktop.observe", "desktop.input"], point_input(json!({"keys": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string", "minLength": 1, "maxLength": 32}}}), &["keys"]), write_output(), true, true));
     for name in ["pointer_gesture", "drag"] {
@@ -3669,6 +3852,8 @@ pub(crate) use linux::file_dialog::GtkFileDialog;
 pub(crate) use linux::gtk4_picker::Gtk4Picker;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::kde_picker::KdeDialog;
+#[cfg(target_os = "linux")]
+pub use linux::{check_x11_timed_click_support, require_x11_keyboard_features};
 
 #[cfg(test)]
 mod tests {
@@ -3705,6 +3890,8 @@ mod tests {
         path_supported: bool,
         path_changed_after: usize,
         path_window_visibility: u8,
+        drag_windows: bool,
+        move_drag_destination: bool,
         capture_only_target: bool,
         cancel_in_window_capture: bool,
         cross_supported: bool,
@@ -3804,6 +3991,21 @@ mod tests {
     }
 
     impl AtspiBackend for FakeBackend {
+        fn observe_x11_windows(
+            &self,
+            snapshot: &mut BackendSnapshot,
+            _deadline: Instant,
+        ) -> BTreeMap<usize, X11WindowBinding> {
+            if !self.drag_windows {
+                return BTreeMap::new();
+            }
+            [1, 2].into_iter().map(|index| {
+                (index, X11WindowBinding {
+                    client: index as u32,
+                            proof: json!({"client_bounds": snapshot.nodes[index].bounds.unwrap().to_json()}),
+                })
+            }).collect()
+        }
         fn supports_cross_resource_drag(&self) -> bool {
             self.cross_supported
         }
@@ -3858,6 +4060,29 @@ mod tests {
                     token.cancel();
                     token.check()?;
                 }
+            }
+            if self.drag_windows {
+                let mut app = self.node("/app");
+                app.role = "application".into();
+                app.bounds = None;
+                let mut source = self.node("/source");
+                source.role = "frame".into();
+                source.parent_index = Some(0);
+                source.name = Some("Source".into());
+                let mut destination = source.clone();
+                destination.native.object_path = "/destination".into();
+                destination.name = Some("Destination".into());
+                destination.bounds.as_mut().unwrap().x += 100;
+                if self.move_drag_destination && self.captures.load(Ordering::SeqCst) > 1 {
+                    destination.bounds.as_mut().unwrap().x += 10;
+                }
+                return Ok(BackendSnapshot {
+                    application: Self::application(),
+                    nodes: vec![app, source, destination],
+                    truncated: false,
+                    truncation_reasons: vec![],
+                    qt_x11_windows: None,
+                });
             }
             let path = if self.replaced && self.captures.load(Ordering::SeqCst) > 1 {
                 "/org/a11y/replacement"
@@ -3918,6 +4143,7 @@ mod tests {
                 application,
                 nodes,
                 truncated: self.truncated,
+                qt_x11_windows: None,
                 truncation_reasons: if self.truncated {
                     vec![json!({"code": "max_nodes", "limit": 1000})]
                 } else {
@@ -3991,6 +4217,7 @@ mod tests {
                 nodes,
                 truncated: self.scoped_truncated,
                 truncation_reasons: vec![],
+                qt_x11_windows: None,
             })
         }
         fn focus(
@@ -4126,6 +4353,7 @@ mod tests {
         fn window_action(
             &self,
             _target: &NativeRef,
+            _window: Option<&WindowAnchor>,
             action: &str,
             bounds: Bounds,
             process_id: u32,
@@ -4185,6 +4413,7 @@ mod tests {
             &self,
             target: &NativeRef,
             _window: Option<&WindowAnchor>,
+            _destination_window: Option<&WindowAnchor>,
             from: (i32, i32),
             to: (i32, i32),
             button: u8,
@@ -4729,6 +4958,40 @@ mod tests {
             1,
             "stale destination must not dispatch another drag"
         );
+    }
+
+    #[test]
+    fn straight_drag_rejects_a_moved_destination_window_before_dispatch() {
+        for moved in [false, true] {
+            let backend = Arc::new(FakeBackend {
+                drag_windows: true,
+                move_drag_destination: moved,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let observed = take_snapshot(&provider);
+            let target = |node_id| {
+                json!({"snapshot_id": observed["snapshot_id"],
+                "revision": observed["revision"], "node_id": node_id})
+            };
+            let result = provider.invoke(
+                "desktop.linux_atspi.drag@1",
+                json!({
+                    "target": target("n1"), "locator": {"name": "Source"},
+                    "to": target("n2"), "to_locator": {"name": "Destination"},
+                    "modifiers": ["ctrl"]
+                }),
+                Some(Duration::from_secs(2)),
+            );
+            if moved {
+                let failure = result.unwrap_err();
+                assert_eq!(failure.code, "DRIVER.STALE_SNAPSHOT");
+                assert_eq!(failure.effect, "not_applied");
+            } else {
+                assert_eq!(result.unwrap()["backend_result"]["to"], json!([130, 30]));
+            }
+            assert_eq!(backend.writes.load(Ordering::SeqCst), usize::from(!moved));
+        }
     }
 
     fn path_args(observed: &Value) -> Value {
