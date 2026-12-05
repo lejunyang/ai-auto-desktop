@@ -96,6 +96,7 @@ def main():
     parser.add_argument("helper", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--probe", action="store_true", help="only check the N3 30-detent budget")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "checks.ndjson").write_text("")
@@ -146,7 +147,7 @@ def main():
         control, resource = open_control()
         locator = {"role": "scroll_pane", "name": TARGET}
 
-        def verify(name, before, reply, requested, backend=None, partial=False):
+        def verify(name, before, reply, requested, backend=None, partial=False, check_received_timing=True):
             after = fixture.command("read")
             received = fixture.received()
             assert all(e["list"] == "target" for e in received), received
@@ -174,6 +175,8 @@ def main():
                 assert progress["released"] == (direction in ("up", "down")), progress
                 assert len(progress["check_ms"]) == count, progress
                 for source, measured in (("gdk", gaps), ("gtk-received", receive_gaps)):
+                    if source == "gtk-received" and not check_received_timing:
+                        continue  # The budget probe records application scheduling separately.
                     for gap, planned, checked in zip(measured, timing["intervals_ms"], progress["check_ms"][1:]):
                         # Measured validation pauses are part of the actual interval.
                         assert -3 <= gap - planned - checked <= INTERVAL_JITTER_MS, (name, source, gap, planned, checked)
@@ -183,6 +186,20 @@ def main():
             records.write(json.dumps(result) + "\n")
             results.append(result)
             return result
+
+        if args.probe:
+            before = fixture.reset()
+            requested = action(speed=2, notches=30)
+            reply = control.read(control.request("act", "n3-thirty-probe",
+                target=target(control, resource, locator), action=requested), "n3-thirty-probe")
+            assert not reply.get("error"), reply
+            verify("n3-thirty-probe", before, reply, requested, reply["data"]["backend_result"], check_received_timing=False)
+            passed("n3-thirty-probe")
+            control.call("close")
+            summary = {"passed": 1, "failed": 0, "checks": checks}
+            (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            print(json.dumps(summary))
+            return
 
         cases = [(None, attempt) for attempt in range(5)]
         if not args.baseline:

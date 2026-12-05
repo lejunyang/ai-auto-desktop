@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Output,
     [string]$Aad = 'target/debug/aad',
     [string]$InputHelper = 'plugins/linux_atspi/.build/x11_xtest_helper',
-    [switch]$Baseline
+    [switch]$Baseline,
+    [switch]$Probe
 )
 $ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
@@ -34,6 +35,7 @@ try {
     $script = Join-Path $PSScriptRoot 'verify_x11_timed_scroll.py'
     $arguments = @($script, $aadPath, $helperPath, $outputPath)
     if ($Baseline) { $arguments += '--baseline' }
+    if ($Probe) { $arguments += '--probe' }
     $xvfbLog = Join-Path $outputPath 'xvfb.log'
     & xvfb-run --auto-servernum --server-num=118 '--server-args=-screen 0 1024x768x24 -nolisten tcp -noreset' "--error-file=$xvfbLog" dbus-run-session -- /usr/bin/python3 @arguments
     exit $LASTEXITCODE
