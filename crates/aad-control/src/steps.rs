@@ -658,7 +658,11 @@ fn perform_step(
         .transpose()?;
     let target = serde_json::from_value(found["target"].clone())
         .map_err(|e| error("STEP.BAD_TARGET", e.to_string()))?;
-    let timed = action.has_click_timing();
+    let timed = action.has_click_timing()
+        || matches!(
+            action.input_timing(),
+            Some(crate::InputTiming::Timed { .. })
+        );
     let result = request(
         session,
         Operation::Act {

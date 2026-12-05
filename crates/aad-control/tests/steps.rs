@@ -13,6 +13,7 @@ struct Fake {
     /// accessibility tree can while it changes.
     twins: Mutex<usize>,
     cancel_on_observe: Mutex<Option<aad_runtime::CancellationToken>>,
+    fail_timing: Mutex<bool>,
 }
 
 fn resource(id: &str, name: &str, metadata: Value) -> BackendResource {
@@ -22,7 +23,12 @@ fn resource(id: &str, name: &str, metadata: Value) -> BackendResource {
             provider: "fixture".into(),
             kind: "desktop".into(),
             name: name.into(),
-            capabilities: vec!["click".into(), "fill".into(), "drag".into()],
+            capabilities: vec![
+                "click".into(),
+                "fill".into(),
+                "drag".into(),
+                "type_text".into(),
+            ],
             metadata,
         },
         selector: json!({"id": id}),
@@ -33,7 +39,15 @@ impl Backend for Fake {
         "fixture"
     }
     fn capabilities(&self) -> Vec<String> {
-        vec!["click".into(), "fill".into(), "drag".into()]
+        vec![
+            "click".into(),
+            "fill".into(),
+            "drag".into(),
+            "type_text".into(),
+        ]
+    }
+    fn check_input_timing(&self, _: InputTiming) -> Result<()> {
+        Ok(())
     }
     fn resources(&self, _: Duration) -> Result<Vec<BackendResource>> {
         Ok(vec![
@@ -61,7 +75,7 @@ impl Backend for Fake {
         let clicked = !self.acted.lock().unwrap().is_empty();
         let mut nodes = vec![
             json!({"node_id": "n1", "role": "button", "name": "Save", "actions": ["click", "drag"]}),
-            json!({"node_id": "n2", "role": "edit", "name": "Text", "value": "Sample", "actions": ["fill"]}),
+            json!({"node_id": "n2", "role": "edit", "name": "Text", "value": "Sample", "actions": ["fill", "type_text"]}),
             json!({"node_id": "n3", "role": "list", "name": "Bin", "actions": ["drag"]}),
             json!({"node_id": "n6", "role": "edit", "name": "Password", "value": "fixture-secret", "states": {"protected": true, "enabled": false}}),
             json!({"node_id": "n7", "role": "edit", "name": "Truncated", "value": "partial", "value_truncated": true}),
@@ -81,6 +95,23 @@ impl Backend for Fake {
     fn act(&self, _: &Value, _: &Value, action: &Action, context: &Context) -> Result<Value> {
         context.commit()?;
         self.acted.lock().unwrap().push(action.clone());
+        if let Action::TypeText {
+            input_timing: Some(InputTiming::Timed { seed, .. }),
+            ..
+        } = action
+        {
+            let receipt = json!({"schedule":"timed_typing_v1","planner_version":2,"seed":seed,"strokes":3,"delivered":3,"held_released":true});
+            let progress = json!({"unit":"codepoint","total":3,"delivered":3,"released":true});
+            if *self.fail_timing.lock().unwrap() {
+                return Err(
+                    aad_core::AutomationError::new("DRIVER.CANCELLED", "typing stopped")
+                        .with_effect("applied")
+                        .with_detail("input_timing", receipt)
+                        .with_detail("input_progress", progress),
+                );
+            }
+            return Ok(json!({"input_timing":receipt,"input":{"input_progress":progress}}));
+        }
         Ok(json!({"ok": true}))
     }
 }
@@ -90,6 +121,7 @@ fn session() -> (Arc<Session>, Arc<Fake>) {
         acted: Mutex::new(Vec::new()),
         twins: Mutex::new(0),
         cancel_on_observe: Mutex::default(),
+        fail_timing: Mutex::new(false),
     });
     let session = Session::new(
         vec![backend.clone()],
@@ -142,6 +174,65 @@ fn cancelling_after_observation_stops_a_saved_click_before_dispatch() {
     assert_eq!(totals["targets"]["calls"], 1);
     assert_eq!(totals["observe"]["calls"], 1);
     assert_eq!(totals["act"]["calls"], 0);
+}
+
+#[test]
+fn timed_typing_receipts_survive_immediate_saved_recipe_and_failed_steps() {
+    let (session, backend) = session();
+    let step = act(
+        "type",
+        Some("notes"),
+        named("edit", "Text"),
+        json!({"type":"type_text","text":"abc","mode":"keys","input_timing":{"seed":18,"speed":1}}),
+    );
+    let immediate = steps::perform(&session, &step, &Map::new(), Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        immediate["result"]["backend_result"]["input_timing"]["seed"],
+        18
+    );
+    let timings = Arc::new(steps::StepTimings::default());
+    let provider = Arc::new(steps::StepProvider::new(session).with_timings(timings.clone()));
+    provider
+        .invoke("act", json!({"step":step}), Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        timings.input_timing_receipts()["type"]["input_timing"]["planner_version"],
+        2
+    );
+    let recording = steps::recording("timed", std::slice::from_ref(&step));
+    let restored = steps::steps_of(&recording).unwrap();
+    assert_eq!(restored[0].action, step.action);
+    let mut raw = steps::workflow("timed", &restored).unwrap();
+    raw["budgets"]["max_executed_steps"] = json!(2);
+    raw["variables"] = json!({"label":{"schema":{"type":"string"},"mutable":true,"initial":""}});
+    raw["steps"].as_array_mut().unwrap().insert(
+        0,
+        json!({"id":"prepare","type":"set","assign":{"vars.label":"ready"}}),
+    );
+    let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+    let mut providers = aad_runtime::ProviderRegistry::new();
+    providers.insert(provider.clone());
+    let result = aad_runtime::run(
+        &descriptor,
+        aad_runtime::RunOptions::default()
+            .with_providers(providers)
+            .with_granted_permissions(["desktop.input", "desktop.observe"]),
+    );
+    assert_eq!(result.status.as_str(), "succeeded", "{:?}", result.error);
+    assert_eq!(
+        timings.input_timing_receipts()["type"]["input_timing"]["seed"],
+        18
+    );
+    *backend.fail_timing.lock().unwrap() = true;
+    let failed = provider
+        .invoke("act", json!({"step":step}), Some(Duration::from_secs(5)))
+        .unwrap_err();
+    assert_eq!(failed.effect, "applied");
+    assert_eq!(failed.details["input_timing"]["held_released"], true);
+    assert_eq!(
+        timings.input_timing_receipts()["type"]["input_progress"]["delivered"],
+        3
+    );
 }
 
 #[test]
