@@ -46,7 +46,7 @@ def fixture(event_path):
             "received_monotonic_ns": capture_ns,
             "direction": direction.value_nick if discrete else "smooth",
             "smooth_delta": [dx, dy] if smooth else None,
-            "modifiers": int(event.get_state()),
+            "modifiers": int(event.get_state()[1]),
         }
         event_log.write(json.dumps(row) + "\n")
         received_count += 1
@@ -70,7 +70,6 @@ def fixture(event_path):
         tree.append_column(column)
         tree.set_fixed_height_mode(True)
         tree.add_events(Gdk.EventMask.SCROLL_MASK)
-        tree.connect("scroll-event", capture, label)
         box = Gtk.ScrolledWindow()
         box.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.ALWAYS)
         box.set_kinetic_scrolling(False)
@@ -124,7 +123,6 @@ def fixture(event_path):
             same_cover.set_margin_top(allocation.y)
             same_cover.set_size_request(allocation.width, allocation.height)
             same_cover.add_events(Gdk.EventMask.SCROLL_MASK)
-            same_cover.connect("scroll-event", capture, "same-window-cover")
             overlay.add_overlay(same_cover)
             overlay.set_overlay_pass_through(same_cover, False)
             same_cover.show_all()
@@ -191,6 +189,23 @@ def fixture(event_path):
 
     window.connect("destroy", Gtk.main_quit)
     window.show_all()
+
+    def dispatch(event, *_):
+        if event.type == Gdk.EventType.SCROLL:
+            _, root_x, root_y = event.get_root_coords()
+            label = "outside-lists"
+            for name, (box, _, _) in lists.items():
+                _, x, y = box.get_window().get_origin()
+                area = box.get_allocation()
+                if x + area.x <= root_x < x + area.x + area.width and y + area.y <= root_y < y + area.y + area.height:
+                    label = "same-window-cover" if same_cover and name == "target" else name
+                    break
+            # Observe application receipt even when GTK suppresses propagation
+            # to an insensitive child; then let the stock handler act normally.
+            capture(None, event, label)
+        Gtk.main_do_event(event)
+
+    Gdk.event_handler_set(dispatch, None)
     GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, on_command)
     GLib.idle_add(reply_ready, reply, Gdk, Gtk)
     Gtk.main()

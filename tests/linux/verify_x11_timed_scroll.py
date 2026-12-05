@@ -90,6 +90,30 @@ def verify_speed_samples(results):
             "speed_ordering": "passed" if statistics.median(pairs) > 0 else "failed"}
 
 
+def verify_group_progress(progress, count):
+    assert progress["delivered"] == progress["attempted"] == progress["total"] == count, progress
+    assert len(progress["check_ms"]) == len(progress["dispatch_ms"]) == count, progress
+    assert progress["dispatch_ms"][-1] < 6750, progress  # 7 s, reserving 250 ms cleanup.
+    # Group interiors use only the existing X11/ACK checks, not another tree read.
+    assert all(ms < 100 for i, ms in enumerate(progress["check_ms"]) if i % 3), progress
+
+
+def verify_group_interruption(mode, after_count, progress, received, before, after):
+    delivered = progress["delivered"]
+    assert progress["released"] and delivered == progress["attempted"] == len(received), progress
+    assert after_count <= delivered <= 3, (mode, after_count, progress)
+    assert all(e["list"] == "target" for e in received[:after_count]), received
+    others = received[after_count:]
+    assert len(others) <= 3 - after_count, received
+    if mode == "move":
+        assert all(e["list"] == "comparison" for e in others), received
+        assert (after["comparison"] != before["comparison"]) == bool(others), (before, after, received)
+    else:
+        assert after["comparison"] == before["comparison"], (before, after)
+        expected = "same-window-cover" if mode == "same-window-cover" else "target"
+        assert all(e["list"] == expected for e in others), received
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("aad", type=Path)
@@ -171,7 +195,8 @@ def main():
                 timing, progress = backend["input_timing"], backend["input"]["input_progress"]
                 assert timing["seed"] == requested["input_timing"]["seed"], timing
                 assert timing["speed"] == requested["input_timing"]["speed"], timing
-                assert progress["delivered"] == progress["attempted"] == len(received), progress
+                verify_group_progress(progress, count)
+                assert progress["delivered"] == len(received), progress
                 assert progress["released"] == (direction in ("up", "down")), progress
                 assert len(progress["check_ms"]) == count, progress
                 for source, measured in (("gdk", gaps), ("gtk-received", receive_gaps)):
@@ -208,7 +233,7 @@ def main():
             name = f"default-{attempt}" if mode is None else f"speed-{mode}-{attempt}"
             before = fixture.reset()
             anchor = target(control, resource, locator, name)
-            requested = action(speed=mode or 1)
+            requested = action(speed=mode or 1, notches=7 if mode else 3)
             if mode is None:
                 del requested["input_timing"]
             reply = control.call("act", name, target=anchor, action=requested)
@@ -251,28 +276,30 @@ def main():
             results.append({"name": "short-budget", "reply": short})
             passed("short-budget")
 
-            before = fixture.reset()
-            requested = action(notches=30)
-            limit = control.read(control.request("act", "thirty-detent-limit",
-                target=target(control, resource, locator), action=requested), "thirty-detent-limit")
-            assert limit["error"]["code"] == "DRIVER.TIMEOUT" and limit["effect"] == "unknown", limit
-            result = verify("thirty-detent-limit", before, limit, requested, partial=True)
-            progress = limit["error"]["details"]["input_progress"]
-            assert progress["released"] and progress["delivered"] == len(result["events"]), limit
-            time.sleep(0.2)
-            assert fixture.received() == result["events"], "detents after deadline"
-            passed("thirty-detent-limit")
+            for count in (1, 2, 3, 4, 7, 30):
+                for speed in (1, 2):
+                    before = fixture.reset()
+                    name = f"n3-{count}-speed-{speed}"
+                    requested = action(speed=speed, notches=count)
+                    reply = control.call("act", name, target=target(control, resource, locator), action=requested)
+                    result = verify(name, before, reply, requested, reply["backend_result"])
+                    time.sleep(0.2)
+                    assert fixture.received() == result["events"], "detents after completion"
+                    passed(name)
 
-            for interrupt in ("cancel", "cover", "same-window-cover", "disable", "move"):
+            interruptions = [("cancel", 1), ("cover", 1)] + [(mode, count)
+                for mode in ("same-window-cover", "disable", "move") for count in (3, 1)]
+            for interrupt, after_count in interruptions:
                 before = fixture.reset()
+                name = f"{interrupt}-after-{after_count}"
                 requested = action(speed=0.5, notches=30)
-                ticket = control.request("act", interrupt, target=target(control, resource, locator), action=requested)
-                until(fixture.received, "first detent")
+                if interrupt != "cancel":
+                    fixture.command("arm-interruption", mode=interrupt, after=after_count)
+                ticket = control.request("act", name, target=target(control, resource, locator), action=requested)
                 if interrupt == "cancel":
+                    until(fixture.received, "first detent")
                     assert control.call("cancel", request_id=ticket)["cancellation_requested"]
-                else:
-                    fixture.command(interrupt)
-                reply = control.read(ticket, interrupt)
+                reply = control.read(ticket, name)
                 assert reply["error"] and reply["effect"] == "unknown", reply
                 expected = {"cancel": "DRIVER.CANCELLED", "same-window-cover": "DRIVER.POINT_NOT_PROVEN",
                             "disable": "DRIVER.STALE_SNAPSHOT", "move": "DRIVER.STALE_SNAPSHOT"}
@@ -283,15 +310,22 @@ def main():
                     assert reply["error"]["code"] == expected[interrupt], (interrupt, reply)
                 progress = reply["error"]["details"]["input_progress"]
                 assert progress["released"] and progress["delivered"] == progress["attempted"] < 30, reply
-                result = verify(interrupt, before, reply, requested, partial=True)
-                assert progress["delivered"] == len(result["events"]), result
+                after, received = fixture.command("read"), fixture.received()
+                if interrupt != "cancel":
+                    mutations = [json.loads(line) for line in (args.output / "gtk-mutations.ndjson").read_text().splitlines()]
+                    assert any(m["trial"] == fixture.trial and m["mode"] == interrupt and m["after"] == after_count for m in mutations), mutations
+                verify_group_interruption(interrupt, after_count, progress, received, before, after)
+                result = {"name": name, "trial": fixture.trial, "action": requested, "reply": reply,
+                          "before": before, "after": after, "events": received, "mutation_after": after_count}
+                records.write(json.dumps(result) + "\n")
+                results.append(result)
                 time.sleep(0.2)
                 assert fixture.received() == result["events"], "detents after interruption"
                 if interrupt == "cover":
                     fixture.command("uncover")
                 elif interrupt == "same-window-cover":
                     fixture.command("same-window-uncover")
-                passed(interrupt)
+                passed(name)
 
             control.call("close")
             before = fixture.reset()

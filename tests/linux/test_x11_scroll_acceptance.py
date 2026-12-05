@@ -8,7 +8,8 @@ import sys
 import tempfile
 import unittest
 
-from verify_x11_timed_scroll import verify_default_rows, verify_speed_samples
+from verify_x11_timed_scroll import (verify_default_rows, verify_speed_samples,
+                                    verify_group_progress, verify_group_interruption)
 
 
 class AcceptanceChecks(unittest.TestCase):
@@ -51,6 +52,31 @@ class AcceptanceChecks(unittest.TestCase):
         for row in samples[1::2]:
             row["receive_gaps_ms"] = [740, 740]
         self.assertEqual(verify_speed_samples(samples)["speed_ordering"], "failed")
+
+    def test_n3_requires_complete_bounded_delivery_and_light_group_interiors(self):
+        progress = {"delivered": 4, "attempted": 4, "total": 4,
+                    "check_ms": [300, 1, 1, 300], "dispatch_ms": [600, 634, 668, 1000]}
+        verify_group_progress(progress, 4)
+        for field, value in (("delivered", 3), ("attempted", 3), ("total", 30),
+                             ("check_ms", [300, 300, 1, 300]), ("dispatch_ms", [600, 634, 668, 6750])):
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                verify_group_progress({**progress, field: value}, 4)
+
+    def test_n3_move_allows_only_two_group_interior_misdeliveries(self):
+        before = {"comparison": {"first_visible_index": 24}}
+        moved = {"comparison": {"first_visible_index": 27}}
+        progress = {"delivered": 3, "attempted": 3, "released": True}
+        received = [{"list": name} for name in ("target", "comparison", "comparison")]
+        verify_group_interruption("move", 1, progress, received, before, moved)
+        verify_group_interruption("move", 3, progress, [{"list": "target"}] * 3, before, before)
+        for changed, rows, after, result in (
+            (1, received + [{"list": "comparison"}], moved, {**progress, "delivered": 4, "attempted": 4}),
+            (3, received, moved, progress),
+            (1, received, before, progress),
+            (1, received, moved, {**progress, "released": False}),
+        ):
+            with self.subTest(changed=changed, rows=rows), self.assertRaises(AssertionError):
+                verify_group_interruption("move", changed, result, rows, before, after)
 
     def test_early_failure_does_not_count_previous_run(self):
         with tempfile.TemporaryDirectory(dir="target") as directory:
