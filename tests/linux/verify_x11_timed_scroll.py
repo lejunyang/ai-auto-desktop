@@ -25,6 +25,38 @@ PROVIDER = "desktop.linux_atspi"
 INTERVAL_JITTER_MS = 10
 
 
+def barrier_overruns(timing, progress):
+    # The barrier after detent i overlaps the interval before detent i+1.
+    # Only its excess over that planned interval adds to the observed gap.
+    return [max(0, wait - planned) for wait, planned in
+            zip(progress["barrier_wait_ms"], timing["intervals_ms"])]
+
+
+def adjusted_receive_gaps(result):
+    backend = result["reply"]["backend_result"]
+    progress, timing = backend["input"]["input_progress"], backend["input_timing"]
+    return [gap - checked - excess for gap, checked, excess in
+            zip(result["receive_gaps_ms"], progress["check_ms"][1:], barrier_overruns(timing, progress))]
+
+
+def receive_latencies(events):
+    # Xvfb's server timestamps use CLOCK_MONOTONIC, truncated to 32-bit ms.
+    # Signed modular subtraction also handles the X timestamp wrapping.
+    return [((event["received_monotonic_ns"] / 1e6 - event["gdk_time_ms"] + 2**31)
+             % 2**32) - 2**31 for event in events]
+
+
+def verify_event_timing(events, gaps, timing, progress, check_received=True):
+    assert len(progress["barrier_wait_ms"]) == len(events), progress
+    for gap, planned, checked, excess in zip(gaps, timing["intervals_ms"],
+            progress["check_ms"][1:], barrier_overruns(timing, progress)):
+        assert -3 <= gap - planned - checked - excess <= INTERVAL_JITTER_MS, (gap, planned, checked, excess)
+    delays = receive_latencies(events)
+    if check_received:
+        assert all(-1 <= delay <= INTERVAL_JITTER_MS for delay in delays), delays
+    return delays
+
+
 class ScrollControl(Control):
     def request(self, method, sample=None, timeout=12000, **arguments):
         return super().request(method, sample, timeout=timeout, **arguments)
@@ -81,9 +113,8 @@ def verify_speed_samples(results):
         assert len(repeated) == 5 and all(p == repeated[0] for p in repeated), (speed, repeated)
     # plan_scroll divides the seeded integer draw by speed, rounding half up.
     assert plans[2][0]["intervals_ms"] == [(ms + 1) // 2 for ms in plans[1][0]["intervals_ms"]], plans
-    adjusted = {speed: [gap - checked for r in results if r["name"].startswith(f"speed-{speed}-")
-        for gap, checked in zip(r["receive_gaps_ms"],
-            r["reply"]["backend_result"]["input"]["input_progress"]["check_ms"][1:])]
+    adjusted = {speed: [gap for r in results if r["name"].startswith(f"speed-{speed}-")
+        for gap in adjusted_receive_gaps(r)]
         for speed in (1, 2)}
     pairs = [slow - fast for slow, fast in zip(adjusted[1], adjusted[2])]
     return {"plans": plans, "adjusted_gaps_ms": adjusted, "paired_savings_ms": pairs,
@@ -124,6 +155,7 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "checks.ndjson").write_text("")
+    (args.output / "fixture-stalls.ndjson").write_text("")
     display = os.environ["DISPLAY"]
     assert re.fullmatch(r":[0-9]+", display) and int(display[1:]) >= 118, display
     assert os.environ["DBUS_SESSION_BUS_ADDRESS"] and Path(os.environ["XAUTHORITY"]).is_file()
@@ -153,6 +185,18 @@ def main():
             check = {"name": name, "status": "passed"}
             completed.write(json.dumps(check) + "\n")
             checks.append(check)
+
+        def check_sample(name, verify):
+            # A timing failure must not prevent independent samples from
+            # running. Keep it failed and return nonzero after the matrix.
+            try:
+                verify()
+            except AssertionError as error:
+                check = {"name": name, "status": "failed", "failure": str(error)}
+                completed.write(json.dumps(check) + "\n")
+                checks.append(check)
+            else:
+                passed(name)
         options = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": errors, "bufsize": 0}
         stack.enter_context(process(["xfwm4", "--compositor=off"], stdout=errors, stderr=errors))
         until(lambda: re.search("0x[1-9a-f]", run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")), "xfwm4")
@@ -180,7 +224,8 @@ def main():
                             for a, b in zip(received, received[1:])]
             result = {"name": name, "trial": fixture.trial, "action": requested, "reply": reply,
                       "before": before, "after": after, "events": received,
-                      "gdk_gaps_ms": gaps, "receive_gaps_ms": receive_gaps}
+                      "gdk_gaps_ms": gaps, "receive_gaps_ms": receive_gaps,
+                      "receive_latency_ms": receive_latencies(received)}
             records.write(json.dumps(result) + "\n")
             results.append(result)
             assert all(e["list"] == "target" for e in received), received
@@ -204,12 +249,7 @@ def main():
                 assert progress["delivered"] == len(received), progress
                 assert progress["released"] == (direction in ("up", "down")), progress
                 assert len(progress["check_ms"]) == count, progress
-                for source, measured in (("gdk", gaps), ("gtk-received", receive_gaps)):
-                    if source == "gtk-received" and not check_received_timing:
-                        continue  # The budget probe records application scheduling separately.
-                    for gap, planned, checked in zip(measured, timing["intervals_ms"], progress["check_ms"][1:]):
-                        # Measured validation pauses are part of the actual interval.
-                        assert -3 <= gap - planned - checked <= INTERVAL_JITTER_MS, (name, source, gap, planned, checked)
+                verify_event_timing(received, gaps, timing, progress, check_received_timing)
             return result
 
         if args.probe:
@@ -237,25 +277,25 @@ def main():
             if mode is None:
                 del requested["input_timing"]
             reply = control.call("act", name, target=anchor, action=requested)
-            verify(name, before, reply, requested, reply["backend_result"] if mode else None)
-            passed(name)
+            check_sample(name, lambda: verify(name, before, reply, requested, reply["backend_result"] if mode else None))
         if not args.baseline:
             speed_check = verify_speed_samples(results)
             plans = speed_check["plans"]
             (args.output / "speed-check.json").write_text(json.dumps(speed_check, indent=2) + "\n")
-            assert speed_check["speed_ordering"] == "passed", speed_check
-            passed("paired-speed-and-seed")
+            def speed_ordering():
+                assert speed_check["speed_ordering"] == "passed", speed_check
+            check_sample("paired-speed-and-seed", speed_ordering)
             before = fixture.reset()
             requested = action(seed=43)
             reply = control.call("act", target=target(control, resource, locator), action=requested)
-            verify("different-seed", before, reply, requested, reply["backend_result"])
-            assert reply["backend_result"]["input_timing"]["intervals_ms"] != plans[1][0]["intervals_ms"]
-            passed("different-seed")
+            def different_seed():
+                verify("different-seed", before, reply, requested, reply["backend_result"])
+                assert reply["backend_result"]["input_timing"]["intervals_ms"] != plans[1][0]["intervals_ms"][:2]
+            check_sample("different-seed", different_seed)
             before = fixture.reset(offset=600)
             requested = action(direction="up", notches=1)
             reply = control.call("act", target=target(control, resource, locator), action=requested)
-            verify("up-one", before, reply, requested, reply["backend_result"])
-            passed("up-one")
+            check_sample("up-one", lambda: verify("up-one", before, reply, requested, reply["backend_result"]))
 
             anchor = target(control, resource, locator)
             control.call("observe", resource_id=resource)
@@ -281,11 +321,15 @@ def main():
                     before = fixture.reset()
                     name = f"n3-{count}-speed-{speed}"
                     requested = action(speed=speed, notches=count)
-                    reply = control.call("act", name, target=target(control, resource, locator), action=requested)
-                    result = verify(name, before, reply, requested, reply["backend_result"])
-                    time.sleep(0.2)
-                    assert fixture.received() == result["events"], "detents after completion"
-                    passed(name)
+                    def group_sample():
+                        reply = control.call("act", name, target=target(control, resource, locator), action=requested)
+                        verify(name, before, reply, requested, reply["backend_result"])
+                    check_sample(name, group_sample)
+                    delivered_events = fixture.received()
+                    def no_extra_detents():
+                        time.sleep(0.2)
+                        assert fixture.received() == delivered_events, "detents after completion"
+                    check_sample(name + "-no-extra-detents", no_extra_detents)
 
             interruptions = [("cancel", 1), ("cover", 1)] + [(mode, count)
                 for mode in ("same-window-cover", "disable", "move") for count in (3, 1)]
@@ -300,39 +344,45 @@ def main():
                     until(fixture.received, "first detent")
                     assert control.call("cancel", request_id=ticket)["cancellation_requested"]
                 reply = control.read(ticket, name)
-                assert reply["error"] and reply["effect"] == "unknown", reply
-                expected = {"cancel": "DRIVER.CANCELLED", "same-window-cover": "DRIVER.POINT_NOT_PROVEN",
-                            "disable": "DRIVER.STALE_SNAPSHOT", "move": "DRIVER.STALE_SNAPSHOT"}
-                if interrupt == "cover":
-                    assert reply["error"]["code"] == "DRIVER.UNKNOWN_EFFECT", reply
-                    assert reply["error"]["details"]["helper_code"] == "target_point_mismatch", reply
-                else:
-                    assert reply["error"]["code"] == expected[interrupt], (interrupt, reply)
-                progress = reply["error"]["details"]["input_progress"]
-                assert progress["released"] and progress["delivered"] == progress["attempted"] < 30, reply
                 after, received = fixture.command("read"), fixture.received()
-                if interrupt != "cancel":
-                    mutations = [json.loads(line) for line in (args.output / "gtk-mutations.ndjson").read_text().splitlines()]
-                    assert any(m["trial"] == fixture.trial and m["mode"] == interrupt and m["after"] == after_count for m in mutations), mutations
-                verify_group_interruption(interrupt, after_count, progress, received, before, after)
                 result = {"name": name, "trial": fixture.trial, "action": requested, "reply": reply,
-                          "before": before, "after": after, "events": received, "mutation_after": after_count}
+                          "before": before, "after": after, "events": received, "mutation_after": after_count,
+                          "receive_latency_ms": receive_latencies(received)}
                 records.write(json.dumps(result) + "\n")
                 results.append(result)
-                time.sleep(0.2)
-                assert fixture.received() == result["events"], "detents after interruption"
+                def interruption_sample():
+                    assert reply["error"] and reply["effect"] == "unknown", reply
+                    expected = {"cancel": "DRIVER.CANCELLED", "same-window-cover": "DRIVER.POINT_NOT_PROVEN",
+                                "disable": "DRIVER.STALE_SNAPSHOT", "move": "DRIVER.STALE_SNAPSHOT"}
+                    if interrupt == "cover":
+                        assert reply["error"]["code"] == "DRIVER.UNKNOWN_EFFECT", reply
+                        assert reply["error"]["details"]["helper_code"] == "target_point_mismatch", reply
+                    else:
+                        assert reply["error"]["code"] == expected[interrupt], (interrupt, reply)
+                    progress = reply["error"]["details"]["input_progress"]
+                    assert progress["released"] and progress["delivered"] == progress["attempted"] < 30, reply
+                    if interrupt != "cancel":
+                        mutations = [json.loads(line) for line in (args.output / "gtk-mutations.ndjson").read_text().splitlines()]
+                        assert any(m["trial"] == fixture.trial and m["mode"] == interrupt and m["after"] == after_count for m in mutations), mutations
+                    verify_group_interruption(interrupt, after_count, progress, received, before, after)
+                check_sample(name, interruption_sample)
+                def received_on_time():
+                    assert all(-1 <= delay <= INTERVAL_JITTER_MS for delay in result["receive_latency_ms"]), result
+                check_sample(name + "-receipt-timing", received_on_time)
+                def no_extra_interrupted_detents():
+                    time.sleep(0.2)
+                    assert fixture.received() == result["events"], "detents after interruption"
+                check_sample(name + "-no-extra-detents", no_extra_interrupted_detents)
                 if interrupt == "cover":
                     fixture.command("uncover")
                 elif interrupt == "same-window-cover":
                     fixture.command("same-window-uncover")
-                passed(name)
 
             control.call("close")
             before = fixture.reset()
             cli = json.loads(run(args.aad, "do", "scroll", resource, "--name", TARGET, "--human",
                                  "--direction", "down", "--notches", "3", "--seed", "42", "--speed", "1"))
-            verify("cli", before, cli, action(), cli["result"]["backend_result"])
-            passed("cli")
+            check_sample("cli", lambda: verify("cli", before, cli, action(), cli["result"]["backend_result"]))
             mcp = Mcp(stack.enter_context(process([args.aad, "mcp", "--allow-input"], **options)), log)
             mcp.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                    "clientInfo": {"name": "timed-scroll-fixture", "version": "1"}})
@@ -343,54 +393,58 @@ def main():
             anchor = mcp.tool("control_find", {"observation_id": observed["observation_id"], "locator": locator})["data"]["target"]
             before = fixture.reset()
             reply = mcp.tool("control_act", {"target": anchor, "action": action()})
-            verify("mcp-act", before, reply, action(), reply["data"]["backend_result"])
-            passed("mcp-act")
+            check_sample("mcp-act", lambda: verify("mcp-act", before, reply, action(), reply["data"]["backend_result"]))
             step = {"id": "scroll", "app": {"process": "x11_scroll_fixture.py", "provider": PROVIDER},
                     "locator": locator, "action": action()}
             before = fixture.reset()
             inline = mcp.tool("run_steps", {"steps": [step]})
-            verify("mcp-inline", before, inline, action())
-            assert inline["steps"][0]["input_timing"]["seed"] == 42, inline
-            passed("mcp-inline")
+            def inline_sample():
+                verify("mcp-inline", before, inline, action())
+                assert inline["steps"][0]["input_timing"]["seed"] == 42, inline
+            check_sample("mcp-inline", inline_sample)
             mcp.tool("save_workflow", {"name": "timed_scroll_fixture", "steps": [step]})
             described = mcp.tool("describe_workflow", {"name": "timed_scroll_fixture"})
             assert described["actions"][0]["parameters"]["input_timing"] == action()["input_timing"], described
             fixture.command("move")
             before = fixture.reset()
             replay = mcp.tool("run_workflow", {"name": "timed_scroll_fixture"})
-            verify("mcp-replay-moved", before, replay, action())
-            assert replay["status"] == "succeeded" and replay["steps"][0]["input_timing"]["seed"] == 42, replay
-            passed("mcp-replay-moved")
+            def mcp_replay_sample():
+                verify("mcp-replay-moved", before, replay, action())
+                assert replay["status"] == "succeeded" and replay["steps"][0]["input_timing"]["seed"] == 42, replay
+            check_sample("mcp-replay-moved", mcp_replay_sample)
             mcp.tool("control_close", {})
             before = fixture.reset()
             replay = json.loads(run(args.aad, "run", "timed_scroll_fixture", "--permission", "desktop.input",
                                     "--permission", "desktop.observe"))
-            verify("cli-replay-moved", before, replay, action())
-            assert replay["step_input_timing"]["scroll"]["input_timing"]["seed"] == 42, replay
-            passed("cli-replay-moved")
+            def cli_replay_sample():
+                verify("cli-replay-moved", before, replay, action())
+                assert replay["step_input_timing"]["scroll"]["input_timing"]["seed"] == 42, replay
+            check_sample("cli-replay-moved", cli_replay_sample)
             control, resource = open_control()
             fixture.command("horizontal")
             for direction, offset in (("right", 0), ("left", 600)):
                 before = fixture.reset(offset, horizontal=True)
                 requested = action(direction=direction)
                 reply = control.call("act", target=target(control, resource, locator), action=requested)
-                verify(direction, before, reply, requested, reply["backend_result"])
-                passed(direction)
+                check_sample(direction, lambda: verify(direction, before, reply, requested, reply["backend_result"]))
             control.call("close")
         summary = {"passed": sum(c["status"] == "passed" for c in checks),
                    "failed": sum(c["status"] == "failed" for c in checks), "checks": checks, "display": display,
                    "gdk_gap_medians_ms": {mode: statistics.median([gap for r in results
                        if r["name"].startswith(mode) for gap in r.get("gdk_gaps_ms", [])])
                        for mode in (["default"] if args.baseline else ["default", "speed-1-", "speed-2-"])}}
+        summary["fixture_stalls"] = [json.loads(line) for line in
+            (args.output / "fixture-stalls.ndjson").read_text().splitlines()]
         if not args.baseline:
             summary["speed_ordering"] = speed_check["speed_ordering"]
             summary["validation_adjusted_medians_ms"] = {
-                mode: statistics.median([gap - checked for r in results if r["name"].startswith(mode)
-                    for gap, checked in zip(r["receive_gaps_ms"],
-                        r["reply"]["backend_result"]["input"]["input_progress"]["check_ms"][1:])])
+                mode: statistics.median([gap for r in results if r["name"].startswith(mode)
+                    for gap in adjusted_receive_gaps(r)])
                 for mode in ("speed-1-", "speed-2-")}
         (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
+        if summary["failed"]:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
@@ -403,7 +457,10 @@ if __name__ == "__main__":
         checks = [json.loads(line) for line in completed.read_text().splitlines()] if completed.exists() else []
         checks.append({"name": "interrupted-check", "status": "failed", "failure": str(error)})
         summary = {"passed": sum(c["status"] == "passed" for c in checks), "checks": checks,
-                   "failed": 1, "failure": str(error), "traceback": traceback.format_exc()}
+                   "failed": sum(c["status"] == "failed" for c in checks),
+                   "failure": str(error), "traceback": traceback.format_exc()}
+        stalls = output / "fixture-stalls.ndjson"
+        summary["fixture_stalls"] = [json.loads(line) for line in stalls.read_text().splitlines()] if stalls.exists() else []
         output.mkdir(parents=True, exist_ok=True)
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         raise
