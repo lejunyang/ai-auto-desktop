@@ -174,6 +174,15 @@ def main():
         def verify(name, before, reply, requested, backend=None, partial=False, check_received_timing=True):
             after = fixture.command("read")
             received = fixture.received()
+            times = [e["gdk_time_ms"] for e in received]
+            gaps = [(b - a) % 2**32 for a, b in zip(times, times[1:])]
+            receive_gaps = [(b["received_monotonic_ns"] - a["received_monotonic_ns"]) / 1e6
+                            for a, b in zip(received, received[1:])]
+            result = {"name": name, "trial": fixture.trial, "action": requested, "reply": reply,
+                      "before": before, "after": after, "events": received,
+                      "gdk_gaps_ms": gaps, "receive_gaps_ms": receive_gaps}
+            records.write(json.dumps(result) + "\n")
+            results.append(result)
             assert all(e["list"] == "target" for e in received), received
             assert before["comparison"] == after["comparison"], (before, after)
             direction, count = requested["direction"], requested["notches"]
@@ -187,10 +196,6 @@ def main():
             axis = "horizontal_offset_px" if direction in ("left", "right") else "vertical_offset_px"
             delta = after["target"][axis] - before["target"][axis]
             assert (delta > 0) == (direction in ("down", "right")) and delta != 0, (name, before, after)
-            times = [e["gdk_time_ms"] for e in received]
-            gaps = [(b - a) % 2**32 for a, b in zip(times, times[1:])]
-            receive_gaps = [(b["received_monotonic_ns"] - a["received_monotonic_ns"]) / 1e6
-                            for a, b in zip(received, received[1:])]
             if backend is not None:
                 timing, progress = backend["input_timing"], backend["input"]["input_progress"]
                 assert timing["seed"] == requested["input_timing"]["seed"], timing
@@ -205,11 +210,6 @@ def main():
                     for gap, planned, checked in zip(measured, timing["intervals_ms"], progress["check_ms"][1:]):
                         # Measured validation pauses are part of the actual interval.
                         assert -3 <= gap - planned - checked <= INTERVAL_JITTER_MS, (name, source, gap, planned, checked)
-            result = {"name": name, "trial": fixture.trial, "action": requested, "reply": reply,
-                      "before": before, "after": after, "events": received,
-                      "gdk_gaps_ms": gaps, "receive_gaps_ms": receive_gaps}
-            records.write(json.dumps(result) + "\n")
-            results.append(result)
             return result
 
         if args.probe:
