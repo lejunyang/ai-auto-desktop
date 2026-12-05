@@ -387,3 +387,143 @@ fn a_large_gap_is_reported_with_a_bounded_id_list() {
         .unwrap()
         .contains("missing 9999 step ids"));
 }
+
+fn active_manifest(checkpoints: bool) -> Value {
+    json!({"kind": "BrowserRecording", "version": 1, "session_id": "s", "status": "recording",
+        "started_ms": 0, "updated_ms": 0,
+        "options": {"port": 1, "page": "page"}, "pid": 1, "steps": 0, "bytes": 0,
+        "gaps": 0, "filtered_requests": {}, "checkpoints": checkpoints})
+}
+
+fn write_active(dir: &Path, checkpoints: bool) {
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&active_manifest(checkpoints)).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_note_only_mark_is_still_a_plain_note() {
+    let temp = tempfile::tempdir().unwrap();
+    write_active(temp.path(), true);
+
+    let out = run(
+        temp.path(),
+        &[
+            "browser",
+            "record",
+            "mark",
+            "--out",
+            ".",
+            "--note",
+            "等到校验完成才继续",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(json(&out)["mark_requested"], true);
+    let commands = fs::read_to_string(temp.path().join("commands.jsonl")).unwrap();
+    assert!(commands.contains("\"kind\":\"mark\""), "{commands}");
+    assert!(commands.contains("等到校验完成才继续"), "{commands}");
+}
+
+#[test]
+fn an_explicit_wait_on_a_recorder_without_checkpoints_is_refused_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    write_active(temp.path(), false);
+
+    let out = run(
+        temp.path(),
+        &[
+            "browser",
+            "record",
+            "mark",
+            "--out",
+            ".",
+            "--wait-name",
+            "校验完成",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body = json(&out);
+    assert_eq!(body["error"]["code"], "RECORDING.CHECKPOINT_UNSUPPORTED");
+    assert!(!temp.path().join("commands.jsonl").exists());
+}
+
+#[test]
+fn wait_options_need_a_name_and_stay_in_range() {
+    let temp = tempfile::tempdir().unwrap();
+    write_active(temp.path(), true);
+
+    for args in [
+        vec!["browser", "record", "mark", "--out", "."],
+        vec![
+            "browser",
+            "record",
+            "mark",
+            "--out",
+            ".",
+            "--wait-role",
+            "status",
+        ],
+        vec![
+            "browser",
+            "record",
+            "mark",
+            "--out",
+            ".",
+            "--within-ms",
+            "1000",
+        ],
+        vec![
+            "browser",
+            "record",
+            "mark",
+            "--out",
+            ".",
+            "--wait-name",
+            "x",
+            "--within-ms",
+            "0",
+        ],
+        vec![
+            "browser",
+            "record",
+            "mark",
+            "--out",
+            ".",
+            "--wait-name",
+            "x",
+            "--within-ms",
+            "30001",
+        ],
+    ] {
+        let out = run(temp.path(), &args, None);
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+    }
+    assert!(!temp.path().join("commands.jsonl").exists());
+}
+
+#[test]
+fn a_blank_wait_name_is_rejected_before_connecting() {
+    let temp = tempfile::tempdir().unwrap();
+    write_active(temp.path(), true);
+
+    let out = run(
+        temp.path(),
+        &[
+            "browser",
+            "record",
+            "mark",
+            "--out",
+            ".",
+            "--wait-name",
+            "   ",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!temp.path().join("commands.jsonl").exists());
+}
