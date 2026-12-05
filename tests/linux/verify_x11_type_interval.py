@@ -1,6 +1,8 @@
 """Read real GTK key events and AT-SPI text in a private Xvfb/D-Bus session."""
 import argparse
 from contextlib import ExitStack
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -66,7 +68,7 @@ def run(aad, helper, out, group):
                     "GTK_A11Y", "GTK_MODULES", "QT_IM_MODULE", "XMODIFIERS", "AAD_CDP_PORT"):
             os.environ.pop(key, None)
         state = root / "case.json"
-        if group == "fixed":
+        if group in {"fixed", "timed"}:
             os.environ["AAD_LINUX_XTEST_HELPER"] = install_helper_proxy(state, helper)
         logs = {role: root / f"gtk-{role}.ndjson" for role in ("owner", "sink")}
         checks = stack.enter_context((out / "checks.ndjson").open("w"))
@@ -417,6 +419,362 @@ def run(aad, helper, out, group):
                 print(f"FAIL {case}", file=sys.stderr, flush=True)
                 traceback.print_exc()
 
+        # --- Timed (human-like) typing acceptance group ---
+        TIMED_PLANNER = 2
+
+        def timed_action(text, mode, *, speed=None, seed=None, typo=None):
+            timing = {}
+            if speed is not None:
+                timing["speed"] = speed
+            if seed is not None:
+                timing["seed"] = seed
+            if typo is not None:
+                timing["typo_correction"] = typo
+            spec = dict(type="type_text", text=text, input_timing=timing)
+            if mode == "keys":
+                spec["mode"] = mode
+            return spec
+
+        def timed_keys(rows, target=TARGET):
+            return [row for row in rows if row["kind"] in {"key_down", "key_up"}
+                    and row["key"] not in {"Shift_L", "Shift_R"} and row.get("target") == target]
+
+        def timed_measure(rows, target=TARGET):
+            keys = timed_keys(rows, target)
+            assert len(keys) % 2 == 0, keys
+            down, up = keys[::2], keys[1::2]
+            for press, release in zip(down, up):
+                assert press["kind"] == "key_down" and release["kind"] == "key_up", keys
+                assert press["keycode"] == release["keycode"] and press["key"] == release["key"], keys
+            holds = [release["x_time_ms"] - press["x_time_ms"] for press, release in zip(down, up)]
+            gaps = [later["x_time_ms"] - earlier["x_time_ms"] for earlier, later in zip(down, down[1:])]
+            return keys, holds, gaps
+
+        def timed_receipt(backend, *, speed, strokes, requested, planned, applied, reason, seed=None):
+            timing = backend.get("input_timing")
+            assert timing is not None, backend
+            assert timing["schedule"] == "timed_typing_v1", timing
+            assert timing["planner_version"] == TIMED_PLANNER, timing
+            assert abs(timing["speed"] - speed) < 1e-9, timing
+            if seed is None:
+                assert isinstance(timing["seed"], int) and timing["seed"] >= 0, timing
+            else:
+                assert timing["seed"] == seed, timing
+            assert timing["strokes"] == strokes and timing["delivered"] == strokes, timing
+            assert timing["phase"] == "complete" and timing["held_released"] is True, timing
+            correction = timing["typo_correction"]
+            assert (correction["requested"], correction["planned"], correction["applied"],
+                    correction["reason"]) == (requested, planned, applied, reason), timing
+            assert correction["correction_pending"] is False, timing
+            assert timing["actual_ms"] is not None and timing["actual_ms"] >= timing["planned_ms"], timing
+            measured, planned_holds = timing["measured_hold_ms"], timing["planned_hold_ms"]
+            assert measured and planned_holds and measured["min"] <= measured["max"], timing
+            # The helper holds each key for real, unlike the near-zero fixed taps.
+            assert measured["min"] >= 40, timing
+            assert measured["min"] >= planned_holds["min"] - 25, timing
+            assert measured["max"] <= planned_holds["max"] + 80, timing
+            return timing
+
+        def timed_readback(case):
+            def after_reset(role):
+                events = rows(role, case)
+                reset = next(index for index, row in enumerate(events) if row["kind"] == "reset")
+                return events[reset + 1:]
+            actual = {name: cli("find", resource, "--name", name)["node"].get("value") or ""
+                      for name in (TARGET, SIBLING)}
+            emit(checks, "readback", case=case, values=actual, keys_down=x11.keys_down())
+            return actual, after_reset("owner"), after_reset("sink")
+
+        def timed_run(case, text, mode, *, via="mcp", speed=None, seed=None, typo=None,
+                      timeout_ms=None):
+            prepare(case)
+            spec = timed_action(text, mode, speed=speed, seed=seed, typo=typo)
+            if via == "cli":
+                flags = ["--human"]
+                if mode == "keys":
+                    flags += ["--mode", "keys"]
+                if speed is not None:
+                    flags += ["--speed", str(speed)]
+                if seed is not None:
+                    flags += ["--seed", str(seed)]
+                if typo:
+                    flags += ["--typo-correction"]
+                result = cli("do", "type-text", resource, "--name", TARGET, "--text", text, *flags)
+                backend = result["result"]["backend_result"]
+            elif via == "control":
+                backend = control_act(spec, case)
+            elif via in {"steps", "saved"}:
+                if via == "saved":
+                    workflow_name = f"timed-{case}"
+                    save_typing(workflow_name, spec)
+                    result = mcp_call("run_workflow", name=workflow_name)
+                else:
+                    result = mcp_call("run_steps", steps=[typing_step(spec)])
+                assert result["status"] == "succeeded" and result["phase_timings"]["act"]["calls"] == 1, result
+                backend = next(step for step in result["steps"] if step["id"] == "type")
+            elif via == "recipe":
+                backend = replay_recipe(text, spec)
+            else:
+                call = {} if timeout_ms is None else {"timeout_ms": timeout_ms}
+                reply = mcp.tool("act", request_id=case, target=observe(), action=spec, **call)
+                assert reply["effect"] == "applied", reply
+                backend = reply["data"]["backend_result"]
+            return backend
+
+        def timed_text_prefixes(owner, text):
+            assert [row["value"] for row in owner if row["kind"] == "text"] == [
+                text[:index] for index in range(1, len(text) + 1)], owner
+
+        def timed_complete(case, text, mode, *, via="mcp", speed=None, seed=None, typo=None,
+                           strokes, requested, planned, applied, reason):
+            backend = timed_run(case, text, mode, via=via, speed=speed, seed=seed, typo=typo)
+            actual, owner, sink = timed_readback(case)
+            assert actual == {TARGET: text, SIBLING: ""}, (case, actual)
+            assert not any(row["kind"].startswith("key_") or row["kind"] == "text" for row in sink), sink
+            assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
+            keys, holds, gaps = timed_measure(owner)
+            assert len(keys) == 2 * strokes, (case, len(keys), strokes)
+            timing = timed_receipt(backend, speed=speed or 1.0, strokes=strokes, requested=requested,
+                                   planned=planned, applied=applied, reason=reason, seed=seed)
+            if not requested:
+                timed_text_prefixes(owner, text)
+            emit(checks, "sample", case=case, via=via, holds_ms=holds, gaps_ms=gaps, timing=timing)
+            print(f"PASS {case}: {via} timed typing, hold {min(holds)}–{max(holds)} ms, "
+                  f"gap {min(gaps)}–{max(gaps)} ms", flush=True)
+            return timing, holds, gaps
+
+        def timed_typo_hit(case):
+            text = SAMPLES[0]
+            timing, holds, gaps = timed_complete(
+                case, text, "keys", speed=1.0, seed=18, typo=True, strokes=17,
+                requested=True, planned=True, applied=True, reason="corrected")
+            owner = [row for row in rows("owner", case)]
+            names = [row["key"] for row in timed_keys(owner)[::2]]
+            assert "BackSpace" in names, names
+            wrong = [row["value"] for row in owner if row["kind"] == "text"
+                     and len(row["value"]) == 6 and row["value"][:5] == text[:5]
+                     and row["value"][5] != text[5]]
+            assert wrong, (text, [row["value"] for row in owner if row["kind"] == "text"])
+            print(f"PASS {case}: seeded typo {wrong[0][5]!r} corrected back to {text[5]!r}", flush=True)
+
+        def timed_typo_off(case):
+            text = SAMPLES[0]
+            timed_complete(case, text, "keys", speed=1.0, seed=18, typo=False, strokes=len(text),
+                           requested=False, planned=False, applied=False, reason="disabled")
+            names = [row["key"] for row in timed_keys(rows("owner", case))[::2]]
+            assert "BackSpace" not in names, names
+
+        def timed_speed(case, speed):
+            return timed_complete(case, SAMPLES[0], "keys", speed=speed, seed=42, typo=False,
+                                  strokes=len(SAMPLES[0]), requested=False, planned=False,
+                                  applied=False, reason="disabled")
+
+        def timed_speed_compare():
+            slow = timed_speed("timed-speed-1", 1.0)
+            fast = timed_speed("timed-speed-2", 2.0)
+            assert fast[0]["planned_ms"] < slow[0]["planned_ms"] * 0.6, (slow[0], fast[0])
+            assert fast[0]["planned_ms"] > slow[0]["planned_ms"] * 0.4, (slow[0], fast[0])
+            assert max(fast[1]) < max(slow[1]), (slow[1], fast[1])
+            assert median(fast[2]) < median(slow[2]), (slow[2], fast[2])
+            print(f"PASS timed-speed: planned {slow[0]['planned_ms']} → {fast[0]['planned_ms']} ms, "
+                  f"median gap {median(slow[2]):.0f} → {median(fast[2]):.0f} ms", flush=True)
+
+        def timed_repeat():
+            first = timed_speed("timed-repeat-1", 1.0)
+            second = timed_speed("timed-repeat-2", 1.0)
+            plan = lambda timing: {key: timing[key] for key in
+                                   ("seed", "speed", "planner_version", "strokes",
+                                    "planned_ms", "planned_hold_ms")}
+            assert plan(first[0]) == plan(second[0]), (plan(first[0]), plan(second[0]))
+            print(f"PASS timed-repeat: identical {first[0]['planned_ms']} ms plan for seed 42", flush=True)
+
+        def timed_defaults(case):
+            text = SAMPLES[0]
+            prepare(case)
+            spec = dict(type="type_text", text=text, mode="keys", input_timing={})
+            reply = mcp.tool("act", request_id=case, target=observe(), action=spec, timeout_ms=10000)
+            assert reply["effect"] == "applied", reply
+            timing = reply["data"]["backend_result"]["input_timing"]
+            actual, owner, sink = timed_readback(case)
+            assert actual == {TARGET: text, SIBLING: ""}, actual
+            keys, holds, gaps = timed_measure(owner)
+            assert len(keys) == 2 * len(text), keys
+            seed = timing["seed"]
+            assert timing["speed"] == 1.0 and isinstance(seed, int) and seed >= 0, timing
+            assert timing["typo_correction"]["reason"] == "disabled", timing
+            prepare(f"{case}-replay")
+            replay = mcp.tool("act", request_id=f"{case}-replay", target=observe(),
+                              action=timed_action(text, "keys", speed=1.0, seed=seed, typo=False),
+                              timeout_ms=10000)
+            assert replay["effect"] == "applied", replay
+            again = replay["data"]["backend_result"]["input_timing"]
+            assert (again["seed"], again["planned_ms"], again["planned_hold_ms"]) == (
+                seed, timing["planned_ms"], timing["planned_hold_ms"]), (timing, again)
+            print(f"PASS {case}: omitted options used speed 1 and seed {seed}", flush=True)
+
+        def timed_correction_stop(case, *, mutation=None, focus_to=None):
+            text, typo_index = SAMPLES[0], 5
+            options = {}
+            if mutation:
+                options["mutate"] = dict(mutation, key="i")
+            if focus_to:
+                options.update(switch=focus_to, switch_when="up", switch_key="i")
+            prepare(case, **options)
+            reply = mcp.tool("act", request_id=case, target=observe(),
+                             action=timed_action(text, "keys", speed=1.0, seed=18, typo=True),
+                             timeout_ms=10000)
+            error, details = reply["error"], reply["error"]["details"]
+            assert reply["effect"] == "applied", reply
+            timing = details["input_timing"]
+            correction = timing["typo_correction"]
+            if focus_to:
+                # The same-window focus proof fails before the backspace ACK, so
+                # the stop is reported as a focus change rather than a proof byte.
+                assert error["code"] == "DRIVER.UNKNOWN_EFFECT", reply
+                assert details.get("cause") == "focused_element_changed", reply
+                assert (correction["requested"], correction["planned"], correction["applied"],
+                        correction["reason"]) == (True, True, False, "stopped"), timing
+                assert correction["correction_pending"] is True, timing
+                assert timing["delivered"] == typo_index + 1, timing
+                assert "correction_pending" not in details, reply
+            else:
+                assert error["code"] == "DRIVER.CORRECTION_PROOF_FAILED", reply
+                assert (correction["requested"], correction["planned"], correction["applied"],
+                        correction["reason"]) == (True, True, False, "caret_proof_failed"), timing
+                assert correction["correction_pending"] is True, timing
+                assert timing["delivered"] == typo_index + 1, timing
+                assert details.get("correction_pending") is True, reply
+            actual, owner, sink = timed_readback(case)
+            expected = text[:typo_index] + "i"
+            if mutation and mutation["kind"] == "text":
+                expected += mutation.get("append", "!")
+            assert actual[TARGET] == expected, (actual, expected)
+            assert actual[SIBLING] == "", actual
+            assert not any(row["kind"] == "text" for row in sink), sink
+            assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
+            names = [row["key"] for row in timed_keys(owner)[::2]]
+            assert "BackSpace" not in names, names
+            print(f"PASS {case}: stopped before backspace, field kept {expected!r}", flush=True)
+
+        def timed_focus_hold(case, switch, *, when="down"):
+            text = SAMPLES[0]
+            # Switch on the first real character, never on Shift, so the target
+            # has already received the key press before focus moves.
+            options = dict(switch=switch, switch_when=when, switch_key=text[0])
+            if switch == "sink":
+                options["sink_xid"] = windows["sink"]["xid"]
+            prepare(case, **options)
+            reply = mcp.tool("act", request_id=case, target=observe(),
+                             action=timed_action(text, "keys", speed=1.0, seed=42, typo=False),
+                             timeout_ms=10000)
+            error, details = reply["error"], reply["error"]["details"]
+            assert error["code"] in {"DRIVER.FOCUS_LOST", "DRIVER.UNKNOWN_EFFECT"}, reply
+            assert (details.get("helper_code") == "focus_owner_changed"
+                    or details.get("cause") == "focused_element_changed"), reply
+            assert reply["effect"] == "applied", reply
+            timing = details["input_timing"]
+            assert 1 <= timing["delivered"] < timing["strokes"], timing
+            assert timing["held_released"] is True, timing
+            assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
+            actual, _owner, sink = timed_readback(case)
+            assert actual[SIBLING] == "" and actual[TARGET] == text[:timing["delivered"]], (actual, timing)
+            assert not any(row["kind"] == "text" for row in sink), sink
+            print(f"PASS {case}: {switch} focus change during hold, "
+                  f"{timing['delivered']}/{timing['strokes']} strokes", flush=True)
+
+        def held_stroke(role, case):
+            keys = [row for row in rows(role, case) if row["kind"] in {"key_down", "key_up"}
+                    and row["key"] not in {"Shift_L", "Shift_R"}]
+            return bool(keys) and keys[-1]["kind"] == "key_down"
+
+        def timed_cancel(case):
+            text = SAMPLES[0]
+            prepare(case)
+            pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
+                               action=timed_action(text, "keys", speed=1.0, seed=42, typo=False),
+                               timeout_ms=10000)
+            until(lambda: held_stroke("owner", case), "a held key")
+            mcp.send("notifications/cancelled", {"requestId": pending}, notification=True)
+            reply = mcp.recv(pending)
+            error, details = reply["error"], reply["error"]["details"]
+            assert error["code"] == "DRIVER.CANCELLED", reply
+            assert reply["effect"] == "applied", reply
+            timing = details["input_timing"]
+            assert timing["phase"] == "dispatch" and timing["held_released"] is True, details
+            assert 1 <= timing["delivered"] < timing["strokes"], timing
+            assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
+            actual, _owner, sink = timed_readback(case)
+            assert actual[SIBLING] == "" and actual[TARGET] == text[:timing["delivered"]], (actual, timing)
+            print(f"PASS {case}: cancelled while holding, "
+                  f"{timing['delivered']}/{timing['strokes']} strokes released", flush=True)
+
+        def timed_budget(case, text, timeout_ms):
+            prepare(case)
+            reply = mcp.tool("act", request_id=case, target=observe(),
+                             action=timed_action(text, "keys", speed=1.0, seed=18, typo=False),
+                             timeout_ms=timeout_ms)
+            assert not any(row["kind"].startswith("key_") for row in rows("owner", case)), reply
+            error, details = reply["error"], reply["error"]["details"]
+            assert error["code"] == "DRIVER.TIMEOUT" and reply["effect"] == "not_applied", reply
+            assert details["dispatch_started"] is False, reply
+            assert details["required_ms"] > details["remaining_ms"], reply
+            timing = details["input_timing"]
+            assert timing["schedule"] == "timed_typing_v1", details
+            assert timing["delivered"] == 0 and timing["phase"] == "planning", details
+            assert timing["held_released"] is True, details
+            print(f"PASS {case}: {details['remaining_ms']} ms left, "
+                  f"{details['required_ms']} ms required, zero keys", flush=True)
+
+        def timed_saved_moved(case):
+            text = SAMPLES[0]
+            prepare(case)
+            spec = timed_action(text, "keys", speed=1.0, seed=42, typo=False)
+            workflow_name = f"timed-{case}"
+            save_typing(workflow_name, spec)
+            state.with_suffix(".move").write_text("120,90")
+            until(lambda: any(row["kind"] == "window_moved" for row in rows("owner", case)), "window move")
+            x11.focus(windows["owner"]["xid"])
+            result = mcp_call("run_workflow", name=workflow_name)
+            assert result["status"] == "succeeded" and result["phase_timings"]["act"]["calls"] == 1, result
+            backend = next(step for step in result["steps"] if step["id"] == "type")
+            actual, owner, sink = timed_readback(case)
+            assert actual == {TARGET: text, SIBLING: ""}, actual
+            keys, holds, gaps = timed_measure(owner)
+            assert len(keys) == 2 * len(text), keys
+            timed_receipt(backend, speed=1.0, seed=42, strokes=len(text), requested=False,
+                          planned=False, applied=False, reason="disabled")
+            timed_text_prefixes(owner, text)
+            print(f"PASS {case}: saved workflow re-observed the moved window", flush=True)
+
+        def timed_group():
+            for via in ("cli", "control", "mcp", "steps", "saved", "recipe"):
+                check(f"timed-public-{via}", timed_complete, SAMPLES[0], "keys", via=via,
+                      speed=1.0, seed=42, typo=True, strokes=len(SAMPLES[0]),
+                      requested=True, planned=False, applied=False, reason="not_planned")
+            check("timed-typo-hit", timed_typo_hit)
+            check("timed-typo-off", timed_typo_off)
+            check("timed-unicode", timed_complete, SAMPLES[1], "unicode", speed=1.0, seed=42,
+                  typo=False, strokes=len(SAMPLES[1]), requested=False, planned=False,
+                  applied=False, reason="disabled")
+            check("timed-defaults", timed_defaults)
+            check("timed-speed", lambda _case: timed_speed_compare())
+            check("timed-repeat", lambda _case: timed_repeat())
+            for name, mutation in (("caret", {"kind": "caret"}),
+                                   ("selection", {"kind": "selection", "start": 0, "end": 99}),
+                                   ("text", {"kind": "text", "append": "!"})):
+                check(f"timed-correction-{name}", timed_correction_stop, mutation=mutation)
+            check("timed-correction-sibling", timed_correction_stop, focus_to="sibling")
+            check("timed-focus-hold-sink", timed_focus_hold, "sink")
+            check("timed-focus-hold-sibling", timed_focus_hold, "sibling")
+            check("timed-cancel-hold", timed_cancel)
+            check("timed-budget", timed_budget, SAMPLES[0], 700)
+            check("timed-saved-moved", timed_saved_moved)
+
+        if group == "timed":
+            timed_group()
+            assert not failures, failures
+            return
+
         for index, via in enumerate(("cli", "control", "mcp")):
             for mode, text in zip(("keys", "unicode"), SAMPLES):
                 for interval in (50, 150):
@@ -477,10 +835,49 @@ if __name__ == "__main__":
         parser.add_argument("aad", type=Path)
         parser.add_argument("helper", type=Path)
         parser.add_argument("output", type=Path)
-        parser.add_argument("--group", choices=("default", "fixed"), required=True)
+        parser.add_argument("--group", choices=("default", "fixed", "timed"), required=True)
         parser.add_argument("--compare-default", type=Path, metavar="BASELINE_CHECKS_NDJSON")
+        parser.add_argument("--lock", type=Path, default=Path("/tmp/aad-study-gui.lock"))
+        parser.add_argument("--no-lock", action="store_true",
+                            help="skip the shared GUI lock (never use while another GUI run is active)")
         args = parser.parse_args()
         args.output.mkdir(parents=True)
+        lock = None
+        if args.group == "timed" and not args.no_lock:
+            lock = args.lock.open("a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(f"GUI lock {args.lock} is held; the display is not handed over")
+        root = Path(__file__).resolve().parents[2]
+
+        def git(*arguments):
+            try:
+                return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True,
+                                      text=True, check=True).stdout.strip()
+            except (OSError, subprocess.CalledProcessError):
+                return ""
+
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        environment = {
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "group": args.group,
+            "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+            "commit": git("rev-parse", "HEAD"),
+            "worktree_dirty": bool(git("status", "--porcelain")),
+            "aad": str(args.aad.resolve(strict=True)),
+            "aad_sha256": digest(args.aad.resolve(strict=True)),
+            "aad_version": subprocess.run([str(args.aad.resolve(strict=True)), "--version"],
+                                          capture_output=True, text=True).stdout.strip(),
+            "helper": str(args.helper.resolve(strict=True)),
+            "helper_sha256": digest(args.helper.resolve(strict=True)),
+            "helper_describe": subprocess.run([str(args.helper.resolve(strict=True)), "describe"],
+                                              capture_output=True, text=True).stdout.strip(),
+            "caller_display": os.environ.get("DISPLAY", ""),
+        }
+        (args.output / "environment.json").write_text(json.dumps(environment, indent=2, sort_keys=True))
         env = dict(os.environ, AAD_CALLER_DISPLAY=os.environ.get("DISPLAY", ""),
                    AAD_CALLER_BUS=os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
                    AAD_CALLER_XAUTHORITY=os.environ.get("XAUTHORITY", ""))
@@ -488,7 +885,7 @@ if __name__ == "__main__":
                    "dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()), "private",
                    str(args.aad.resolve(strict=True)), str(args.helper.resolve(strict=True)),
                    str(args.output.resolve()), args.group]
-        subprocess.run(command, env=env, check=True, timeout=150)
+        subprocess.run(command, env=env, check=True, timeout=400 if args.group == "timed" else 150)
         if args.compare_default:
             for mode in ("keys", "unicode"):
                 before, after = [median([gap for row in read_rows(path)
