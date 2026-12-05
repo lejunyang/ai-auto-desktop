@@ -90,6 +90,10 @@ pub trait Backend: Send + Sync {
     fn check_input_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
         Err(input_timing_unsupported())
     }
+    /// Report whether a human-like physical drag is available before any input.
+    fn check_drag_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
+        Err(drag_timing_unsupported())
+    }
     /// Report an explicit action's backend prerequisite before the generic
     /// capability check. Discovery can omit an unavailable action.
     fn check_action_support(
@@ -1657,8 +1661,17 @@ impl Session {
                 if action.input_timing().is_some() {
                     backend.check_input_timing(&observation.raw, action)?;
                 }
+                if action.has_drag_timing() {
+                    backend.check_drag_timing(&observation.raw, action)?;
+                }
                 backend.check_action_support(&observation.raw, action, drag_destination.is_some())?;
                 if let Some((_, destination_node)) = &drag_destination {
+                    if action.has_drag_timing() {
+                        return Err(error(
+                            "CONTROL.ACTION_UNSUPPORTED",
+                            "a human-like drag requires both endpoints in one observed window",
+                        ));
+                    }
                     if !backend.supports_cross_resource_drag() {
                         return Err(error("CONTROL.ACTION_UNSUPPORTED", "this provider cannot drag between resources"));
                     }
@@ -2603,6 +2616,13 @@ fn input_timing_unsupported() -> AutomationError {
     )
 }
 
+fn drag_timing_unsupported() -> AutomationError {
+    error(
+        "CONTROL.ACTION_UNSUPPORTED",
+        "a human-like drag is only available on Linux X11",
+    )
+}
+
 fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> Result<()> {
     if action.input_timing().is_some_and(|timing| {
         !(MIN_TYPE_INTERVAL_MS..=MAX_TYPE_INTERVAL_MS).contains(&timing.interval_ms)
@@ -2709,6 +2729,28 @@ fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> R
             || !modifiers.is_empty()
         {
             return invalid("input_timing requires a single unmodified left click");
+        }
+    }
+    if let Action::Drag {
+        input_timing: Some(timing),
+        button,
+        modifiers,
+        path,
+        ..
+    } = action
+    {
+        use aad_platform::input_timing::{MAX_CLICK_SPEED, MIN_CLICK_SPEED};
+        if timing
+            .speed
+            .is_some_and(|speed| !(MIN_CLICK_SPEED..=MAX_CLICK_SPEED).contains(&speed))
+        {
+            return invalid("input_timing.speed must be in 0.5..2");
+        }
+        if !matches!(button, None | Some(Button::Left)) || !modifiers.is_empty() {
+            return invalid("input_timing requires an unmodified left drag");
+        }
+        if !path.is_empty() {
+            return invalid("input_timing cannot be combined with drag.path");
         }
     }
     if let Action::Click { modifiers, .. } | Action::Drag { modifiers, .. } = action {

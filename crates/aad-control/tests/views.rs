@@ -247,6 +247,7 @@ fn drag_ends_share_one_observation_and_gestures_follow_node_capabilities() {
         to_fraction: None,
         modifiers: Vec::new(),
         hold_ms: None,
+        input_timing: None,
     };
     let act = |target: Target, action: Action| {
         call(
@@ -306,6 +307,7 @@ fn drag_moves_between_fractions_of_one_observed_surface() {
         to_fraction: Some(destination),
         modifiers: Vec::new(),
         hold_ms: None,
+        input_timing: None,
     };
     let act = |action| {
         call(
