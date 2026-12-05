@@ -25,6 +25,7 @@ pub(super) struct Request<'a> {
     pub args: &'a [String],
     pub nonce: &'a str,
     pub payload: Option<&'a [u8]>,
+    pub plan: Option<&'a [u8]>,
     pub handshakes: usize,
     pub poll: Duration,
     pub cleanup_grace: Duration,
@@ -233,6 +234,7 @@ pub(super) fn run_drag(
         args,
         nonce,
         payload: None,
+        plan: None,
         handshakes: point_count + 1,
         poll: Duration::from_millis(5),
         cleanup_grace: Duration::from_millis(500),
@@ -311,6 +313,15 @@ fn collect_frames(
                 *phase = StreamPhase::Progress;
             } else if value.get("event").is_none() && value["ok"].is_boolean() {
                 *phase = StreamPhase::Result;
+            } else if value["event"] == "stroke" {
+                let down = value["down_ms"].as_u64();
+                let up = value["up_ms"].as_u64();
+                if value.as_object().is_none_or(|frame| frame.len() != 4)
+                    || !value["index"].is_u64()
+                    || !matches!((down, up), (Some(down), Some(up)) if up >= down)
+                {
+                    return Err(protocol("invalid helper stroke measurement"));
+                }
             } else {
                 return Err(protocol("unknown helper frame"));
             }
@@ -326,6 +337,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         args,
         nonce,
         payload,
+        plan,
         handshakes,
         poll,
         cleanup_grace,
@@ -382,13 +394,17 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             return Err(protocol("helper pipes could not be made nonblocking"));
         }
     }
-    let payload = payload
+    let mut payload = payload
         .map(|bytes| {
             let mut frame = format!("text {}\n", bytes.len()).into_bytes();
             frame.extend_from_slice(bytes);
             frame
         })
         .unwrap_or_default();
+    if let Some(plan) = plan {
+        payload.extend_from_slice(format!("plan {}\n", plan.len()).as_bytes());
+        payload.extend_from_slice(plan);
+    }
     let mut pending = payload.as_slice();
     let mut frames = Vec::new();
     let mut output = Vec::new();
@@ -588,8 +604,54 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const PROGRESS: &str = r#"{"event":"input_progress","unit":"button","delivered":1,"total":1,"proven_window":42,"released":true}"#;
+
+    #[test]
+    fn timed_typing_frames_preserve_text_plan_and_per_stroke_validation() {
+        let script = Script::new(&format!(
+            r#"
+IFS= read -r header || exit 1
+[ "$header" = "text 1" ] || exit 2
+[ "$(dd bs=1 count=1 2>/dev/null)" = "a" ] || exit 3
+IFS= read -r header || exit 4
+[ "$header" = "plan 6" ] || exit 5
+[ "$(dd bs=1 count=6 2>/dev/null)" = "v2plan" ] || exit 6
+printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
+IFS= read -r ack || exit 7
+[ "$ack" = "ack {NONCE} 0" ] || exit 8
+printf '{{"event":"dispatch_started"}}\n'
+printf '{{"event":"stroke","index":0,"down_ms":0,"up_ms":115}}\n'
+printf '%s\n' '{PROGRESS}'
+printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
+"#
+        ));
+        let proofs = AtomicUsize::new(0);
+        let output = run(Request {
+            path: &script.0,
+            args: &[],
+            nonce: NONCE,
+            payload: Some(b"a"),
+            plan: Some(b"v2plan"),
+            handshakes: 1,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: Instant::now() + Duration::from_secs(2),
+            token: None,
+            validation: Validation::Inline(&|_| {
+                proofs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            timing: None,
+        })
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(proofs.load(Ordering::SeqCst), 1);
+        assert!(String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("\"up_ms\":115"));
+    }
 
     #[test]
     fn fixed_interval_uses_absolute_offsets_and_does_not_catch_up_after_a_late_ack() {
@@ -788,6 +850,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             args: &[],
             nonce: NONCE,
             payload: None,
+            plan: None,
             handshakes: 4,
             poll: Duration::from_millis(1),
             cleanup_grace: RELEASE_RESERVE,
@@ -927,6 +990,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             args: &[],
             nonce: NONCE,
             payload: Some(b"hi\nab"),
+            plan: None,
             handshakes: 1024,
             poll: Duration::from_millis(1),
             cleanup_grace: Duration::from_millis(500),

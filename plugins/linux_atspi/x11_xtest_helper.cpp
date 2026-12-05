@@ -1711,7 +1711,8 @@ std::optional<std::string> ReadStdin(std::size_t limit) {
 
 // The same pipe carries subsequent ACKs. Read exactly the payload bytes
 // without a buffered stream that could consume the next frame.
-std::string_view ReadTextFrame(std::size_t limit, std::uint64_t deadline, std::string *text) {
+std::string_view ReadTextFrame(std::size_t limit, std::uint64_t deadline, std::string *text,
+                              std::string_view kind = "text") {
     auto read_bytes = [&](char *out, std::size_t length) -> std::string_view {
         while (length != 0) {
             if (DeadlineExpired(deadline)) return "deadline_exceeded";
@@ -1735,8 +1736,9 @@ std::string_view ReadTextFrame(std::size_t limit, std::uint64_t deadline, std::s
         if (header.size() == 25) return "input_too_large";
         header.push_back(byte);
     }
-    if (header.compare(0, 5, "text ") != 0) return "unsupported_text";
-    const auto size = ParseUnsigned(std::string_view(header).substr(5));
+    const std::string prefix = std::string(kind) + " ";
+    if (header.compare(0, prefix.size(), prefix) != 0) return "unsupported_text";
+    const auto size = ParseUnsigned(std::string_view(header).substr(prefix.size()));
     if (!size || *size == 0) return "unsupported_text";
     if (*size > limit) return "input_too_large";
     text->resize(static_cast<std::size_t>(*size));
@@ -3342,6 +3344,8 @@ int RunGlobalKey(int argc, char **argv) {
 
 #include "x11_timed_click.hpp"
 
+#include "x11_timed_typing.hpp"
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -3367,16 +3371,17 @@ int main(int argc, char **argv) {
     std::vector<char *> filtered_destination;
     std::string_view anchor_token;
     const bool timed_click = command == "timed-click" || command == "timed-click-origin";
+    const bool timed_typing = command == "timed-type";
     if ((command != "window-info" && command != "window-action" &&
          !ExtractWindowBinding(&argc, &argv, &filtered, &binding, "--", &anchor_token)) ||
         (!anchor_token.empty() &&
-         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click))) ||
+         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click && !timed_typing))) ||
         (binding.has_value() && command != "focus-info" && (binding->id == None || binding->request_proof))) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
     if (binding.has_value() && command != "focus-info" && command != "type-text" &&
-        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click) {
+        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click && !timed_typing) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
@@ -3405,6 +3410,7 @@ int main(int argc, char **argv) {
     }
     InputCancellation cancellation;
     if (timed_click) return TimedClickCommand(command, argc, argv, binding, anchor_token);
+    if (timed_typing) return TimedTypingCommand(argc, argv, binding, anchor_token);
     std::optional<std::uint64_t> expected_pid;
     std::optional<std::uint64_t> deadline_ns;
     std::optional<int> click_x;
