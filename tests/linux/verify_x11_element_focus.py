@@ -87,6 +87,7 @@ def fixture(role, state_file):
     window.add(box)
     entries = {}
     switched = set()
+    mutated = set()
     delayed = {}
     current_case = None
     trigger = state_file.with_suffix(".switch")
@@ -123,23 +124,59 @@ def fixture(role, state_file):
 
         GLib.idle_add(resume_x_events)
 
+    def mutate(current, tag, key):
+        """Change the field after a named key so the next proof can fail."""
+        spec = current.get("mutate")
+        if not spec or current["case"] in mutated or tag != "Target entry":
+            return
+        if key != spec.get("key"):
+            return
+        mutated.add(current["case"])
+        entry = entries[tag]
+        kind = spec["kind"]
+        if kind == "caret":
+            entry.set_position(int(spec.get("position", entry.get_position() - 1)))
+        elif kind == "selection":
+            entry.select_region(int(spec.get("start", 0)),
+                                int(spec.get("end", len(entry.get_text()))))
+        elif kind == "text":
+            entry.set_text(entry.get_text() + spec.get("append", "!"))
+        else:
+            raise AssertionError(f"unknown mutation {kind}")
+        event("mutated", kind=kind)
+
+    def perform_switch(current, tag):
+        if current["case"] in switched:
+            return
+        switched.add(current["case"])
+        if current["switch"] == "sibling":
+            sibling = entries["Sibling entry"]
+            sibling.grab_focus()
+            event("focus_trigger", from_target=tag, to_target="Sibling entry",
+                  sibling_has_focus=sibling.has_focus(), xid=x.focused())
+        else:
+            x.focus(current["sink_xid"])
+            event("focus_trigger", from_target=tag, to_target="Sink entry", xid=x.focused())
+
     def keyboard(_widget, ev, tag, phase):
         current = event("key_" + phase, target=tag, key=Gdk.keyval_name(ev.keyval),
                         keycode=ev.hardware_keycode, state=int(ev.state), x_time_ms=ev.time)
         if (owner and tag == "Target entry" and phase == "down" and current.get("queue_delay_ms")
                 and delayed.get(current["case"], 0) < current.get("queue_delay_strokes", 1)):
             delay_x_events(current, GLib.main_current_source())
-        if owner and tag == "Target entry" and phase == "up" and current.get("switch"):
-            if current["case"] not in switched:
-                switched.add(current["case"])
-                if current["switch"] == "sibling":
-                    sibling = entries["Sibling entry"]
-                    sibling.grab_focus()
-                    event("focus_trigger", from_target=tag, to_target="Sibling entry",
-                          sibling_has_focus=sibling.has_focus(), xid=x.focused())
-                else:
-                    x.focus(current["sink_xid"])
-                    event("focus_trigger", from_target=tag, to_target="Sink entry", xid=x.focused())
+        if owner and tag == "Target entry" and phase == "up":
+            mutate(current, tag, Gdk.keyval_name(ev.keyval))
+        if (owner and tag == "Target entry" and current.get("switch")
+                and phase == current.get("switch_when", "up")
+                and (current.get("switch_key") is None
+                     or Gdk.keyval_name(ev.keyval) == current["switch_key"])):
+            # A switch on key-down must run after the entry inserts the
+            # character, so defer it to the next idle. Key-up switches keep
+            # their inline timing for the existing interruption cases.
+            if phase == "down":
+                GLib.idle_add(lambda: perform_switch(current, tag) or False)
+            else:
+                perform_switch(current, tag)
         return False
 
     def focus_event(_widget, _ev, tag, kind):
@@ -187,6 +224,13 @@ def fixture(role, state_file):
         if owner and pause_x_queue.exists():
             delay_x_events(current, x_source)
             pause_x_queue.unlink()
+        move = state_file.with_suffix(".move")
+        if owner and move.exists():
+            x_offset, y_offset = (int(value) for value in move.read_text().split(","))
+            window.move(x_offset, y_offset)
+            window.get_display().sync()
+            event("window_moved", x=x_offset, y=y_offset)
+            move.unlink()
         return True
 
     GLib.timeout_add(3, monitor_case)
@@ -264,7 +308,7 @@ def helper_proxy(state_file, helper, args):
     """Stage fixture conditions at a native preflight or first element proof."""
     current = json.loads(state_file.read_text())
     case = current["case"]
-    if args[0] == "type-text" and "helper_start_remaining_ms" in current:
+    if args[0] in {"type-text", "timed-type"} and "helper_start_remaining_ms" in current:
         deadline = int(args[args.index("--deadline-monotonic-ns") + 1])
         start_at = deadline - current["helper_start_remaining_ms"] * 1_000_000
         time.sleep(max(0, start_at - time.monotonic_ns()) / 1_000_000_000)
@@ -289,7 +333,7 @@ def helper_proxy(state_file, helper, args):
             LD_PRELOAD=str(state_file.with_name("text-ping-marker.so")),
             AAD_TEST_TEXT_PING=str(state_file.with_suffix(".text-ping")),
         )
-    pause_before_stroke = current.get("pause_before_first_stroke") and args[0] == "type-text"
+    pause_before_stroke = current.get("pause_before_first_stroke") and args[0] in {"type-text", "timed-type"}
     switch_focus = case in {"first_stroke", "chord_refused", "paste_refused"}
     if not (pause_before_stroke or switch_focus) or "--anchor-token" not in args:
         os.execv(helper, [helper, *args])
