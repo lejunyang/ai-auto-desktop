@@ -258,7 +258,13 @@ int RunTimedDrag(Display *display, unsigned long pid, Atom pid_atom,
     if (const auto problem = drag_problem(plan.dest_x, plan.dest_y, DragPhase::Destination); !problem.empty())
         return finish(problem);
     const auto release_check = Clock::now();
-    const auto up = inject(true, []() -> std::string_view { return {}; }, [&] {
+    // The button-up decides where the data lands, so it gets the same
+    // in-grab destination proof as every held move. The check above is an
+    // early-failure shortcut; this one closes the window between that check
+    // and the server actually processing the release.
+    const auto up = inject(true, [&]() -> std::string_view {
+        return drag_problem(plan.dest_x, plan.dest_y, DragPhase::Destination);
+    }, [&] {
         return XTestFakeButtonEvent(display, 1, False, 0) != 0;
     });
     if (!up.empty()) return finish(up);
