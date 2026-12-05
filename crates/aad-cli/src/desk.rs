@@ -745,7 +745,7 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         DoCommand::Invoke(pick) => (pick, json!({"type": "invoke"}), None),
         DoCommand::Click(args) => {
             if args.speed.is_some_and(|speed| {
-                !(aad_control::InputTiming::MIN_SPEED..=aad_control::InputTiming::MAX_SPEED)
+                !(aad_control::ClickTiming::MIN_SPEED..=aad_control::ClickTiming::MAX_SPEED)
                     .contains(&speed)
             }) {
                 return Err(usage("speed must be in 0.5..2"));
@@ -785,12 +785,12 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         }
         DoCommand::Scroll(args) => {
             if args.speed.is_some_and(|speed| {
-                !(aad_control::InputTiming::MIN_SPEED..=aad_control::InputTiming::MAX_SPEED)
+                !(aad_control::ClickTiming::MIN_SPEED..=aad_control::ClickTiming::MAX_SPEED)
                     .contains(&speed)
             }) {
                 return Err(usage("speed must be in 0.5..2"));
             }
-            let timing = args.human.then_some(aad_control::InputTiming {
+            let timing = args.human.then_some(aad_control::ClickTiming {
                 seed: args.seed,
                 speed: args.speed,
             });

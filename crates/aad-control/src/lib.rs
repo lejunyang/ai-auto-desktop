@@ -98,7 +98,7 @@ pub trait Backend: Send + Sync {
         action: &Action,
         _cross_resource: bool,
     ) -> Result<()> {
-        if action.has_input_timing() {
+        if action.has_pointer_timing() {
             return Err(click_timing_unsupported());
         }
         Ok(())

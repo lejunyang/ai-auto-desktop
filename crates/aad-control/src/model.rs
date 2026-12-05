@@ -203,16 +203,14 @@ pub const MAX_DRAG_ANCHORS: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InputTiming {
+pub struct ClickTiming {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
 }
 
-pub type ClickTiming = InputTiming;
-
-impl InputTiming {
+impl ClickTiming {
     pub const MIN_SPEED: f64 = aad_platform::input_timing::MIN_CLICK_SPEED;
     pub const MAX_SPEED: f64 = aad_platform::input_timing::MAX_CLICK_SPEED;
 }
@@ -274,8 +272,9 @@ pub enum Action {
         notches: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fraction: Option<Fraction>,
+        /// Explicit seeded detent timing on X11, with the same options as a click.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        input_timing: Option<InputTiming>,
+        input_timing: Option<ClickTiming>,
     },
     Hover {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,7 +476,12 @@ impl Action {
             input_timing: None,
         }
     }
+    /// Whether the action requests any input timing and so returns a receipt.
     pub fn has_input_timing(&self) -> bool {
+        self.has_pointer_timing() || self.input_timing().is_some()
+    }
+    /// A click or scroll with a seeded pointer plan.
+    pub fn has_pointer_timing(&self) -> bool {
         matches!(
             self,
             Self::Click {
