@@ -5,7 +5,7 @@
 //! observation returned. Every position is a fraction of an observed element's
 //! box, never a screen coordinate.
 use crate::tools::Tool;
-use aad_control::{transport::Endpoint, Operation, Request, Response};
+use aad_control::{transport::Endpoint, Operation, PointFailureStage, Request, Response};
 use serde_json::{json, Map, Value};
 
 fn target_schema() -> Value {
@@ -107,7 +107,15 @@ fn action_schema() -> Value {
             "count": {"type": "integer", "enum": [1, 2], "description": "1 for a single click, 2 for a double click."},
             "fraction": fraction_schema("Where inside the element to click"),
             "modifiers": pointer_modifiers_schema(),
-            "hold_ms": hold_schema("Keep the button down before release, in milliseconds. Only a single click (count 1) can be held.")
+            "hold_ms": hold_schema("Keep the button down before release, in milliseconds. Only a single click (count 1) can be held."),
+            "input_timing": {
+                "type":"object", "additionalProperties":false,
+                "description":"Enable a timed physical single unmodified left click on an observed X11 button only. Omit to use the default dispatch.",
+                "properties":{
+                    "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
+                    "seed":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Reproduce the timing plan for the same start, geometry and planner version. If omitted, the reply reports the generated seed."}
+                }
+            }
         }), &[]),
         variant("fill", "Replace the element's value directly. Prefer this over \
     type_text for text fields: it is atomic and does not depend on focus.", json!({
@@ -117,7 +125,7 @@ fn action_schema() -> Value {
             "secret_ref": {"type":"string", "minLength":1, "maxLength":64, "pattern":"^[A-Za-z][A-Za-z0-9_-]*$", "description":"An exact binding name listed by control_capabilities; never a secret value or an environment-variable expression."}
         }), &["secret_ref"]),
         variant("type_text", "Type text as keystrokes after focusing the element. Use \
-    only when fill is unsupported, since keystrokes go wherever focus lands.", json!({
+    fill for direct text replacement. For long text on X11, increase timeout_ms up to 30000 if needed.", json!({
             "text": {"type": "string", "maxLength": 1024},
             "mode": {
                 "enum": ["unicode", "keys"],
@@ -128,6 +136,11 @@ fn action_schema() -> Value {
     input to the focused field, one character at a time: unicode inserts text (input events, \
     no key events); keys sends keydown/keypress/keyup with key and code on a US layout and \
     rejects other characters. Typing stops with CONTROL.FOCUS_LOST if focus moves away."
+            },
+            "input_timing": {
+                "type": "object", "additionalProperties": false, "required": ["interval_ms"],
+                "description": "Optional fixed interval between character keystrokes on Linux X11.",
+                "properties": {"interval_ms": {"type": "integer", "minimum": aad_control::MIN_TYPE_INTERVAL_MS, "maximum": aad_control::MAX_TYPE_INTERVAL_MS}}
             }
         }), &["text"]),
         variant("key", "Press a key combination on the element after focusing it: \
@@ -725,11 +738,6 @@ Use node_id only with the observation that supplied the candidates."
 present, or observe again if it may still be appearing. To ask whether something is \
 gone, pass expect: optional."
         }
-        "DRIVER.POINT_NOT_PROVEN" => {
-            "The center-point hit could not be confirmed inside the target; no input was sent. \
-Call control_observe again and select a specific leaf node, or scroll and retry. \
-Use a keyboard action only if the target's capabilities offer it."
-        }
         "CONTROL.ACTION_UNSUPPORTED" | "DRIVER.ACTION_UNSUPPORTED" => {
             "This node does not offer that action; its `capabilities` in the observation \
 list what it does."
@@ -779,9 +787,9 @@ paste plain text (or used the shortcut for something else). Observe to see what 
 then use fill or type_text. The clipboard was put back."
         }
         "DRIVER.FOCUS_LOST" => {
-            "The element's window could not be brought to the keyboard, so no key was sent \
-(it would have gone to another application). Use activate on the window's node, observe \
-again and retry, or prefer fill, which needs no focus."
+            "The observed element lost keyboard focus, possibly to another control in the same \
+window. Observe the field again before retrying, or use fill. When present, \
+details.input_progress.delivered gives the number of strokes sent."
         }
         "DRIVER.ACTIVATION_REFUSED" => {
             "Windows' foreground lock kept this window from coming forward. Actions that do \
@@ -857,11 +865,80 @@ files; check the name, or ask the person where the file is."
     })
 }
 
+fn typing_timeout_hint(details: &Value) -> Option<String> {
+    let started =
+        details["dispatch_started"]
+            .as_bool()
+            .or_else(|| match details["phase"].as_str() {
+                Some("before_dispatch") => Some(false),
+                Some("post_dispatch") => Some(true),
+                _ => None,
+            });
+    let has_progress = details["input_progress"]["unit"] == "codepoint";
+    match started {
+        Some(false) => match (
+            details["required_ms"].as_u64(),
+            details["remaining_ms"].as_u64(),
+        ) {
+            (Some(required), Some(remaining)) => Some(format!(
+                "Typing did not start. The typing plan requires {required} ms, and {remaining} ms remained."
+            )),
+            _ if has_progress => Some("The deadline elapsed before typing started.".into()),
+            _ => None,
+        },
+        Some(true) if has_progress => Some(
+            "The deadline elapsed while typing. Check details.input_progress.delivered \
+and observe the field before continuing. On X11, increase timeout_ms up to 30000 or use fill."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
 pub fn payload(response: Response) -> Value {
+    let point_failure_stage = response.point_failure_stage();
     let mut value = serde_json::to_value(response).unwrap();
-    let code = value["error"]["code"].as_str().map(str::to_string);
-    if let Some(hint) = code.as_deref().and_then(hint) {
-        value["error"]["hint"] = json!(hint);
+    let error = &value["error"];
+    let details = &error["details"];
+    let guidance = match (point_failure_stage, error["code"].as_str()) {
+        (Some(PointFailureStage::AfterDispatch), _) => Some(
+            "The drag stopped after input dispatch started because an endpoint could no \
+longer be confirmed. Check details.input_progress.delivered and details.input_progress.released \
+when present. Call control_observe again for the drag source and target and verify the result \
+before retrying."
+                .into(),
+        ),
+        (Some(PointFailureStage::BeforeDispatch), _) => Some(
+            "The center-point hit could not be confirmed inside the target; no input was sent. \
+Call control_observe again and select a specific leaf node, or scroll and retry. \
+Use a keyboard action only if the target's capabilities offer it."
+                .into(),
+        ),
+        (_, Some("DRIVER.UNKNOWN_EFFECT")) if details["cause"] == "focused_element_changed" => {
+            Some(
+                "Keyboard focus moved to another control. Check details.input_progress.delivered \
+and observe the field's current value before continuing with fill or type_text."
+                    .into(),
+            )
+        }
+        (_, Some("DRIVER.TIMEOUT")) => typing_timeout_hint(details),
+        (_, Some("DRIVER.CLIPBOARD_BUSY"))
+            if matches!(
+                details["helper_code"].as_str(),
+                Some(
+                    "clipboard_unreadable"
+                        | "clipboard_owner_changed"
+                        | "clipboard_timestamp_unavailable"
+                        | "clipboard_busy"
+                )
+            ) =>
+        {
+            Some("Use fill or type_text to enter the text without replacing the clipboard.".into())
+        }
+        (_, code) => code.and_then(hint).map(str::to_owned),
+    };
+    if let Some(guidance) = guidance {
+        value["error"]["hint"] = json!(guidance);
     }
     value
 }
@@ -1189,8 +1266,51 @@ mod tests {
     }
 
     #[test]
-    fn failures_carry_the_recovery_that_works() {
-        let response = |code: &str| Response {
+    fn type_interval_contract_matches_immediate_and_saved_action_schemas() {
+        let immediate = variant("type_text");
+        let saved = saved_action_schema();
+        let saved_type = saved["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["type"]["const"] == "type_text")
+            .unwrap();
+        let timing = &immediate["properties"]["input_timing"];
+        assert_eq!(timing, &saved_type["properties"]["input_timing"]);
+        assert_eq!(timing["required"], json!(["interval_ms"]));
+        assert_eq!(timing["additionalProperties"], false);
+        assert_eq!(timing["properties"]["interval_ms"]["minimum"], 1);
+        assert_eq!(timing["properties"]["interval_ms"]["maximum"], 2000);
+        for interval in [1, 2000] {
+            let value =
+                json!({"type":"type_text", "text":"abc", "input_timing":{"interval_ms":interval}});
+            let action: aad_control::Action = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), value);
+        }
+        for options in [
+            Value::Null,
+            json!({}),
+            json!({"interval_ms":0}),
+            json!({"interval_ms":2001}),
+            json!({"interval_ms":1.5}),
+            json!({"interval_ms":50,"seed":42}),
+        ] {
+            assert!(serde_json::from_value::<aad_control::Action>(
+                json!({"type":"type_text", "text":"abc", "input_timing":options})
+            )
+            .is_err());
+        }
+        assert!(serde_json::from_value::<aad_control::Action>(
+            json!({"type":"click", "input_timing":{"interval_ms":50}})
+        )
+        .is_err());
+        let default = json!({"type":"type_text", "text":"abc"});
+        let action: aad_control::Action = serde_json::from_value(default.clone()).unwrap();
+        assert_eq!(serde_json::to_value(action).unwrap(), default);
+    }
+
+    fn failure_response(code: &str) -> Response {
+        Response {
             protocol_version: "aad-control/1".into(),
             request_id: "r".into(),
             session_id: "s".into(),
@@ -1198,8 +1318,12 @@ mod tests {
             commit_state: aad_control::CommitState::NotCommitted,
             data: None,
             error: Some(json!({"code": code})),
-        };
-        let stale = payload(response("CONTROL.STALE_TARGET"));
+        }
+    }
+
+    #[test]
+    fn failures_carry_the_recovery_that_works() {
+        let stale = payload(failure_response("CONTROL.STALE_TARGET"));
         assert!(stale["error"]["hint"]
             .as_str()
             .unwrap()
@@ -1209,7 +1333,7 @@ mod tests {
             "DRIVER.AMBIGUOUS_MATCH",
             "DRIVER.AMBIGUOUS",
         ] {
-            let ambiguous = payload(response(code));
+            let ambiguous = payload(failure_response(code));
             let hint = ambiguous["error"]["hint"].as_str().unwrap();
             for way in ["node_id", "candidates"] {
                 assert!(hint.contains(way), "{code}: {way}");
@@ -1225,7 +1349,21 @@ mod tests {
                 }
             }
         }
-        let point = payload(response("DRIVER.POINT_NOT_PROVEN"));
+        assert!(payload(failure_response("CONTROL.SOMETHING_ELSE"))["error"]
+            .get("hint")
+            .is_none());
+    }
+
+    #[test]
+    fn point_not_proven_guidance_matches_dispatch_state() {
+        let code = "DRIVER.POINT_NOT_PROVEN";
+        let mut response = failure_response(code);
+        response.error.as_mut().unwrap()["details"] = json!({"dispatch_started": false});
+        let point = payload(response.clone());
+        assert_eq!(point["error"]["code"], code);
+        assert_eq!(point["effect"], "not_applied");
+        assert_eq!(point["commit_state"], "not_committed");
+        assert_eq!(point["error"]["details"]["dispatch_started"], false);
         let hint = point["error"]["hint"].as_str().unwrap();
         for way in [
             "no input was sent",
@@ -1236,10 +1374,34 @@ mod tests {
         ] {
             assert!(hint.contains(way), "{way}");
         }
-        assert_eq!(point["effect"], "not_applied");
-        assert_eq!(point["commit_state"], "not_committed");
-        assert!(payload(response("CONTROL.SOMETHING_ELSE"))["error"]
-            .get("hint")
-            .is_none());
+
+        let progress = json!({"unit": "button", "delivered": 1, "total": 1,
+                              "proven_window": 42, "released": true});
+        let point = payload(Response {
+            effect: "unknown".into(),
+            commit_state: aad_control::CommitState::Unknown,
+            error: Some(json!({"code": code, "details": {
+                "dispatch_started": true,
+                "input_progress": progress,
+            }})),
+            ..response
+        });
+        assert_eq!(point["error"]["code"], code);
+        assert_eq!(point["effect"], "unknown");
+        assert_eq!(point["commit_state"], "unknown");
+        assert_eq!(point["error"]["details"]["dispatch_started"], true);
+        assert_eq!(point["error"]["details"]["input_progress"], progress);
+        let hint = point["error"]["hint"].as_str().unwrap();
+        for way in [
+            "input dispatch started",
+            "details.input_progress.delivered",
+            "details.input_progress.released",
+            "control_observe",
+            "drag source and target",
+            "before retrying",
+        ] {
+            assert!(hint.contains(way), "{way}");
+        }
+        assert!(!hint.contains("no input was sent"));
     }
 }

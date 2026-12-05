@@ -2,6 +2,7 @@ use super::{read_local, write_csv, Result, MAX_FILE};
 use calamine::{DataRef, Reader, Xlsx};
 use quick_xml::events::Event;
 use serde_json::{json, Value};
+use std::collections::BinaryHeap;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
 use zip::ZipArchive;
@@ -9,6 +10,7 @@ use zip::ZipArchive;
 const MAX_EXPANDED: u64 = 64 << 20;
 const MAX_MEMBER: u64 = 16 << 20;
 const MAX_CELLS: usize = 320_000;
+const MAX_WARNINGS: usize = 100;
 
 fn address(raw: &str) -> Result<(usize, usize)> {
     let raw = raw.strip_prefix('$').unwrap_or(raw);
@@ -32,6 +34,21 @@ fn address(raw: &str) -> Result<(usize, usize)> {
         return Err("column outside XLSX limits".into());
     }
     Ok((row.ok_or("row outside XLSX limits")? - 1, column - 1))
+}
+
+fn a1(row: usize, column: usize) -> String {
+    let mut column = column + 1;
+    let mut letters = Vec::new();
+    while column > 0 {
+        column -= 1;
+        letters.push(char::from(b'A' + (column % 26) as u8));
+        column /= 26;
+    }
+    format!(
+        "{}{}",
+        letters.into_iter().rev().collect::<String>(),
+        row + 1
+    )
 }
 
 struct Area {
@@ -164,22 +181,36 @@ pub(super) fn export(path: &Path, sheet: &str, range: &str, output: &Path) -> Re
         .map_err(|err| err.to_string())?;
     let mut cells = vec![String::new(); area.height * area.width];
     let mut text_size = 0;
-    while let Some(cell) = reader.next_cell().map_err(|err| err.to_string())? {
-        let (row, column) = cell.get_position();
+    let mut warning_count = 0;
+    let mut missing_caches = BinaryHeap::new();
+    while let Some(cell) = reader
+        .next_cell_with_formula_metadata()
+        .map_err(|err| err.to_string())?
+    {
+        let (sheet_row, sheet_column) = (cell.pos.0 as usize, cell.pos.1 as usize);
         let (Some(row), Some(column)) = (
-            (row as usize).checked_sub(area.top),
-            (column as usize).checked_sub(area.left),
+            sheet_row.checked_sub(area.top),
+            sheet_column.checked_sub(area.left),
         ) else {
             continue;
         };
-        if row < area.height && column < area.width {
-            let value = text(cell.get_value());
-            text_size += value.len() as u64;
-            if text_size > MAX_FILE {
-                return Err("selected cell text exceeds 16 MiB".into());
-            }
-            cells[row * area.width + column] = value;
+        if row >= area.height || column >= area.width {
+            continue;
         }
+        if cell.formula.is_some() && matches!(cell.value, DataRef::Empty) {
+            warning_count += 1;
+            // Keep the earliest coordinates in row-major order regardless of XML order.
+            missing_caches.push((sheet_row, sheet_column));
+            if missing_caches.len() > MAX_WARNINGS {
+                missing_caches.pop();
+            }
+        }
+        let value = text(&cell.value);
+        text_size += value.len() as u64;
+        if text_size > MAX_FILE {
+            return Err("selected cell text exceeds 16 MiB".into());
+        }
+        cells[row * area.width + column] = value;
     }
     write_csv(output, |writer| {
         for row in cells.chunks_exact(area.width) {
@@ -187,7 +218,25 @@ pub(super) fn export(path: &Path, sheet: &str, range: &str, output: &Path) -> Re
         }
         Ok(())
     })?;
-    Ok(json!({"output":output,"sheet":sheet,"range":range,"rows":area.height,"columns":area.width}))
+    let mut receipt = json!({"output":output,"sheet":sheet,"range":range,"rows":area.height,"columns":area.width});
+    if warning_count > 0 {
+        let warnings: Vec<_> = missing_caches
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(row, column)| {
+                json!({
+                    "code": "FORMULA_CACHE_MISSING",
+                    "sheet": sheet,
+                    "cell": a1(row, column),
+                    "message": "formula has no cached result; recalculate and save the workbook, then export again"
+                })
+            })
+            .collect();
+        receipt["warning_count"] = json!(warning_count);
+        receipt["warnings_truncated"] = json!(warning_count > warnings.len());
+        receipt["warnings"] = json!(warnings);
+    }
+    Ok(receipt)
 }
 
 pub(super) fn export_live(
@@ -251,6 +300,7 @@ mod tests {
             (edge.top, edge.left, edge.width, edge.height),
             (1048575, 16383, 1, 1)
         );
+        assert_eq!(a1(edge.top, edge.left), "XFD1048576");
     }
 
     fn package(members: &[(&str, &[u8])]) -> Vec<u8> {
@@ -266,22 +316,101 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
-    #[test]
-    fn exports_a_named_sheet_at_an_absolute_offset() {
-        let bytes=package(&[
+    fn bills_workbook(sheet: &str) -> Vec<u8> {
+        package(&[
             ("_rels/.rels",br#"<Relationships><Relationship Id="book" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
             ("xl/workbook.xml",br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Other" sheetId="1" r:id="one"/><sheet name="Bills" sheetId="2" r:id="two"/></sheets></workbook>"#),
             ("xl/_rels/workbook.xml.rels",br#"<Relationships><Relationship Id="one" Target="worksheets/one.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"/><Relationship Id="two" Target="worksheets/two.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"/></Relationships>"#),
             ("xl/worksheets/one.xml",b"<worksheet><sheetData/></worksheet>"),
-            ("xl/worksheets/two.xml",br#"<worksheet><sheetData><row r="3"><c r="B3" t="inlineStr"><is><t>001,abc</t></is></c><c r="D3"><f>1+2</f><v>3</v></c></row></sheetData></worksheet>"#)
-        ]);
+            ("xl/worksheets/two.xml",sheet.as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn exports_a_named_sheet_at_an_absolute_offset() {
+        let bytes = bills_workbook(
+            r#"<worksheet><sheetData><row r="3"><c r="B3" t="inlineStr"><is><t>001,abc</t></is></c><c r="D3"><f>1+2</f><v>3</v></c></row></sheetData></worksheet>"#,
+        );
         let dir = tempfile::tempdir().unwrap();
         let book = dir.path().join("example.xlsx");
         let output = dir.path().join("result.csv");
         std::fs::write(&book, bytes).unwrap();
-        export(&book, "Bills", "B2:D3", &output).unwrap();
+        let receipt = export(&book, "Bills", "B2:D3", &output).unwrap();
+        assert_eq!(
+            receipt,
+            json!({"output":output,"sheet":"Bills","range":"B2:D3","rows":2,"columns":3})
+        );
         assert_eq!(std::fs::read(&output).unwrap(), b",,\r\n\"001,abc\",,3\r\n");
         assert!(export(&book, "Other", "B2:D3", &output).is_err());
+    }
+
+    #[test]
+    fn warns_only_for_formulas_missing_a_readable_cache_in_the_selection() {
+        let bytes = bills_workbook(
+            r#"<worksheet><sheetData>
+                <row r="3">
+                    <c r="A3"><f>5+7</f></c>
+                    <c r="B3"/>
+                    <c r="C3"><f>5+7</f></c>
+                    <c r="D3"><f>5+7</f><v>12</v></c>
+                    <c r="E3"><f>0</f><v>0</v></c>
+                    <c r="F3" t="str"><f>""</f><v/></c>
+                    <c r="G3" t="e"><f>1/0</f><v>#DIV/0!</v></c>
+                    <c r="H3"><f t="shared" si="0" ref="H3:H4">5+7</f><v>12</v></c>
+                </row>
+                <row r="4"><c r="H4"><f t="shared" si="0"/></c></row>
+            </sheetData></worksheet>"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("example.xlsx");
+        let output = dir.path().join("result.csv");
+        std::fs::write(&book, bytes).unwrap();
+        let receipt = export(&book, "Bills", "$B$3:$H$4", &output).unwrap();
+        let warnings = ["C3", "H4"].map(|cell| {
+            json!({
+                "code":"FORMULA_CACHE_MISSING","sheet":"Bills","cell":cell,
+                "message":"formula has no cached result; recalculate and save the workbook, then export again"
+            })
+        });
+        assert_eq!(receipt["warnings"], json!(warnings));
+        assert_eq!(receipt["warning_count"], 2);
+        assert_eq!(receipt["warnings_truncated"], false);
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            b",,12,0,,#DIV/0!,12\r\n,,,,,,\r\n"
+        );
+    }
+
+    #[test]
+    fn limits_warnings_to_the_first_hundred_in_row_and_column_order() {
+        use std::fmt::Write as _;
+
+        let mut sheet = String::from("<worksheet><sheetData>");
+        for row in (2..=53).rev() {
+            write!(
+                sheet,
+                r#"<row r="{row}"><c r="AA{row}"><f>1</f></c><c r="B{row}"><f>1</f></c></row>"#
+            )
+            .unwrap();
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("example.xlsx");
+        let output = dir.path().join("result.csv");
+        std::fs::write(&book, bills_workbook(&sheet)).unwrap();
+        let receipt = export(&book, "Bills", "B2:AA53", &output).unwrap();
+        let expected: Vec<_> = (2..=51)
+            .flat_map(|row| [format!("B{row}"), format!("AA{row}")])
+            .collect();
+        let warnings: Vec<_> = receipt["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["cell"].as_str().unwrap())
+            .collect();
+        assert_eq!(warnings, expected);
+        assert_eq!(receipt["warning_count"], 104);
+        assert_eq!(receipt["warnings_truncated"], true);
     }
 
     #[test]

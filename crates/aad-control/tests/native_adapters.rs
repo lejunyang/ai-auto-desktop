@@ -86,6 +86,7 @@ fn explicit_layout_keys_reach_only_supported_native_providers() {
             assert_eq!(calls[0].0, format!("{name}.type_text@1"));
             assert_eq!(calls[0].1["mode"], "keys");
             assert_eq!(calls[0].1["text"], "nihao");
+            assert!(calls[0].1.get("input_timing").is_none());
         }
     }
 }
@@ -646,6 +647,7 @@ fn windows_gestures_views_and_rich_locators_route_to_the_driver() {
         .unwrap();
     assert_eq!(last().0, "desktop.windows_uia.pointer_click@1");
     let right = Action::Click {
+        input_timing: None,
         button: Some(Button::Right),
         count: None,
         fraction: Some(Fraction { fx: 0.25, fy: 0.5 }),

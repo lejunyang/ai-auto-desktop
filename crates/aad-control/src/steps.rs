@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod read;
 mod save_as;
 mod timings;
 pub use timings::StepTimings;
@@ -102,6 +103,36 @@ pub struct Step {
 
 fn invalid(message: impl Into<String>) -> AutomationError {
     error("STEP.INVALID", message)
+}
+
+fn invalid_table_collection(args: Value, cause: serde_json::Error) -> AutomationError {
+    let message = cause.to_string();
+    let failure = invalid(format!("invalid table collection: {message}"));
+    let Value::Object(mut spec) = args else {
+        return failure;
+    };
+    if !spec
+        .remove("app")
+        .is_some_and(|app| App::deserialize(app).is_ok())
+    {
+        return failure;
+    }
+    // Flattening hides the field path from Serde. Read it from the collection
+    // alone and use it only if it identifies the original failure.
+    let Err(tracked) =
+        serde_path_to_error::deserialize::<_, crate::table::Collection>(Value::Object(spec))
+    else {
+        return failure;
+    };
+    let mut path = tracked.path().iter();
+    match (path.next(), path.next()) {
+        (Some(serde_path_to_error::Segment::Map { key }), None)
+            if tracked.inner().to_string() == message =>
+        {
+            failure.with_detail("input_argument", json!(key))
+        }
+        _ => failure,
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -263,6 +294,7 @@ impl Step {
             } else {
                 // A trusted pointer click supplies transient user activation.
                 Action::Click {
+                    input_timing: None,
                     button: None,
                     count: None,
                     fraction: Some(crate::Fraction { fx: 0.5, fy: 0.5 }),
@@ -532,65 +564,30 @@ fn perform_step(
                 "no open window matches the step's application",
             )
         })?;
-        let mut last_observation_error = None;
-        loop {
-            let attempt = request(
-                session,
-                Operation::ReadFields {
-                    resource_id: resource_id.clone(),
-                    fields: fields.clone(),
-                },
-                deadline,
-            );
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            // Requests round down to whole milliseconds, so a read can time
-            // out just before the expectation deadline.
-            let check_expired = within.is_some_and(|within| within <= timeout)
-                && remaining <= Duration::from_millis(1);
-            let failure = match attempt {
-                Ok(result) => match step
-                    .expect
-                    .iter()
-                    .flatten()
-                    .find(|(alias, expected)| result["values"].get(*alias) != Some(*expected))
-                {
-                    None => return Ok(result),
-                    Some((alias, _)) => error(
-                        "STEP.CHECK_FAILED",
-                        format!("field {alias} did not match the expected value"),
-                    ),
-                },
-                Err(failure)
-                    if matches!(
-                        failure.code.as_str(),
-                        "CONTROL.NOT_FOUND" | "DRIVER.NOT_FOUND"
-                    ) =>
-                {
-                    failure
-                }
-                Err(failure)
-                    if check_expired
-                        && matches!(failure.code.as_str(), "CONTROL.TIMEOUT" | "STEP.TIMEOUT") =>
-                {
-                    return Err(last_observation_error.unwrap_or(failure));
-                }
-                Err(failure) => return Err(failure),
-            };
-            if within.is_none() || remaining <= Duration::from_millis(1) {
-                return Err(failure);
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(100)));
-            if Instant::now() >= deadline {
-                return Err(failure);
-            }
-            last_observation_error = Some(failure);
-        }
+        return read::poll(
+            step.expect.as_ref(),
+            within,
+            timeout,
+            || {
+                request(
+                    session,
+                    Operation::ReadFields {
+                        resource_id: resource_id.clone(),
+                        fields: fields.clone(),
+                    },
+                    deadline,
+                )
+            },
+            || deadline.saturating_duration_since(Instant::now()),
+            std::thread::sleep,
+        );
     }
     let value = match &step.input {
         Some(input) => {
+            let invalid_input = |message| invalid(message).with_detail("input", json!(input.name));
             let value = inputs
                 .get(&input.name)
-                .ok_or_else(|| invalid(format!("input {} is required", input.name)))?;
+                .ok_or_else(|| invalid_input(format!("input {} is required", input.name)))?;
             if step.input_field() == Some("files") {
                 if !value.as_array().is_some_and(|files| {
                     !files.is_empty()
@@ -598,13 +595,16 @@ fn perform_step(
                             .iter()
                             .all(|file| file.as_str().is_some_and(|path| !path.is_empty()))
                 }) {
-                    return Err(invalid(format!(
+                    return Err(invalid_input(format!(
                         "input {} must be a nonempty array of file paths",
                         input.name
                     )));
                 }
             } else if !value.is_string() {
-                return Err(invalid(format!("input {} must be a string", input.name)));
+                return Err(invalid_input(format!(
+                    "input {} must be a string",
+                    input.name
+                )));
             }
             Some(value)
         }
@@ -654,6 +654,7 @@ fn perform_step(
         .transpose()?;
     let target = serde_json::from_value(found["target"].clone())
         .map_err(|e| error("STEP.BAD_TARGET", e.to_string()))?;
+    let timed = action.has_click_timing() || action.input_timing().is_some();
     let result = request(
         session,
         Operation::Act {
@@ -662,7 +663,28 @@ fn perform_step(
             verify: None,
         },
         deadline,
-    )?;
+    );
+    if let Some(timings) = session.timings.filter(|_| timed) {
+        match &result {
+            Ok(result) => {
+                let backend = &result["backend_result"];
+                timings.record_input_timing(
+                    &step.id,
+                    &backend["input_timing"],
+                    &backend["input"]["input_progress"],
+                );
+            }
+            Err(error) => {
+                let details = &error.details;
+                timings.record_input_timing(
+                    &step.id,
+                    details.get("input_timing").unwrap_or(&Value::Null),
+                    details.get("input_progress").unwrap_or(&Value::Null),
+                );
+            }
+        }
+    }
+    let result = result?;
     if let (Some(mut picker), Some(destination)) = (picker, destination) {
         picker
             .select(session.token, &destination, picker_deadline)
@@ -1016,8 +1038,7 @@ impl Provider for StepProvider {
                 #[serde(flatten)]
                 spec: Box<crate::table::Collection>,
             }
-            let args: Args = serde_json::from_value(args)
-                .map_err(|e| invalid(format!("invalid table collection: {e}")))?;
+            let args = Args::deserialize(&args).map_err(|e| invalid_table_collection(args, e))?;
             if args.app == App::default() {
                 return Err(invalid("table collection requires an application selector"));
             }

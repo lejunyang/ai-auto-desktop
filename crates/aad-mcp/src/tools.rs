@@ -7,8 +7,10 @@
 //! by name, which re-find every element as they run.
 
 use aad_core::AutomationError;
+use aad_runtime::inputs::{self, Surface};
 use aad_runtime::Provider;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// One callable tool.
@@ -692,7 +694,7 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         })
         .unwrap_or_default();
 
-    Ok(json!({
+    let mut answer = json!({
         "kind": "WorkflowDescription",
         "name": name,
         "planDigest": aad_runtime::plan_digest(&descriptor),
@@ -707,7 +709,9 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         // Stated up front so an agent learns the limit from a read-only call
         // rather than from a refused run.
         "runnable": !uses_scripts(raw),
-    }))
+    });
+    inputs::describe(raw).add_to_description(&mut answer, Surface::Mcp);
+    Ok(answer)
 }
 
 /// Fold the executed steps back into the actions they came from.
@@ -836,11 +840,54 @@ fn uses_scripts(raw: &Value) -> bool {
     walk(raw)
 }
 
-/// Run a saved workflow and report its result.
-///
-/// Takes the driver because a recorded workflow is made of `action` steps that
-/// dispatch through the desktop provider. Running one without registering that
-/// provider would fail on the first step with a missing-provider error, which
+/// Map the snapshot and finds linked by each legacy recorded action.
+fn legacy_helper_steps(
+    descriptor: &aad_core::WorkflowDescriptor,
+) -> BTreeMap<&str, (&str, &'static str)> {
+    let steps: BTreeMap<_, _> = descriptor
+        .all_steps()
+        .into_iter()
+        .map(|step| (step.id.as_str(), step))
+        .collect();
+    let mut helpers = BTreeMap::new();
+    for (&id, step) in &steps {
+        if !step
+            .get_str("uses")
+            .is_some_and(|uses| uses.starts_with("desktop.windows_uia."))
+        {
+            continue;
+        }
+        let Some(args) = step.get("with") else {
+            continue;
+        };
+        let window_id = format!("{id}_window");
+        let Some(window) = steps.get(window_id.as_str()) else {
+            continue;
+        };
+        if window.get_str("uses") != Some("desktop.windows_uia.snapshot@1") {
+            continue;
+        }
+        let snapshot_ref = format!("${{{{ steps.{window_id}.output.snapshot_id }}}}");
+        let linked_find = |suffix, field| {
+            let find_id = format!("{id}_{suffix}");
+            let find = steps.get(find_id.as_str())?;
+            (find.get_str("uses") == Some("desktop.windows_uia.find@1")
+                && find.get("with")?["snapshot_id"] == snapshot_ref
+                && args[field] == format!("${{{{ steps.{find_id}.output.ref }}}}"))
+            .then_some(find.id.as_str())
+        };
+        let Some(element) = linked_find("element", "target") else {
+            continue;
+        };
+        helpers.insert(window.id.as_str(), (id, "locating the window"));
+        helpers.insert(element, (id, "finding the element"));
+        if let Some(destination) = linked_find("destination", "to") {
+            helpers.insert(destination, (id, "finding the drag destination"));
+        }
+    }
+    helpers
+}
+
 /// Fold the run's events into one entry per logical step.
 ///
 /// A saved action expands into snapshot/find/act, and an agent that saved one step
@@ -850,9 +897,10 @@ fn uses_scripts(raw: &Value) -> bool {
 /// Steps that never ran are reported as such rather than omitted. Leaving them out
 /// makes a run that stopped halfway look like a shorter workflow that finished,
 /// which is the reading that leads to a blind retry.
-fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
-    use std::collections::BTreeMap;
-
+fn walk_through(
+    descriptor: &aad_core::WorkflowDescriptor,
+    result: &aad_runtime::RunResult,
+) -> Vec<Value> {
     // id -> (status, error), in the order the engine reported them.
     let mut seen: Vec<String> = Vec::new();
     let mut states: BTreeMap<String, (String, Option<Value>)> = BTreeMap::new();
@@ -880,14 +928,13 @@ fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
     // Group the executed helper steps back under the action they came from. Most
     // actions expand to snapshot/find/act; drag has a second find for its
     // destination and therefore expands to four.
+    let helpers = legacy_helper_steps(descriptor);
     let mut order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, Vec<(String, String, Option<Value>)>> = BTreeMap::new();
     for id in &seen {
-        let logical = id
-            .strip_suffix("_window")
-            .or_else(|| id.strip_suffix("_element"))
-            .or_else(|| id.strip_suffix("_destination"))
-            .unwrap_or(id)
+        let logical = helpers
+            .get(id.as_str())
+            .map_or(id.as_str(), |(action, _)| action)
             .to_string();
         if !grouped.contains_key(&logical) {
             order.push(logical.clone());
@@ -915,15 +962,9 @@ fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
                 entry.insert("status".into(), json!("failed"));
                 entry.insert(
                     "phase".into(),
-                    json!(if id.ends_with("_window") {
-                        "locating the window"
-                    } else if id.ends_with("_element") {
-                        "finding the element"
-                    } else if id.ends_with("_destination") {
-                        "finding the drag destination"
-                    } else {
-                        "performing the action"
-                    }),
+                    json!(helpers
+                        .get(id.as_str())
+                        .map_or("performing the action", |(_, phase)| phase)),
                 );
                 if let Some(error) = error {
                     entry.insert("error".into(), error.clone());
@@ -934,7 +975,10 @@ fn walk_through(result: &aad_runtime::RunResult) -> Vec<Value> {
                 // own; an expanded action needs its helper steps and the action.
                 let expected = if parts.iter().all(|(id, _, _)| id == &logical) {
                     1
-                } else if parts.iter().any(|(id, _, _)| id.ends_with("_destination")) {
+                } else if parts
+                    .iter()
+                    .any(|(id, _, _)| id != &logical && id.ends_with("_destination"))
+                {
                     4
                 } else {
                     3
@@ -1250,6 +1294,7 @@ pub(crate) fn session_providers(
 pub(crate) fn run_workflow(
     session: &Arc<aad_control::Session>,
     arguments: &Value,
+    cancel: Option<&aad_runtime::CancellationToken>,
 ) -> Result<Value, String> {
     check_run_arguments(arguments, false)?;
     let (name, descriptor) = compiled_workflow(arguments)?;
@@ -1258,7 +1303,12 @@ pub(crate) fn run_workflow(
         session,
         descriptor,
         arguments,
-        aad_runtime::RunOptions::default(),
+        aad_runtime::RunOptions {
+            cancel: cancel
+                .map(aad_runtime::CancellationToken::shared_flag)
+                .unwrap_or_default(),
+            ..Default::default()
+        },
     )
 }
 
@@ -1285,13 +1335,15 @@ fn execute_compiled(
 ) -> Result<Value, String> {
     let name = &descriptor.name;
     let inputs = workflow_inputs(arguments)?;
-    let typed = descriptor.steps.iter().all(|step| {
-        step.get("uses")
-            .and_then(Value::as_str)
-            .is_some_and(|name| name.starts_with("control.session."))
-    });
-    let timings = typed.then(|| Arc::new(aad_control::steps::StepTimings::default()));
-    let providers = session_providers(session, timings.clone())?;
+    let mut providers_used = descriptor
+        .steps
+        .iter()
+        .filter_map(|step| step.get("uses").and_then(Value::as_str));
+    let is_control_step = |uses: &str| uses.starts_with("control.session.");
+    let typed =
+        providers_used.next().is_some_and(is_control_step) && providers_used.all(is_control_step);
+    let timings = Arc::new(aad_control::steps::StepTimings::default());
+    let providers = session_providers(session, Some(timings.clone()))?;
     let artifacts = Arc::new(aad_runtime::ArtifactStore::default());
 
     let result = aad_runtime::run(
@@ -1303,7 +1355,7 @@ fn execute_compiled(
             .with_granted_permissions(WORKFLOW_PERMISSIONS),
     );
 
-    let progress = if typed {
+    let mut progress: Vec<Value> = if typed {
         result
             .events
             .iter()
@@ -1311,8 +1363,15 @@ fn execute_compiled(
             .map(|event| event.payload.clone())
             .collect()
     } else {
-        walk_through(&result)
+        walk_through(&descriptor, &result)
     };
+    let receipts = timings.input_timing_receipts();
+    for step in &mut progress {
+        if let Some(receipt) = step["id"].as_str().and_then(|id| receipts.get(id)) {
+            step["input_timing"] = receipt["input_timing"].clone();
+            step["input_progress"] = receipt["input_progress"].clone();
+        }
+    }
 
     let mut payload = json!({
         "kind": "WorkflowRun",
@@ -1327,7 +1386,7 @@ fn execute_compiled(
         // a value and failed to submit will write it twice.
         "steps": progress,
     });
-    if let Some(timings) = timings {
+    if typed {
         payload["phase_timings"] = timings.snapshot();
     }
     if let Some(error) = &result.error {
@@ -1340,6 +1399,30 @@ fn execute_compiled(
             "effect": error.effect,
             "stepId": error.location.step_id,
         });
+        if error.details.contains_key("input_timing") {
+            payload["error"]["details"] = json!({
+                "input_timing": error.details.get("input_timing"),
+                "input_progress": error.details.get("input_progress")
+            });
+        }
+        if matches!(error.code.as_str(), "INPUT.MISSING" | "STEP.INVALID") {
+            let details: Map<String, Value> = [
+                "missing",
+                "input",
+                "inputs_template",
+                "inputs_json",
+                "upload_inputs",
+            ]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), error.details.get(key)?.clone())))
+            .collect();
+            if !details.is_empty() {
+                payload["error"]["details"] = Value::Object(details);
+            }
+            if let Some(hint) = inputs::error_hint(Surface::Mcp, error) {
+                payload["error"]["hint"] = json!(hint);
+            }
+        }
         if typed {
             let last = progress
                 .iter()
@@ -1451,21 +1534,43 @@ pub(crate) mod tests {
         }
     }
 
+    fn legacy_summary(actions: &[&str], events: &[(&str, &str)]) -> Vec<Value> {
+        use aad_runtime::assemble::{assemble, PerformedStep};
+
+        let actions: Vec<_> = actions
+            .iter()
+            .map(|&action| PerformedStep {
+                action: action.into(),
+                locator: json!({"name": "Source"}),
+                window: json!({"title": "Fixture"}),
+                argument: None,
+                parameters: Default::default(),
+                destination: (action == "drag").then(|| json!({"name": "Destination"})),
+                protected: false,
+            })
+            .collect();
+        let raw = assemble("summary", &actions).unwrap();
+        let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+        walk_through(&descriptor, &run_with(events))
+    }
+
     #[test]
     fn a_run_that_stopped_halfway_says_which_step_did_it() {
         // The problem this solves: `executed_steps` alone cannot tell "all of them
         // succeeded" from "it reached the last one and failed there". An agent
         // reading the first meaning retries blindly, and a workflow that wrote a
         // value and failed to submit writes it twice.
-        let result = run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1", "succeeded"),
-            ("step_2_window", "succeeded"),
-            ("step_2_element", "succeeded"),
-            ("step_2", "failed"),
-        ]);
-        let steps = walk_through(&result);
+        let steps = legacy_summary(
+            &["invoke", "invoke"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1", "succeeded"),
+                ("step_2_window", "succeeded"),
+                ("step_2_element", "succeeded"),
+                ("step_2", "failed"),
+            ],
+        );
 
         assert_eq!(
             steps.len(),
@@ -1483,40 +1588,49 @@ pub(crate) mod tests {
         // "could not find the element" and "found it but the action was refused"
         // call for different next moves, and the error code alone does not
         // separate them.
-        let missing = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "failed"),
-        ]));
+        let missing = legacy_summary(
+            &["invoke"],
+            &[("step_1_window", "succeeded"), ("step_1_element", "failed")],
+        );
         assert_eq!(missing[0]["phase"], "finding the element");
 
-        let refused = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1", "failed"),
-        ]));
+        let refused = legacy_summary(
+            &["invoke"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1", "failed"),
+            ],
+        );
         assert_eq!(refused[0]["phase"], "performing the action");
 
-        let no_window = walk_through(&run_with(&[("step_1_window", "failed")]));
+        let no_window = legacy_summary(&["invoke"], &[("step_1_window", "failed")]);
         assert_eq!(no_window[0]["phase"], "locating the window");
     }
 
     #[test]
     fn a_drag_run_is_reported_as_one_four_phase_action() {
-        let steps = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1_destination", "succeeded"),
-            ("step_1", "succeeded"),
-        ]));
+        let steps = legacy_summary(
+            &["drag"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1_destination", "succeeded"),
+                ("step_1", "succeeded"),
+            ],
+        );
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0]["id"], "step_1");
         assert_eq!(steps[0]["status"], "succeeded");
 
-        let failed = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-            ("step_1_destination", "failed"),
-        ]));
+        let failed = legacy_summary(
+            &["drag"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+                ("step_1_destination", "failed"),
+            ],
+        );
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0]["phase"], "finding the drag destination");
     }
@@ -1525,11 +1639,24 @@ pub(crate) mod tests {
     fn a_control_step_that_ran_is_done() {
         // `aad record` and browser recordings save one control step per action,
         // with nothing expanded around it.
-        let steps = walk_through(&run_with(&[("rec1", "succeeded"), ("rec2", "succeeded")]));
+        let mut raw = pure_workflow();
+        raw["steps"] = json!([
+            {"id": "rec1_window", "type": "action", "uses": "control.session.act@1", "with": {}},
+            {"id": "rec2_element", "type": "action", "uses": "control.session.act@1", "with": {}},
+        ]);
+        raw["outputs"] = json!({});
+        let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+        let steps = walk_through(
+            &descriptor,
+            &run_with(&[("rec1_window", "succeeded"), ("rec2_element", "succeeded")]),
+        );
+        assert_eq!(steps[0]["id"], "rec1_window");
         assert_eq!(steps[0]["status"], "succeeded");
+        assert_eq!(steps[1]["id"], "rec2_element");
         assert_eq!(steps[1]["status"], "succeeded");
-        let failed = walk_through(&run_with(&[("rec1", "failed")]));
+        let failed = walk_through(&descriptor, &run_with(&[("rec1_window", "failed")]));
         assert_eq!(failed[0]["status"], "failed");
+        assert_eq!(failed[0]["phase"], "performing the action");
     }
 
     #[test]
@@ -1537,10 +1664,13 @@ pub(crate) mod tests {
         // A group missing its third entry means the run stopped before the action
         // itself. Calling that "succeeded" because nothing failed would be the
         // same false reassurance in a different shape.
-        let steps = walk_through(&run_with(&[
-            ("step_1_window", "succeeded"),
-            ("step_1_element", "succeeded"),
-        ]));
+        let steps = legacy_summary(
+            &["invoke"],
+            &[
+                ("step_1_window", "succeeded"),
+                ("step_1_element", "succeeded"),
+            ],
+        );
         assert_eq!(steps[0]["status"], "incomplete");
         assert!(
             steps[0].get("error").is_none(),
@@ -1770,25 +1900,31 @@ pub(crate) mod tests {
         assert_eq!(names.len(), count);
     }
 
-    #[test]
-    fn nested_selectors_cannot_smuggle_in_a_coordinate() {
-        // `near.anchor` and `within` accept a nested locator, so they are
-        // deliberately open-ended. That must not become a way around the rule
-        // that an agent never names a point on the screen: the check above only
-        // reads top-level properties.
-        fn walk(schema: &Value, path: &str) {
-            if let Some(properties) = schema["properties"].as_object() {
-                for (key, value) in properties {
-                    for forbidden in ["x", "y", "point", "coordinates", "position"] {
-                        assert_ne!(key, forbidden, "{path} must not accept {forbidden}");
-                    }
-                    walk(value, &format!("{path}.{key}"));
+    fn raw_coordinate_property(schema: &Value, path: &str) -> Option<String> {
+        if let Some(entries) = schema.as_array() {
+            return entries.iter().enumerate().find_map(|(index, entry)| {
+                raw_coordinate_property(entry, &format!("{path}[{index}]"))
+            });
+        }
+        if let Some(properties) = schema["properties"].as_object() {
+            for name in properties.keys() {
+                if ["x", "y", "point", "coordinates", "position"].contains(&name.as_str()) {
+                    return Some(format!("{path}.properties.{name}"));
                 }
             }
         }
+        schema
+            .as_object()?
+            .iter()
+            .find_map(|(name, child)| raw_coordinate_property(child, &format!("{path}.{name}")))
+    }
 
-        for tool in catalogue() {
-            walk(&tool.schema, tool.name);
+    #[test]
+    fn nested_selectors_cannot_smuggle_in_a_coordinate() {
+        for tool in list_payload()["tools"].as_array().unwrap() {
+            let found =
+                raw_coordinate_property(&tool["inputSchema"], tool["name"].as_str().unwrap());
+            assert!(found.is_none(), "raw screen coordinate at {found:?}");
         }
     }
 
@@ -1805,6 +1941,28 @@ pub(crate) mod tests {
                     tool.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn coordinate_guard_reaches_deep_schema_branches() {
+        for keyword in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+            let schema = json!({"properties":{"action":{(keyword):[
+                {"items":{"properties":{"input_timing":{"properties":{"coordinates":{"type":"array"}}}}}}
+            ]}}});
+            assert_eq!(raw_coordinate_property(&schema, "tool"), Some(format!(
+                "tool.properties.action.{keyword}[0].items.properties.input_timing.properties.coordinates"
+            )));
+        }
+        for keyword in ["$defs", "definitions", "patternProperties"] {
+            let schema =
+                json!({(keyword):{"nested": {"additionalProperties":{"properties":{"point":{}}}}}});
+            assert_eq!(
+                raw_coordinate_property(&schema, "tool"),
+                Some(format!(
+                    "tool.{keyword}.nested.additionalProperties.properties.point"
+                ))
+            );
         }
     }
 
@@ -2056,12 +2214,17 @@ pub(crate) mod tests {
                         "app": app,
                         "locator": {"role": "text", "name": "Moved"},
                         "check": {"present": true, "within_ms": 2000}
+                    },
+                    {
+                        "app": {"provider":"desktop.linux_atspi", "title":"click fixture"},
+                        "locator": {"role":"push_button", "name":"Target"},
+                        "action": {"type":"click", "input_timing":{"seed":42,"speed":1.5}}
                     }
                 ]
             }),
         )
         .expect("save structured actions");
-        assert_eq!(saved["executed_steps"], 3);
+        assert_eq!(saved["executed_steps"], 4);
         assert!(saved["recording_path"].is_string());
 
         let stored: Value = serde_json::from_str(
@@ -2087,20 +2250,25 @@ pub(crate) mod tests {
             aad_control::steps::steps_of(&recording)
                 .expect("steps")
                 .len(),
-            3
+            4
         );
 
         let described =
             call_without_driver("describe_workflow", &json!({"name": "structured_actions"}))
                 .expect("describe structured actions");
         let actions = described["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 3);
+        assert_eq!(actions.len(), 4);
         assert_eq!(actions[0]["action"], "key");
         assert_eq!(actions[0]["app"]["process"], "fixture.exe");
         assert_eq!(actions[0]["parameters"]["keys"], json!(["ctrl", "a"]));
         assert_eq!(actions[1]["finds"]["name"], "Todo");
         assert_eq!(actions[1]["destination"]["name"], "Done");
         assert_eq!(actions[2]["action"], "check");
+        assert_eq!(actions[3]["finds"]["name"], "Target");
+        assert_eq!(
+            actions[3]["parameters"]["input_timing"],
+            json!({"seed":42,"speed":1.5})
+        );
     }
 
     #[test]
@@ -2212,6 +2380,8 @@ pub(crate) mod tests {
             described["inputs"]["who"].is_object(),
             "declared inputs are reported"
         );
+        assert_eq!(described["inputs_template"], json!({"who":"<string>"}));
+        assert_eq!(described["inputs_json"], r#"{"who":"<string>"}"#);
         assert!(described["outputs"]["greeting"].is_object());
         assert!(described["runnable"].as_bool().unwrap());
         assert!(
@@ -2221,6 +2391,67 @@ pub(crate) mod tests {
                 .starts_with("sha256:"),
             "the digest identifies exactly what was inspected"
         );
+    }
+
+    #[test]
+    fn workflow_input_errors_return_the_same_upload_template_as_description() {
+        let store = ScratchStore::new("attachment-input");
+        let step = serde_json::from_value(json!({
+            "id":"rec1", "app":{"provider":"browser.cdp"}, "locator":{"name":"Attachments"},
+            "action":{"type":"upload"}, "input":{"name":"rec1_files"}
+        }))
+        .unwrap();
+        let mut workflow = aad_control::steps::workflow("attachment", &[step]).unwrap();
+        workflow["inputs"]["label"] = json!({"schema":{"type":"string"},"required":true});
+        workflow["inputs"]["secret"] =
+            json!({"schema":{"type":"string"},"sensitive":true,"default":"stored secret"});
+        store.save("attachment", workflow);
+
+        let described = describe_workflow(&json!({"name":"attachment"})).unwrap();
+        assert_eq!(
+            described["inputs"]["rec1_files"]["schema"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(described["inputs_template"]["secret"], "<secret>");
+        assert!(described["upload_hint"]
+            .as_str()
+            .unwrap()
+            .contains("control_capabilities.upload_dirs"));
+        let session = stub_session();
+        let upload_template = json!({"rec1_files":["/absolute/path/to/file"]});
+        for (supplied, code) in [
+            (json!({"label":"report"}), "INPUT.MISSING"),
+            (
+                json!({"label":"report","rec1_files":"wrong shape","secret":"supplied secret"}),
+                "STEP.INVALID",
+            ),
+        ] {
+            let result = run_workflow(
+                &session,
+                &json!({"name":"attachment","inputs":supplied}),
+                None,
+            )
+            .unwrap();
+            let error = &result["error"];
+            assert_eq!(result["status"], "failed");
+            assert_eq!(error["code"], code);
+            let details = error["details"].as_object().unwrap();
+            assert_eq!(details.len(), 4);
+            assert_eq!(details["upload_inputs"], json!(["rec1_files"]));
+            assert_eq!(details["inputs_template"], upload_template);
+            assert_eq!(details["inputs_json"], upload_template.to_string());
+            if code == "INPUT.MISSING" {
+                assert_eq!(details["missing"], json!(["rec1_files"]));
+            } else {
+                assert_eq!(details["input"], "rec1_files");
+            }
+            let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains("Merge the updated keys into your original inputs and pass the complete object in inputs when you retry."));
+            assert!(hint.contains("server operator"));
+            assert!(hint.contains("control_capabilities.upload_dirs"));
+            assert!(!error.to_string().contains("stored secret"));
+            assert!(!error.to_string().contains("supplied secret"));
+        }
     }
 
     #[test]
@@ -2265,6 +2496,7 @@ pub(crate) mod tests {
         let result = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": {"who": "agent"}}),
+            None,
         )
         .expect("run");
 
@@ -2295,8 +2527,8 @@ pub(crate) mod tests {
         workflow["outputs"] = json!({});
         store.save("recorded", workflow);
 
-        let result =
-            run_workflow(&stub_session(), &json!({"name": "recorded"})).expect("the run completes");
+        let result = run_workflow(&stub_session(), &json!({"name": "recorded"}), None)
+            .expect("the run completes");
 
         assert_eq!(
             result["status"],
@@ -2349,6 +2581,7 @@ pub(crate) mod tests {
         let ran = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": {"who": "a"}}),
+            None,
         )
         .expect("run");
 
@@ -2374,7 +2607,7 @@ pub(crate) mod tests {
         workflow["outputs"] = json!({});
         store.save("dangerous", workflow);
 
-        let error = run_workflow(&stub_session(), &json!({"name": "dangerous"}))
+        let error = run_workflow(&stub_session(), &json!({"name": "dangerous"}), None)
             .expect_err("must be refused");
         let payload: Value = serde_json::from_str(&error).expect("structured error");
 
@@ -2415,31 +2648,40 @@ pub(crate) mod tests {
     fn a_failing_workflow_reports_the_step_and_whether_it_took_effect() {
         let store = ScratchStore::new("failure");
         let mut workflow = pure_workflow();
-        // Reading a variable that does not exist is refused, which is what an
-        // agent needs to react to.
         workflow["steps"] = json!([{
             "id": "boom", "type": "set",
+            "assign": {"vars.greeting": "${{ vars['mis' + 'sing'] }}"}
+        }]);
+        store.save("broken", workflow);
+
+        let result = run_workflow(&stub_session(), &json!({"name": "broken"}), None)
+            .expect("a dynamic key is resolved during execution");
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"]["code"], "EXPRESSION.EVALUATION_FAILED");
+        assert_eq!(result["error"]["effect"], "not_applied");
+        assert_eq!(result["error"]["stepId"], "boom");
+    }
+
+    #[test]
+    fn an_undeclared_set_read_returns_the_compiler_issue() {
+        let store = ScratchStore::new("invalid-set");
+        let mut workflow = pure_workflow();
+        workflow["steps"] = json!([{
+            "id": "assign", "type": "set",
             "assign": {"vars.greeting": "${{ vars.missing }}"}
         }]);
         store.save("broken", workflow);
 
-        // Either the compiler refuses it or the run fails; both must name the
-        // problem rather than returning a bare failure.
-        match run_workflow(&stub_session(), &json!({"name": "broken"})) {
-            Ok(result) => {
-                assert_ne!(result["status"], json!("succeeded"));
-                let error = &result["error"];
-                assert!(error["code"].as_str().is_some(), "a coded failure");
-                assert!(
-                    error["effect"].as_str().is_some(),
-                    "the agent must be told whether the desktop changed"
-                );
-            }
-            Err(payload) => {
-                let value: Value = serde_json::from_str(&payload).unwrap();
-                assert!(value["code"].as_str().is_some());
-            }
-        }
+        let error = run_workflow(&stub_session(), &json!({"name": "broken"}), None)
+            .expect_err("an undeclared variable is a descriptor error");
+        let payload: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(payload["code"], "DESCRIPTOR.INVALID");
+        assert_eq!(payload["effect"], "not_applied");
+        let issue = &payload["issues"][0];
+        assert_eq!(issue["path"], "$.steps[0].assign.vars.greeting");
+        let message = issue["message"].as_str().unwrap();
+        assert!(message.contains("missing"));
+        assert!(message.contains("assign"));
     }
 
     #[test]
@@ -2450,6 +2692,7 @@ pub(crate) mod tests {
         let error = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": "who=agent"}),
+            None,
         )
         .expect_err("must be refused");
         let payload: Value = serde_json::from_str(&error).unwrap();

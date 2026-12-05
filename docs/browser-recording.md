@@ -184,13 +184,22 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 ### 回放时换一份附件
 
-网页通过 HTML 文件输入框打开选择器时，可以手动选择文件。录制器将确认的选择导出为一个 `upload` 步骤，回放时再指定这一批要用的文件。用 `aad browser record steps` 查看该步的 `input.name`。例如录到的名字是 `rec1_files`，可这样换一份附件再运行：
+网页通过 HTML 文件输入框打开选择器时，可以手动选择文件。录制器将确认的选择导出为一个 `upload` 步骤。
+回放时，附件输入必填。用 `aad workflows 报销附件` 查看保存的工作流，`inputs` 中对应项的
+`schema` 是字符串数组。`cli_example` 给出带实际键名的 `--inputs`、上传目录授权和回放所需的两项桌面权限。
+将占位值替换成一个或多个已授权目录内的绝对文件路径。假设输入键为 `rec1_files`，可这样换一份附件再运行。
 
 ```powershell
 $dir = (Resolve-Path ./invoices).Path
 $inputs = @{rec1_files = @((Join-Path $dir '新版发票.pdf'))} | ConvertTo-Json -Compress
 aad run 报销附件 --permission desktop.observe --permission desktop.input --allow-upload-dir $dir --inputs $inputs
 ```
+
+漏填附件或传入单个路径字符串时，`error.details.inputs_json` 给出同一格式的模板，`error.hint` 提示所需授权。
+将附件键补进原输入对象后，提交完整对象重试。
+通过 MCP 回放时，从 `describe_workflow` 的 `inputs_template` 构造 `run_workflow` 的 `inputs`。
+上传目录由服务方在启动时用 `aad mcp --allow-input --allow-upload-dir <DIR>` 授权，
+可用 `control_capabilities` 查看 `upload_dirs`。
 
 上传步骤只保存控件位置和参数名。页面自己显示的文件名、网络正文和截图仍按这次录制的证据设置采集。取消选择时会跳过该次上传。无法确认哪个文件框完成了选择时，会给出原因供审阅。
 
@@ -264,6 +273,7 @@ aad run export-ledger --permission desktop.input --permission desktop.observe --
 ## 完整性与当前边界
 
 - CDP 断连、写入失败、超预算会失败退出并尽力写入 `incomplete`，不要把缺失当作用户没有操作。网络和步骤分组在正常停止时最终落盘；崩溃时可读动作/UI 检查点，但不能保证所有内存中的请求分组已保存。当前不自动重连恢复录制。
+- 已收尾的录制在离线入口核对 `manifest.json` 的 `steps` 与 `steps.jsonl` 的非空行数，并要求 ID 从 0 起连续、按序。不一致时 `summary` 照常报告清单计数，但设 `needs_review=true` 并附 `integrity`（`RECORDING.STEPS_INCONSISTENT`、预期/实际行数、精确的 `missing_count`、按升序最多 64 个 `missing_ids` 及 `missing_ids_truncated`）；缺失集合由实际记录的有效 ID 扫描缺口得出，成本随文件大小而非 `steps` 增长，`steps` 为 `u64::MAX` 时也能立即完成。`export`、`steps` 和 `steps --save` 在写说明、输出草案或保存工作流前失败退出，提示取回完整副本。完整目录的输出不变。
 - 同进程 iframe 与跨进程 iframe 有独立上下文归属。跨进程 frame 附加前的短暂空窗会写 health；登录 popup 每秒按 opener 关系发现，初始请求可能早于附加，记录明确的 gap。无 opener 关系的新标签、其他已有标签不在范围内。
 - 不独立附加 service worker；不是“全浏览器所有网络”。Canvas 内部独立重绘靠检查点截图，不具备持续像素变化检测。
 - UI 证据按采样时状态记录，多个快速操作之间的短暂界面可能未被拍到。网络与动作的对应是时间/frame 关联推断，不是因果证明。

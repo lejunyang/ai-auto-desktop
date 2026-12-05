@@ -6,7 +6,7 @@
 //! issue instead of only the first.
 
 use crate::errors::{AutomationError, DescriptorIssue, Result};
-use crate::expression::compile_expression;
+use crate::expression::{compile_expression, CompiledExpression};
 use crate::model::*;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -225,6 +225,8 @@ fn whole_template(text: &str) -> Option<&str> {
 
 struct Compiler {
     issues: Vec<DescriptorIssue>,
+    variables: IndexMap<String, NamedValue>,
+    vars_shadowed: bool,
     /// Step id to the path where it was first declared, for duplicate reports.
     ids: HashMap<String, String>,
     /// Each independent DAG scope, recorded for post-pass validation.
@@ -245,6 +247,8 @@ impl Compiler {
     fn new(source: Option<PathBuf>) -> Self {
         Self {
             issues: Vec::new(),
+            variables: IndexMap::new(),
+            vars_shadowed: false,
             ids: HashMap::new(),
             scopes: Vec::new(),
             source,
@@ -326,10 +330,10 @@ impl Compiler {
     }
 
     /// A field that must be exactly one complete `${{ ... }}` expression.
-    fn expression(&mut self, value: Option<&Value>, path: &str) {
+    fn expression(&mut self, value: Option<&Value>, path: &str) -> Option<CompiledExpression> {
         let Some(Value::String(text)) = value else {
             self.issue(path, "must be an expression string", "type");
-            return;
+            return None;
         };
         let Some(inner) = whole_template(text) else {
             self.issue(
@@ -337,34 +341,49 @@ impl Compiler {
                 "must be one complete expression template",
                 "expression",
             );
-            return;
+            return None;
         };
-        if let Err(error) = compile_expression(inner) {
-            self.issue(path, error.to_string(), "expression");
+        match compile_expression(inner) {
+            Ok(expression) => Some(expression),
+            Err(error) => {
+                self.issue(path, error.to_string(), "expression");
+                None
+            }
         }
     }
 
     /// Any value that may contain interpolated templates at any depth.
     fn values(&mut self, value: &Value, path: &str) {
+        self.visit_value_expressions(value, path, &mut |_| {});
+    }
+
+    fn visit_value_expressions(
+        &mut self,
+        value: &Value,
+        path: &str,
+        visit: &mut impl FnMut(&CompiledExpression),
+    ) {
         match value {
             Value::String(text) => {
-                for (_, _, inner) in template_spans(text) {
-                    if let Err(error) = compile_expression(inner.trim()) {
-                        self.issue(path, error.to_string(), "expression");
-                    }
-                }
-                if text.contains("${{") && template_spans(text).is_empty() {
+                let spans = template_spans(text);
+                if text.contains("${{") && spans.is_empty() {
                     self.issue(path, "unterminated expression", "expression");
+                }
+                for (_, _, inner) in spans {
+                    match compile_expression(inner.trim()) {
+                        Ok(expression) => visit(&expression),
+                        Err(error) => self.issue(path, error.to_string(), "expression"),
+                    }
                 }
             }
             Value::Object(map) => {
                 for (key, item) in map {
-                    self.values(item, &format!("{path}.{key}"));
+                    self.visit_value_expressions(item, &format!("{path}.{key}"), visit);
                 }
             }
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
-                    self.values(item, &format!("{path}[{index}]"));
+                    self.visit_value_expressions(item, &format!("{path}[{index}]"), visit);
                 }
             }
             _ => {}
@@ -807,11 +826,31 @@ impl Compiler {
                 }
             }
         }
-        handler.steps = self.steps(object.get("steps"), &format!("{path}.steps"));
+        handler.steps = self.scoped_steps(
+            object.get("steps"),
+            &format!("{path}.steps"),
+            handler.as_name == "vars",
+        );
         Some(handler)
     }
 
     // -- steps --------------------------------------------------------------
+
+    // A local binding named `vars` shadows workflow variables throughout the
+    // body, including nested steps and their handlers. Restore the enclosing
+    // scope for siblings and for the binding step's own cleanup and handler.
+    fn scoped_steps(
+        &mut self,
+        value: Option<&Value>,
+        path: &str,
+        shadows_vars: bool,
+    ) -> Vec<CompiledStep> {
+        let outer = self.vars_shadowed;
+        self.vars_shadowed |= shadows_vars;
+        let steps = self.steps(value, path);
+        self.vars_shadowed = outer;
+        steps
+    }
 
     fn steps(&mut self, value: Option<&Value>, path: &str) -> Vec<CompiledStep> {
         let Some(items) = self.array(value, path).cloned() else {
@@ -937,9 +976,9 @@ impl Compiler {
             }
         };
 
-        if object.contains_key("if") {
-            self.expression(object.get("if"), &format!("{path}.if"));
-        }
+        let condition = object
+            .get("if")
+            .and_then(|value| self.expression(Some(value), &format!("{path}.if")));
         for key in ["timeout", "attempt_timeout"] {
             if object.contains_key(key) {
                 self.duration(object.get(key), &format!("{path}.{key}"));
@@ -982,7 +1021,7 @@ impl Compiler {
 
         match step_type {
             StepType::Action => self.action_step(&object, path),
-            StepType::Set => self.set_step(&object, path),
+            StepType::Set => self.set_step(&object, path, &step_id, condition.as_ref()),
             StepType::If => {
                 self.required(&object, &["condition", "then"], path);
                 if object.contains_key("condition") {
@@ -1098,7 +1137,13 @@ impl Compiler {
         }
     }
 
-    fn set_step(&mut self, object: &Map<String, Value>, path: &str) {
+    fn set_step(
+        &mut self,
+        object: &Map<String, Value>,
+        path: &str,
+        step_id: &str,
+        condition: Option<&CompiledExpression>,
+    ) {
         self.required(object, &["assign"], path);
         let Some(assign) = self
             .object(object.get("assign"), &format!("{path}.assign"))
@@ -1109,17 +1154,41 @@ impl Compiler {
         if assign.is_empty() {
             self.issue(format!("{path}.assign"), "must not be empty", "range");
         }
+        let check_references = !self.vars_shadowed
+            && !condition.is_some_and(|condition| {
+                condition.is_statically_false(|name| !self.variables.contains_key(name))
+            });
         for (target, assigned) in &assign {
+            let assign_path = format!("{path}.assign.{target}");
             // Nested writes such as vars.a.b are deliberately unsupported in v0.
             let valid = target.strip_prefix("vars.").is_some_and(is_identifier);
             if !valid {
-                self.issue(
-                    format!("{path}.assign.{target}"),
-                    "target must be vars.name",
-                    "format",
-                );
+                self.issue(&assign_path, "target must be vars.name", "format");
             }
-            self.values(assigned, &format!("{path}.assign.{target}"));
+            let name = target.split_once('.').map_or("", |(_, name)| name);
+            match self.variables.get(name) {
+                None => self.issue(&assign_path, "variable is not declared", "reference"),
+                Some(definition) if !definition.mutable => {
+                    self.issue(&assign_path, "variable is immutable", "policy");
+                }
+                Some(_) => {}
+            }
+
+            let mut references = BTreeSet::new();
+            self.visit_value_expressions(assigned, &assign_path, &mut |expression| {
+                if check_references {
+                    references.extend(expression.required_variable_references());
+                }
+            });
+            for name in references {
+                if !self.variables.contains_key(&name) {
+                    self.issue(
+                        &assign_path,
+                        format!("step '{step_id}' reads undeclared workflow variable '{name}'"),
+                        "unknown_variable_reference",
+                    );
+                }
+            }
         }
     }
 
@@ -1180,7 +1249,11 @@ impl Compiler {
                 }
             }
         }
-        self.steps(object.get("steps"), &format!("{path}.steps"))
+        let shadows_vars = is_foreach
+            && ["as", "index_as"]
+                .iter()
+                .any(|key| object.get(*key).and_then(Value::as_str) == Some("vars"));
+        self.scoped_steps(object.get("steps"), &format!("{path}.steps"), shadows_vars)
     }
 
     fn script_step(&mut self, object: &Map<String, Value>, path: &str) {
@@ -1417,7 +1490,7 @@ impl Compiler {
         }
 
         let inputs = self.named(root.get("inputs"), "$.inputs", "inputs");
-        let variables = self.named(root.get("variables"), "$.variables", "variables");
+        self.variables = self.named(root.get("variables"), "$.variables", "variables");
         let outputs = self.named(root.get("outputs"), "$.outputs", "outputs");
 
         let defaults = match root.get("defaults") {
@@ -1574,52 +1647,12 @@ impl Compiler {
 
         self.validate_scopes();
 
-        // `set` may only write declared, mutable variables.
-        let mutable: HashSet<&String> = variables
-            .iter()
-            .filter(|(_, definition)| definition.mutable)
-            .map(|(name, _)| name)
-            .collect();
-        let mut assignment_issues = Vec::new();
-        for step in walk_all(&steps, on_error.as_ref(), &finally_steps) {
-            if step.step_type != StepType::Set {
-                continue;
-            }
-            let Some(Value::Object(assign)) = step.params.get("assign") else {
-                continue;
-            };
-            for target in assign.keys() {
-                let name = target.split_once('.').map(|(_, tail)| tail).unwrap_or("");
-                if !variables.contains_key(name) {
-                    assignment_issues.push(DescriptorIssue::new(
-                        format!("{}.assign.{target}", step.path),
-                        "variable is not declared",
-                        "reference",
-                    ));
-                } else if !mutable.contains(&name.to_string()) {
-                    assignment_issues.push(DescriptorIssue::new(
-                        format!("{}.assign.{target}", step.path),
-                        "variable is immutable",
-                        "policy",
-                    ));
-                }
-            }
-        }
-        self.issues.extend(assignment_issues);
-
         // Every `${{ inputs.<name> }}` must name a declared input. Like an
         // unknown step reference this used to surface only at run time, as
         // EXPRESSION.EVALUATION_FAILED raised by whichever step read it -- and
         // measured on a real recording that step was the fifth of six, so the
         // interface had already been written to before the run stopped. The
         // information needed to catch it is entirely in the document.
-        //
-        // Only `inputs` is checked. The engine also puts `vars`, `runtime`,
-        // `observation`, `failure` and a `foreach` binding in scope, and none of
-        // those can be resolved from the document alone: `vars` is spelled
-        // differently from its `$.variables` declaration, two of them exist only
-        // inside a particular step, and a loop binding is named by that step's
-        // own `as`. Reporting them would refuse workflows that run.
         let mut input_issues = Vec::new();
         for step in walk_all(&steps, on_error.as_ref(), &finally_steps) {
             let mut wanted = BTreeSet::new();
@@ -1661,7 +1694,7 @@ impl Compiler {
             steps,
             metadata,
             inputs,
-            variables,
+            variables: self.variables,
             outputs,
             requires,
             defaults,
@@ -2127,6 +2160,176 @@ mod tests {
 
         let error = compile(value).unwrap_err();
         assert!(issue_codes(&error).contains(&"format".to_string()));
+    }
+
+    #[test]
+    fn set_rejects_missing_variables_at_the_assignment_path() {
+        for assigned in [
+            json!("${{ vars.coutner + 1 }}"),
+            json!("${{ vars['coutner'] }}"),
+            json!({"nested": ["value is ${{ vars.coutner }}"]}),
+            json!("${{ vars.coutner or 1 }}"),
+            json!("${{ 1 if vars.coutner else 2 }}"),
+            json!("${{ 0 < vars.coutner < 2 }}"),
+            json!("${{ vars.coutner + 1 if True else vars.counter }}"),
+            json!("${{ vars.counter if False else vars.coutner + 1 }}"),
+            json!("${{ True and True and vars.coutner + 1 }}"),
+            json!("${{ False or False or vars.coutner + 1 }}"),
+        ] {
+            let mut value = minimal(json!([
+                {"id": "increment", "type": "set", "assign": {"vars.counter": assigned}}
+            ]));
+            value["variables"] = json!({"counter": {"schema": true, "mutable": true}});
+
+            let error = compile(value).unwrap_err();
+            assert_eq!(error.issues.len(), 1, "{assigned}");
+            let issue = &error.issues[0];
+            assert_eq!(issue.code, "unknown_variable_reference", "{assigned}");
+            assert_eq!(issue.path, "$.steps[0].assign.vars.counter");
+            assert!(issue.message.contains("increment"));
+            assert!(issue.message.contains("coutner"));
+        }
+    }
+
+    #[test]
+    fn statically_skipped_set_does_not_check_rhs_variable_references() {
+        for (condition, skips_when_declared) in [
+            ("${{ False }}", true),
+            ("${{ True and False and vars.optional > 0 }}", true),
+            ("${{ 'optional' in vars }}", false),
+            ("${{ 'optional' in vars and vars.optional > 0 }}", false),
+            (
+                "${{ True and ('optional' in vars and vars.optional > 0) and vars.optional > 1 }}",
+                false,
+            ),
+        ] {
+            let mut value = minimal(json!([
+                {"id": "increment", "type": "set", "if": condition,
+                 "assign": {"vars.counter": "${{ vars.optional + vars.coutner }}"}}
+            ]));
+            value["variables"] = json!({"counter": {"schema": true, "mutable": true}});
+            assert!(compile(value.clone()).is_ok(), "{condition}");
+
+            value["variables"]["optional"] = json!({"schema": true});
+            if skips_when_declared {
+                assert!(compile(value).is_ok(), "{condition}");
+            } else {
+                let error = compile(value).unwrap_err();
+                assert_eq!(error.issues.len(), 1, "{condition}");
+                assert_eq!(error.issues[0].path, "$.steps[0].assign.vars.counter");
+                assert!(error.issues[0].message.contains("coutner"));
+            }
+        }
+    }
+
+    #[test]
+    fn statically_skipped_set_still_checks_targets_and_expression_syntax() {
+        for condition in [
+            "${{ False }}",
+            "${{ 'optional' in vars and vars.optional > 0 }}",
+        ] {
+            let error = compile(minimal(json!([
+                {"id": "increment", "type": "set", "if": condition,
+                 "assign": {"vars.counter": "${{ vars.optional + }}"}}
+            ])))
+            .unwrap_err();
+            assert_eq!(issue_codes(&error), ["reference", "expression"]);
+            assert!(error
+                .issues
+                .iter()
+                .all(|issue| issue.path == "$.steps[0].assign.vars.counter"));
+        }
+    }
+
+    #[test]
+    fn and_set_guard_with_a_dynamic_prefix_still_checks_rhs_variable_references() {
+        let mut value = minimal(json!([
+            {"id": "increment", "type": "set",
+             "if": "${{ vars.counter > 0 and 'optional' in vars and vars.optional > 0 }}",
+             "assign": {"vars.counter": "${{ vars.optional + 1 }}"}}
+        ]));
+        value["variables"] = json!({"counter": {"schema": true, "mutable": true}});
+
+        let error = compile(value).unwrap_err();
+        assert_eq!(issue_codes(&error), ["unknown_variable_reference"]);
+        assert_eq!(error.issues[0].path, "$.steps[0].assign.vars.counter");
+        assert!(error.issues[0].message.contains("optional"));
+    }
+
+    #[test]
+    fn set_accepts_declared_reads_and_leaves_conditional_reads_to_runtime() {
+        let mut value = minimal(json!([
+            {"id": "assign", "type": "set", "assign": {"vars.counter": {
+                "${{ vars.literal_key }}": [
+                    "${{ vars['settings'].amount }}",
+                    "${{ vars[vars.key] }}",
+                    "${{ False and vars.missing }}",
+                    "${{ True or vars.missing }}",
+                    "${{ True and False and vars.missing }}",
+                    "${{ False or True or vars.missing }}",
+                    "${{ True and vars.counter and vars.missing }}",
+                    "${{ 1 if True else vars.missing }}",
+                    "${{ vars.missing if False else 2 }}",
+                    "${{ vars.missing if vars.counter else vars.also_missing }}",
+                    "${{ 2 < 1 < vars.missing }}"
+                ]
+            }}}
+        ]));
+        value["variables"] = json!({
+            "counter": {"schema": true, "mutable": true},
+            "settings": {"schema": true},
+            "key": {"schema": true}
+        });
+
+        compile(value)
+            .expect("only required, statically named reads of workflow variables are checked");
+    }
+
+    #[test]
+    fn local_vars_bindings_shadow_only_their_own_steps() {
+        let assign =
+            |id| json!({"id": id, "type": "set", "assign": {"vars.counter": "${{ vars.local }}"}});
+        let mut value = minimal(json!([
+            {
+                "id": "items", "type": "foreach", "items": "${{ [] }}", "as": "vars", "max_items": 1,
+                "steps": [{"id": "nested", "type": "block", "steps": [assign("from_item")]}],
+                "finally": [assign("loop_cleanup")],
+                "on_error": {"steps": [assign("loop_handler")], "outcome": {"mode": "rethrow"}}
+            },
+            {
+                "id": "indices", "type": "foreach", "items": "${{ [] }}", "as": "item",
+                "index_as": "vars", "max_items": 1, "steps": [assign("from_index")]
+            },
+            {
+                "id": "step", "type": "return", "on_error": {
+                    "as": "vars", "steps": [assign("step_handler")], "outcome": {"mode": "rethrow"}
+                }
+            }
+        ]));
+        value["variables"] = json!({"counter": {"schema": true, "mutable": true}});
+        value["on_error"] = json!({
+            "as": "vars", "steps": [assign("workflow_handler")], "outcome": {"mode": "rethrow"}
+        });
+        value["finally"] = json!([assign("workflow_cleanup")]);
+
+        let error = compile(value).unwrap_err();
+        let paths: Vec<_> = error
+            .issues
+            .iter()
+            .map(|issue| issue.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "$.steps[0].on_error.steps[0].assign.vars.counter",
+                "$.steps[0].finally[0].assign.vars.counter",
+                "$.finally[0].assign.vars.counter",
+            ]
+        );
+        assert!(error
+            .issues
+            .iter()
+            .all(|issue| issue.code == "unknown_variable_reference"));
     }
 
     #[test]

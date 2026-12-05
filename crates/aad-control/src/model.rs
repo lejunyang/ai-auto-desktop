@@ -148,6 +148,31 @@ pub enum TypeMode {
     Keys,
 }
 
+pub const MIN_TYPE_INTERVAL_MS: u32 = 1;
+pub const MAX_TYPE_INTERVAL_MS: u32 = 2_000;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputTiming {
+    #[serde(deserialize_with = "deserialize_type_interval")]
+    pub interval_ms: u32,
+}
+
+fn deserialize_type_interval<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u32, D::Error> {
+    let interval = u32::deserialize(value)?;
+    if (MIN_TYPE_INTERVAL_MS..=MAX_TYPE_INTERVAL_MS).contains(&interval) {
+        Ok(interval)
+    } else {
+        Err(serde::de::Error::custom("interval_ms must be 1..=2000"))
+    }
+}
+
+fn deserialize_input_timing<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<InputTiming>, D::Error> {
+    InputTiming::deserialize(value).map(Some)
+}
+
 /// Modifier state held throughout one pointer click or drag.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +202,15 @@ pub struct DragAnchor {
 pub const MAX_DRAG_ANCHORS: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClickTiming {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Focus {},
@@ -199,6 +233,9 @@ pub enum Action {
         /// Keep the button down for this bounded duration before releasing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hold_ms: Option<u64>,
+        /// Explicit timing for a physical single click on X11.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_timing: Option<ClickTiming>,
     },
     Fill {
         value: String,
@@ -211,6 +248,12 @@ pub enum Action {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<TypeMode>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_input_timing"
+        )]
+        input_timing: Option<InputTiming>,
     },
     Key {
         keys: Vec<String>,
@@ -407,6 +450,13 @@ impl Action {
         }
     }
 
+    pub fn input_timing(&self) -> Option<&InputTiming> {
+        match self {
+            Self::TypeText { input_timing, .. } => input_timing.as_ref(),
+            _ => None,
+        }
+    }
+
     /// A plain left click.
     pub fn click() -> Self {
         Self::Click {
@@ -415,7 +465,17 @@ impl Action {
             fraction: None,
             modifiers: Vec::new(),
             hold_ms: None,
+            input_timing: None,
         }
+    }
+    pub fn has_click_timing(&self) -> bool {
+        matches!(
+            self,
+            Self::Click {
+                input_timing: Some(_),
+                ..
+            }
+        )
     }
     pub fn name(&self) -> &'static str {
         match self {
@@ -463,6 +523,7 @@ impl Action {
                 fraction: None,
                 modifiers,
                 hold_ms: None,
+                input_timing: None,
             } if modifiers.is_empty()
         )
     }
@@ -663,6 +724,30 @@ pub struct Response {
     pub data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+}
+
+/// Where a `DRIVER.POINT_NOT_PROVEN` failure occurred relative to input dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointFailureStage {
+    BeforeDispatch,
+    AfterDispatch,
+}
+
+impl Response {
+    pub fn point_failure_stage(&self) -> Option<PointFailureStage> {
+        let error = self.error.as_ref()?;
+        if error["code"] != "DRIVER.POINT_NOT_PROVEN" {
+            return None;
+        }
+        match (
+            self.effect.as_str(),
+            error["details"]["dispatch_started"] == true,
+        ) {
+            ("not_applied", false) => Some(PointFailureStage::BeforeDispatch),
+            ("unknown", true) => Some(PointFailureStage::AfterDispatch),
+            _ => None,
+        }
+    }
 }
 
 /// Shared with mobile control. Native effect details remain in `effect` and
