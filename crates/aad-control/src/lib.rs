@@ -3031,6 +3031,20 @@ fn portable_find(nodes: &[Value], locator: &Locator, expect: Expect) -> Result<V
 mod admission_tests {
     use super::*;
 
+    /// Background threads can be scheduled well after a tight wall-clock budget
+    /// under a loaded test run. Poll with a short sleep and a generous cap
+    /// instead of spinning with `yield_now`, which starves the very workers
+    /// these tests wait on.
+    const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn wait_for(mut ready: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + ADMISSION_TIMEOUT;
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what} did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn close_waits_for_attachment_final_state_update() {
         let mut session = Session::new(Vec::new(), Policy::default());
@@ -3039,17 +3053,10 @@ mod admission_tests {
         let state = session.state.lock().unwrap();
         let attaching = session.clone();
         let worker = std::thread::spawn(move || attaching.attach_launched_browser(32123));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while session.browser_port() != Some(32123) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for(|| session.browser_port() == Some(32123), "attach");
         let closing = session.clone();
         let closer = std::thread::spawn(move || closing.close());
-        while !session.closed.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for(|| session.closed.load(Ordering::SeqCst), "close");
         drop(state);
         let _ = worker.join().unwrap();
         closer.join().unwrap();
@@ -3070,32 +3077,28 @@ mod admission_tests {
         let worker = std::thread::spawn(move || {
             worker_session.publish_launched_browser(32123, || {
                 entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                release_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
                 worker_owned.store(true, Ordering::SeqCst);
                 Box::new(move || {
                     worker_owned.store(false, Ordering::SeqCst);
                 })
             })
         });
-        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        entered_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
         let closing = session.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let closer = std::thread::spawn(move || {
             closing.close();
             done_tx.send(()).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !session.closed.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for(|| session.closed.load(Ordering::SeqCst), "close");
         assert!(
             done_rx.try_recv().is_err(),
             "close returned before candidate publication cleanup"
         );
         release_tx.send(()).unwrap();
         worker.join().unwrap().unwrap();
-        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        done_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
         closer.join().unwrap();
         assert!(!owned.load(Ordering::SeqCst));
         assert_eq!(session.browser_port(), None);
@@ -3135,7 +3138,7 @@ mod admission_tests {
                 "{operation} bypassed the in-flight query gate"
             );
             drop(gate);
-            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            done_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
             worker.join().unwrap();
             assert_eq!(session.browser_port(), None);
             assert!(session.state.lock().unwrap().resources.is_empty());
@@ -3169,11 +3172,7 @@ mod admission_tests {
         let id = request.request_id.clone();
         let running = session.clone();
         let worker = std::thread::spawn(move || running.execute(&request));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while session.active.try_lock().is_ok() {
-            assert!(Instant::now() < deadline, "admission did not begin");
-            std::thread::yield_now();
-        }
+        wait_for(|| session.active.try_lock().is_err(), "admission");
         let cancelling = session.clone();
         let cancel = std::thread::spawn(move || cancelling.cancel(&id));
         drop(state);
