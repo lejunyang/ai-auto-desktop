@@ -58,7 +58,7 @@ GDK 时间戳和 GTK 接收间隔分别减去计划等待及下一档复核暂�
 ```powershell
 osdk exec -- cargo build --locked -p aad-cli
 pwsh -NoProfile -File tests/linux/verify-x11-helper-protocol.ps1 -BuildDirectory target/t8-helper
-pwsh -NoProfile -File tests/linux/verify-x11-timed-scroll.ps1 -Output "$env:OMEM_ARTIFACTS/T8/GTK" -InputHelper target/t8-helper/x11_xtest_helper
+pwsh -NoProfile -File tests/linux/verify-x11-timed-scroll.ps1 -Output target/scroll-validation -InputHelper target/t8-helper/x11_xtest_helper
 /usr/bin/python3 -m unittest discover -s tests/linux -p test_x11_scroll_acceptance.py
 ```
 
