@@ -1577,6 +1577,9 @@ pub fn read_manifest(out: &Path) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(|_| "unreadable recording manifest".into())
 }
 
+/// How many missing ids a diagnostic lists before summarizing the rest.
+pub const MISSING_ID_LIMIT: usize = 64;
+
 /// How a finished recording's steps stream compares with its manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Integrity {
@@ -1584,15 +1587,19 @@ pub struct Integrity {
     pub expected: u64,
     /// Non-empty rows in `steps.jsonl`.
     pub actual: u64,
-    /// Recorded ids the expected sequence is missing.
+    /// How many ids in `0..expected` no row records.
+    pub missing_count: u64,
+    /// The first [`MISSING_ID_LIMIT`] missing ids in ascending order.
     pub missing_ids: Vec<u64>,
+    /// Whether more ids are missing than `missing_ids` lists.
+    pub missing_ids_truncated: bool,
     /// Whether the rows carry exactly `0..expected` in file order.
     pub ordered: bool,
 }
 
 impl Integrity {
     pub fn consistent(&self) -> bool {
-        self.ordered && self.expected == self.actual && self.missing_ids.is_empty()
+        self.ordered && self.expected == self.actual && self.missing_count == 0
     }
 
     /// The structured diagnostic an offline summary reports.
@@ -1602,7 +1609,9 @@ impl Integrity {
             "file": "steps.jsonl",
             "expected": self.expected,
             "actual": self.actual,
+            "missing_count": self.missing_count,
             "missing_ids": self.missing_ids,
+            "missing_ids_truncated": self.missing_ids_truncated,
             "ordered": self.ordered,
         })
     }
@@ -1613,10 +1622,18 @@ impl Integrity {
             "RECORDING.STEPS_INCONSISTENT: steps.jsonl has {} rows but manifest.json records {}",
             self.actual, self.expected
         );
-        if !self.missing_ids.is_empty() {
-            reason.push_str(&format!("; missing step ids {:?}", self.missing_ids));
+        if self.missing_count > 0 {
+            if self.missing_ids_truncated {
+                let listed = &self.missing_ids[..self.missing_ids.len().min(8)];
+                reason.push_str(&format!(
+                    "; missing {} step ids, starting {:?}",
+                    self.missing_count, listed
+                ));
+            } else {
+                reason.push_str(&format!("; missing step ids {:?}", self.missing_ids));
+            }
         }
-        if !self.ordered && self.missing_ids.is_empty() {
+        if !self.ordered && self.missing_count == 0 {
             reason.push_str("; step ids are not consecutive from 0 in file order");
         }
         reason.push_str("; obtain a complete copy of the original recording directory");
@@ -1639,6 +1656,10 @@ impl std::error::Error for StepsInconsistent {}
 
 /// Compare rows a caller is about to consume with the count the recorder
 /// committed in its manifest.
+///
+/// The missing set is derived from the ids the rows actually carry, so the
+/// cost depends on the file size, not on `expected`: a manifest claiming
+/// `u64::MAX` steps is summarized just as quickly as a small one.
 pub fn steps_integrity(contents: &str, expected: u64) -> Integrity {
     let ids: Vec<Option<u64>> = contents
         .lines()
@@ -1650,8 +1671,32 @@ pub fn steps_integrity(contents: &str, expected: u64) -> Integrity {
         })
         .collect();
     let actual = ids.len() as u64;
-    let seen: HashSet<u64> = ids.iter().flatten().copied().collect();
-    let missing_ids = (0..expected).filter(|id| !seen.contains(id)).collect();
+    let mut present: Vec<u64> = ids
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| *id < expected)
+        .collect();
+    present.sort_unstable();
+    present.dedup();
+    let missing_count = expected - present.len() as u64;
+    let mut missing_ids = Vec::new();
+    let mut cursor = 0u64;
+    for id in present {
+        while cursor < id && missing_ids.len() < MISSING_ID_LIMIT {
+            missing_ids.push(cursor);
+            cursor += 1;
+        }
+        if missing_ids.len() == MISSING_ID_LIMIT {
+            break;
+        }
+        cursor = id + 1;
+    }
+    if missing_ids.len() < MISSING_ID_LIMIT && cursor < expected {
+        let take = (expected - cursor).min((MISSING_ID_LIMIT - missing_ids.len()) as u64);
+        missing_ids.extend(cursor..cursor + take);
+    }
+    let missing_ids_truncated = missing_count > missing_ids.len() as u64;
     let ordered = actual == expected
         && ids
             .iter()
@@ -1660,7 +1705,9 @@ pub fn steps_integrity(contents: &str, expected: u64) -> Integrity {
     Integrity {
         expected,
         actual,
+        missing_count,
         missing_ids,
+        missing_ids_truncated,
         ordered,
     }
 }
@@ -2102,7 +2149,9 @@ mod integrity_tests {
         let integrity = steps_integrity(&contents, 4);
         assert!(integrity.consistent(), "{integrity:?}");
         assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 0);
         assert!(integrity.missing_ids.is_empty());
+        assert!(!integrity.missing_ids_truncated);
     }
 
     #[test]
@@ -2112,9 +2161,12 @@ mod integrity_tests {
         assert!(!integrity.consistent());
         assert_eq!(integrity.expected, 4);
         assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, 1);
         assert_eq!(integrity.missing_ids, vec![2]);
         assert_eq!(integrity.report()["code"], "RECORDING.STEPS_INCONSISTENT");
         assert_eq!(integrity.report()["file"], "steps.jsonl");
+        assert_eq!(integrity.report()["missing_count"], 1);
+        assert_eq!(integrity.report()["missing_ids_truncated"], false);
         assert!(integrity.message().contains("missing step ids [2]"));
         assert!(integrity
             .message()
@@ -2126,6 +2178,7 @@ mod integrity_tests {
         let contents = [row(0), row(1), row(2)].join("\n") + "\n";
         let integrity = steps_integrity(&contents, 4);
         assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, 1);
         assert_eq!(integrity.missing_ids, vec![3]);
     }
 
@@ -2134,6 +2187,7 @@ mod integrity_tests {
         let contents = [row(0), row(1), row(1), row(3)].join("\n") + "\n";
         let integrity = steps_integrity(&contents, 4);
         assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 1);
         assert_eq!(integrity.missing_ids, vec![2]);
         assert!(!integrity.consistent());
     }
@@ -2142,6 +2196,7 @@ mod integrity_tests {
     fn reordered_ids_are_inconsistent_even_without_a_missing_id() {
         let contents = [row(0), row(2), row(1), row(3)].join("\n") + "\n";
         let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.missing_count, 0);
         assert!(integrity.missing_ids.is_empty());
         assert!(!integrity.ordered);
         assert!(!integrity.consistent());
@@ -2160,7 +2215,90 @@ mod integrity_tests {
         let contents = [row(0), "{not json".to_string(), row(2)].join("\n");
         let integrity = steps_integrity(&contents, 3);
         assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, 1);
         assert_eq!(integrity.missing_ids, vec![1]);
         assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn a_missing_id_before_the_end_is_counted_once() {
+        let contents = [row(0), row(1), row(3), row(4)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 5);
+        assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![2]);
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn ids_beyond_the_expected_range_do_not_fill_the_sequence() {
+        let contents = [row(0), row(1), row(2), row(5)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![3]);
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn extra_out_of_range_rows_keep_the_row_count_mismatch() {
+        let contents = [row(0), row(1), row(2), row(3), row(9)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 5);
+        assert_eq!(integrity.missing_count, 0);
+        assert!(integrity.missing_ids.is_empty());
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn a_huge_expected_count_is_scanned_from_the_rows_not_the_range() {
+        let contents = [row(0), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, u64::MAX);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, u64::MAX - 3);
+        assert_eq!(integrity.missing_ids.len(), MISSING_ID_LIMIT);
+        assert_eq!(integrity.missing_ids[0], 2);
+        assert!(integrity.missing_ids_truncated);
+        assert_eq!(integrity.report()["missing_count"], u64::MAX - 3);
+        assert_eq!(integrity.report()["missing_ids_truncated"], true);
+        assert!(integrity
+            .message()
+            .contains(&format!("missing {} step ids", u64::MAX - 3)));
+    }
+
+    #[test]
+    fn a_small_file_against_a_huge_expected_count_reports_the_exact_shortfall() {
+        let contents = row(0) + "\n";
+        let integrity = steps_integrity(&contents, u64::MAX);
+        assert_eq!(integrity.actual, 1);
+        assert_eq!(integrity.missing_count, u64::MAX - 1);
+        assert_eq!(integrity.missing_ids, (1..=64).collect::<Vec<u64>>());
+        assert!(integrity.missing_ids_truncated);
+    }
+
+    #[test]
+    fn an_empty_file_against_a_huge_expected_count_is_bounded() {
+        let integrity = steps_integrity("", u64::MAX);
+        assert_eq!(integrity.actual, 0);
+        assert_eq!(integrity.missing_count, u64::MAX);
+        assert_eq!(integrity.missing_ids, (0..64).collect::<Vec<u64>>());
+        assert!(integrity.missing_ids_truncated);
+    }
+
+    #[test]
+    fn a_gap_of_exactly_the_limit_is_not_marked_truncated() {
+        let integrity = steps_integrity(&(row(0) + "\n"), 65);
+        assert_eq!(integrity.missing_count, 64);
+        assert_eq!(integrity.missing_ids, (1..=64).collect::<Vec<u64>>());
+        assert!(!integrity.missing_ids_truncated);
+    }
+
+    #[test]
+    fn a_gap_over_the_limit_lists_only_the_first_ids() {
+        let integrity = steps_integrity(&(row(0) + "\n"), 100);
+        assert_eq!(integrity.missing_count, 99);
+        assert_eq!(integrity.missing_ids.len(), MISSING_ID_LIMIT);
+        assert_eq!(integrity.missing_ids.last(), Some(&64));
+        assert!(integrity.missing_ids_truncated);
     }
 }
