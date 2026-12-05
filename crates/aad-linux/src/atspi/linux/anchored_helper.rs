@@ -4,6 +4,9 @@ use crate::atspi::{CancellationToken, DragPathValidation};
 use std::io::{ErrorKind, Write};
 use std::os::fd::{AsRawFd, RawFd};
 
+mod timed_typing;
+pub(super) use timed_typing::TimedTyping;
+
 struct WorkerPermit(Arc<AtomicBool>);
 
 impl Drop for WorkerPermit {
@@ -33,6 +36,7 @@ pub(super) struct Request<'a> {
     pub token: Option<&'a CancellationToken>,
     pub validation: Validation<'a>,
     pub timing: Option<&'a mut FixedInterval>,
+    pub timed: Option<&'a mut TimedTyping>,
 }
 
 pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
@@ -242,6 +246,7 @@ pub(super) fn run_drag(
         token,
         validation: Validation::Worker { busy, validate },
         timing: None,
+        timed: None,
     })
 }
 
@@ -345,6 +350,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         token,
         validation,
         mut timing,
+        mut timed,
     } = request;
     check_wait(deadline, token)?;
     // Retained by a blocked read-only worker after cancellation. A second path
@@ -429,7 +435,16 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         drain(&mut stderr, &mut diagnostics)?;
         let mut validation_requested = false;
         collect_frames(&mut frames, &mut output, &mut phase, |value| {
+            if value["event"] == "stroke" {
+                if let Some(timed) = &mut timed {
+                    timed.observe(value)?;
+                }
+                return Ok(());
+            }
             if value["event"] == "dispatch_started" {
+                if let Some(timed) = &mut timed {
+                    timed.observe(value)?;
+                }
                 if next == 0 {
                     return Err(protocol("helper dispatched before validation"));
                 }
@@ -480,8 +495,11 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             }
             match &validation {
                 Validation::Inline(validate) => {
-                    let proof_deadline = ack_limit
+                    let mut proof_deadline = ack_limit
                         .map_or(deadline, |limit| limit.min(Instant::now() + proof_timeout));
+                    if let Some(timed) = &timed {
+                        proof_deadline = proof_deadline.min(Instant::now() + timed.proof_timeout);
+                    }
                     validate(proof_deadline)?;
                     ready = true;
                 }
@@ -519,6 +537,13 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             let stdin = child.stdin.as_mut().expect("piped stdin");
             let now = Instant::now();
             let mut ack = format!("ack {nonce} {next}");
+            if let Some(timed) = timed.as_deref_mut().filter(|_| next == 0) {
+                timed.prepare_first_ack(now)?;
+                ack.push_str(&format!(" {:03}", timed.confirmation.as_millis()));
+            }
+            if let Some(timed) = &timed {
+                timed.before_ack(next, now)?;
+            }
             if let Some(timing) = timing.as_deref_mut().filter(|_| next == 0) {
                 // Startup, keyboard mapping and the first element proof
                 // have already used part of the action's budget.
@@ -644,6 +669,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
                 Ok(())
             }),
             timing: None,
+            timed: None,
         })
         .unwrap();
         assert!(output.status.success());
@@ -861,6 +887,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
                 Ok(())
             }),
             timing: Some(&mut timing),
+            timed: None,
         })
         .unwrap();
         assert!(output.status.success());
@@ -998,6 +1025,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             token: None,
             validation: Validation::Inline(&|_| Ok(())),
             timing: None,
+            timed: None,
         })
         .unwrap();
         assert!(result.status.success(), "{:?}", result.stdout);

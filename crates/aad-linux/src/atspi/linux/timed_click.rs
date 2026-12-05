@@ -196,6 +196,7 @@ impl LinuxBackend {
                 validate: validate_phase,
             },
             timing: None,
+            timed: None,
         })
         .and_then(|output| {
             parse_input_helper(

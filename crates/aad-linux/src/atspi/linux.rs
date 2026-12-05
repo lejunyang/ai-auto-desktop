@@ -33,6 +33,7 @@ pub(super) mod gtk4_picker;
 pub(super) mod kde_picker;
 mod table;
 mod timed_click;
+mod timed_typing;
 mod wayland_input;
 use focus_discovery::FocusDiscovery;
 pub use timed_click::check_x11_timed_click_support;
@@ -310,6 +311,7 @@ impl LinuxBackend {
                 phase: "keyboard_dispatch",
                 minimum_events: 2,
                 timing: timing.as_mut(),
+                timed: None,
             })
             .map_err(|error| match &timing {
                 Some(timing) => error.with_detail("input_timing", timing.receipt()),
@@ -1478,6 +1480,12 @@ impl AtspiBackend for LinuxBackend {
     ) -> Result<Value, AutomationError> {
         self.type_text_mode(target, window, text, true, process_id, deadline, interval)
     }
+    fn type_text_timed(
+        &self,
+        request: crate::atspi::TimedTextRequest<'_>,
+    ) -> Result<Value, AutomationError> {
+        self.run_timed_typing(request)
+    }
     fn pointer_click_in_window(
         &self,
         target: &NativeRef,
@@ -1823,6 +1831,7 @@ impl AtspiBackend for LinuxBackend {
             phase: "input_dispatch",
             minimum_events: 2 * keys.len() as u64,
             timing: None,
+            timed: None,
         })?;
         input["focus"] = focus;
         Ok(
@@ -1988,6 +1997,7 @@ impl AtspiBackend for LinuxBackend {
             phase: "keyboard_dispatch",
             minimum_events: 4,
             timing: None,
+            timed: None,
         })?;
         if input["consumed"] != true {
             let mut error = driver_error(
