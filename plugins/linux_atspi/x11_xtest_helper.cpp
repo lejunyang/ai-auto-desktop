@@ -30,6 +30,7 @@
 #include <functional>
 #include <optional>
 #include <poll.h>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -413,6 +414,15 @@ void MarkDispatchStarted(bool &dispatched) {
     }
 }
 
+struct TimedClickProgress {
+    std::size_t moves = 0;
+    std::uint64_t press_check_ms = 0;
+    std::uint64_t release_check_ms = 0;
+    bool down_attempted = false;
+    bool up_confirmed = false;
+    bool cleanup_motion = false;
+};
+
 struct InputProgress {
     std::string_view unit;
     std::size_t total;
@@ -430,7 +440,7 @@ struct InputProgress {
         if (binding) proven_window = binding->id;
     }
 
-    void Emit(Display *display = nullptr) const {
+    void Emit(Display *display = nullptr, const TimedClickProgress *timed_click = nullptr) const {
         bool released = true;
         if (attempted_keys.any()) {
             char keys[32]{};
@@ -450,7 +460,16 @@ struct InputProgress {
         std::cout << "{\"event\":\"input_progress\",\"unit\":\"" << unit
                   << "\",\"delivered\":" << delivered << ",\"total\":" << total
                   << ",\"proven_window\":" << proven_window << ",\"released\":"
-                  << (released ? "true" : "false") << "}" << std::endl;
+                  << (released ? "true" : "false");
+        if (timed_click) {
+            std::cout << ",\"moves\":" << timed_click->moves
+                      << ",\"press_check_ms\":" << timed_click->press_check_ms
+                      << ",\"release_check_ms\":" << timed_click->release_check_ms
+                      << ",\"down_attempted\":" << (timed_click->down_attempted ? "true" : "false")
+                      << ",\"up_confirmed\":" << (timed_click->up_confirmed ? "true" : "false")
+                      << ",\"cleanup_motion\":" << (timed_click->cleanup_motion ? "true" : "false");
+        }
+        std::cout << "}" << std::endl;
     }
 };
 
@@ -2859,8 +2878,12 @@ std::string_view RestoreClipboard(const std::vector<Item> &saved, const Selectio
         const bool owned = problem.empty();
         alarm(0);
         const char signal = owned ? '1' : problem == "ownership_changed" ? '2' : '0';
-        // Keep serving after a successful handoff even if the action exited.
-        (void)write(ready[1], &signal, 1);
+        // The pipe only reports the handoff. Keep serving if ownership was
+        // acquired even when the parent can no longer receive the status.
+        ssize_t written;
+        do {
+            written = write(ready[1], &signal, 1);
+        } while (written < 0 && errno == EINTR);
         close(ready[1]);
         const auto until = std::chrono::steady_clock::now() + std::chrono::hours(1);
         while (owned && std::chrono::steady_clock::now() < until) {
@@ -3317,6 +3340,8 @@ int RunGlobalKey(int argc, char **argv) {
 
 #include "x11_drag_between.hpp"
 
+#include "x11_timed_click.hpp"
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -3332,7 +3357,7 @@ int main(int argc, char **argv) {
             return kExitInvalid;
         }
         // This protocol handshake does not open a display or touch input state.
-        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag"]})"
+        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1"]})"
                   << std::endl;
         return 0;
     }
@@ -3341,16 +3366,17 @@ int main(int argc, char **argv) {
     std::vector<char *> filtered;
     std::vector<char *> filtered_destination;
     std::string_view anchor_token;
+    const bool timed_click = command == "timed-click" || command == "timed-click-origin";
     if ((command != "window-info" && command != "window-action" &&
          !ExtractWindowBinding(&argc, &argv, &filtered, &binding, "--", &anchor_token)) ||
         (!anchor_token.empty() &&
-         (!binding || (command != "type-text" && command != "key-chord" && command != "paste"))) ||
+         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click))) ||
         (binding.has_value() && command != "focus-info" && (binding->id == None || binding->request_proof))) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
     if (binding.has_value() && command != "focus-info" && command != "type-text" &&
-        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag") {
+        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
@@ -3378,6 +3404,7 @@ int main(int argc, char **argv) {
         return RunGlobalKey(argc, argv);
     }
     InputCancellation cancellation;
+    if (timed_click) return TimedClickCommand(command, argc, argv, binding, anchor_token);
     std::optional<std::uint64_t> expected_pid;
     std::optional<std::uint64_t> deadline_ns;
     std::optional<int> click_x;

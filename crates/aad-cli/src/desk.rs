@@ -164,6 +164,18 @@ pub struct ClickArgs {
     count: Option<u8>,
     #[command(flatten)]
     at: Position,
+    /// Use a timed physical single left click on an observed X11 button.
+    #[arg(long)]
+    human: bool,
+    /// Timed click speed from 0.5 to 2 (default 1).
+    #[arg(long, requires = "human")]
+    speed: Option<f64>,
+    /// Reproduce the timed click plan for the same start and target geometry.
+    #[arg(long, requires = "human")]
+    seed: Option<u32>,
+    /// Keep the button down for this many milliseconds (1..5000).
+    #[arg(long)]
+    hold_ms: Option<u64>,
 }
 
 #[derive(Args)]
@@ -349,7 +361,7 @@ impl Desk {
                     "CONTROL.TARGET_UNKNOWN",
                     &format!("no window or application matches {given:?}"),
                     Some(
-                        json!({"hint": hint("CONTROL.TARGET_UNKNOWN"), "unavailable": listed["unavailable"]}),
+                        json!({"hint": hint("CONTROL.TARGET_UNKNOWN", &Value::Null), "unavailable": listed["unavailable"]}),
                     ),
                 ),
                 EXIT_FAILED,
@@ -410,7 +422,9 @@ longer be confirmed. Check details.input_progress.delivered and details.input_pr
 when present. Run `aad describe` to observe the drag source and target again and verify the \
 result before deciding whether to retry.",
                 ),
-                None => error["code"].as_str().and_then(hint),
+                None => error["code"]
+                    .as_str()
+                    .and_then(|code| hint(code, &error["details"])),
             };
             if let Some(guidance) = guidance {
                 error["hint"] = json!(guidance);
@@ -421,7 +435,7 @@ result before deciding whether to retry.",
 }
 
 /// What the CLI user can do about a failure, in this command line's terms.
-fn hint(code: &str) -> Option<&'static str> {
+fn hint(code: &str, details: &Value) -> Option<&'static str> {
     Some(match code {
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {
             "The interface changed while the command ran. Run it again."
@@ -458,6 +472,14 @@ whether something is gone."
             "Regions are computed for Windows windows only; use `aad describe` without --region."
         }
         "CONTROL.TARGET_UNKNOWN" => "Run `aad apps` and pass one of the resource ids it lists.",
+        "DRIVER.UNAVAILABLE"
+            if details["helper"] == "aad-linux-capture-helper"
+                && details["environment"] == "AAD_LINUX_CAPTURE_HELPER" =>
+        {
+            "In an X11 session, use the Linux release package with `aad-linux-capture-helper` \
+alongside `aad`, or run `plugins/linux_atspi/build_x11_capture_helper.sh` from the repository \
+root for a source build. Set `AAD_LINUX_CAPTURE_HELPER` to use a trusted helper path."
+        }
         _ => return None,
     })
 }
@@ -712,11 +734,24 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         DoCommand::ChooseFiles(_) => unreachable!("choose-files has a native dialog target"),
         DoCommand::Focus(pick) => (pick, json!({"type": "focus"}), None),
         DoCommand::Invoke(pick) => (pick, json!({"type": "invoke"}), None),
-        DoCommand::Click(args) => (
-            &args.pick,
-            json!({"type": "click", "button": args.button, "count": args.count, "fraction": args.at.fraction()}),
-            None,
-        ),
+        DoCommand::Click(args) => {
+            if args
+                .speed
+                .is_some_and(|speed| !(0.5..=2.0).contains(&speed))
+            {
+                return Err(usage("speed must be in 0.5..2"));
+            }
+            let timing = args.human.then_some(aad_control::ClickTiming {
+                seed: args.seed,
+                speed: args.speed,
+            });
+            (
+                &args.pick,
+                json!({"type": "click", "button": args.button, "count": args.count,
+                    "fraction": args.at.fraction(), "hold_ms": args.hold_ms, "input_timing": timing}),
+                None,
+            )
+        }
         DoCommand::Fill(args) => (
             &args.pick,
             json!({"type": "fill", "value": args.value}),
@@ -867,7 +902,10 @@ pub struct RecordArgs {
 
 fn automation(error: aad_core::AutomationError) -> (Value, u8) {
     let mut error = error.to_json();
-    if let Some(hint) = error["code"].as_str().and_then(hint) {
+    if let Some(hint) = error["code"]
+        .as_str()
+        .and_then(|code| hint(code, &error["details"]))
+    {
         error["hint"] = json!(hint);
     }
     (json!({"status": "error", "error": error}), EXIT_FAILED)
@@ -1008,6 +1046,37 @@ mod tests {
         let mut argv = vec!["do"];
         argv.extend_from_slice(args);
         Probe::try_parse_from(argv).map(|p| p.command)
+    }
+
+    #[test]
+    fn timed_click_flags_are_explicit_and_action_local() {
+        let command = parse(&[
+            "click",
+            "Fixture",
+            "--name",
+            "OK",
+            "--human",
+            "--seed",
+            "0",
+            "--speed",
+            "1.5",
+            "--hold-ms",
+            "40",
+        ])
+        .unwrap();
+        assert_eq!(
+            plan(&command).unwrap().1["input_timing"],
+            json!({"seed":0,"speed":1.5})
+        );
+        let ordinary = parse(&["click", "Fixture", "--name", "OK"]).unwrap();
+        assert!(plan(&ordinary).unwrap().1.get("input_timing").is_none());
+        assert!(parse(&["click", "Fixture", "--name", "OK", "--seed", "0"]).is_err());
+        assert!(parse(&["invoke", "Fixture", "--name", "OK", "--human"]).is_err());
+        let bad = parse(&[
+            "click", "Fixture", "--name", "OK", "--human", "--speed", "NaN",
+        ])
+        .unwrap();
+        assert!(plan(&bad).is_err());
     }
 
     #[test]
@@ -1179,7 +1248,7 @@ mod tests {
             "DRIVER.AMBIGUOUS_MATCH",
             "DRIVER.AMBIGUOUS",
         ] {
-            let recovery = hint(code).unwrap();
+            let recovery = hint(code, &Value::Null).unwrap();
             if code == "DRIVER.AMBIGUOUS_MATCH" {
                 for flag in ["--in", "--near", "--nth"] {
                     assert!(recovery.contains(flag), "{code}: {flag}");
@@ -1201,8 +1270,30 @@ mod tests {
                 }
             }
         }
-        assert!(hint("CONTROL.TARGET_UNKNOWN").unwrap().contains("aad apps"));
-        assert!(hint("CONTROL.SOMETHING_ELSE").is_none());
+        assert!(hint("CONTROL.TARGET_UNKNOWN", &Value::Null)
+            .unwrap()
+            .contains("aad apps"));
+        assert!(hint("CONTROL.SOMETHING_ELSE", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn only_missing_x11_capture_helper_gets_install_hint() {
+        let capture = json!({
+            "helper": "aad-linux-capture-helper",
+            "environment": "AAD_LINUX_CAPTURE_HELPER",
+        });
+        let recovery = hint("DRIVER.UNAVAILABLE", &capture).unwrap();
+        assert!(recovery.contains("X11 session"));
+        assert!(recovery.contains("plugins/linux_atspi/build_x11_capture_helper.sh"));
+        assert!(hint("DRIVER.CAPTURE_FAILED", &capture).is_none());
+
+        let input = json!({
+            "helper": "aad-linux-xtest-helper",
+            "environment": "AAD_LINUX_XTEST_HELPER",
+        });
+        assert!(hint("DRIVER.UNAVAILABLE", &input).is_none());
+        assert!(hint("DRIVER.UNAVAILABLE", &json!({"helper_exit_code": 69})).is_none());
+        assert!(hint("DRIVER.UNAVAILABLE", &Value::Null).is_none());
     }
 
     #[test]

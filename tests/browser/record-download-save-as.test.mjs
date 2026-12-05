@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
-import {fixture} from './fixture.mjs';
+import {cli, fixture} from './fixture.mjs';
 
 const exec = promisify(execFile);
 const bytes = Buffer.from([7, 0, 255, 42, 17, 13, 10]);
@@ -42,10 +42,10 @@ for (const mode of ['save', 'cancel', 'ambiguous', 'automatic']) {
     const env = {...process.env, AAD_CONTROL_LEASE_DIR:join(page.root,'leases'),
       AAD_RECORDINGS_DIR:join(page.root,'store'), AAD_CDP_PORT:String(page.port)};
     const run = async (...args) => {
-      try { return JSON.parse((await exec(env.AAD_TEST_CLI,args,{env})).stdout); }
+      try { return JSON.parse((await exec(cli,args,{env})).stdout); }
       catch (e) { throw Error(e.stdout || e.message); }
     };
-    const record = spawn(env.AAD_TEST_CLI, ['browser-record','start','--page',page.target.id,
+    const record = spawn(cli, ['browser-record','start','--page',page.target.id,
       '--cdp-port',String(page.port),'--out',out,'--no-screenshots'], {env,stdio:'ignore'});
     const exited = once(record,'exit');
     t.after(() => record.kill());
