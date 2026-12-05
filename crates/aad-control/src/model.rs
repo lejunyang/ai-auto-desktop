@@ -442,6 +442,18 @@ impl Action {
         }
     }
 
+    pub(crate) fn validate_input_timing(&self) -> std::result::Result<(), &'static str> {
+        if let Self::TypeText {
+            text,
+            mode,
+            input_timing: Some(timing),
+        } = self
+        {
+            timing.validate_text(*mode == Some(TypeMode::Keys), text)?;
+        }
+        Ok(())
+    }
+
     /// A plain left click.
     pub fn click() -> Self {
         Self::Click {

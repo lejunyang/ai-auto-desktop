@@ -317,8 +317,12 @@ impl Step {
                 json!({"session_id": "", "resource_id": "", "observation_id": "", "node_id": ""})
             });
         }
-        serde_json::from_value(action)
-            .map_err(|e| invalid(format!("step {} has an unusable action: {e}", self.id)))
+        let action: Action = serde_json::from_value(action)
+            .map_err(|e| invalid(format!("step {} has an unusable action: {e}", self.id)))?;
+        action
+            .validate_input_timing()
+            .map_err(|message| invalid(format!("step {}: {message}", self.id)))?;
+        Ok(action)
     }
 }
 

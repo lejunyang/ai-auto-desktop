@@ -2601,16 +2601,9 @@ fn input_timing_unsupported(timing: InputTiming) -> AutomationError {
 }
 
 fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> Result<()> {
-    if let Action::TypeText {
-        text,
-        mode,
-        input_timing: Some(timing),
-    } = action
-    {
-        timing
-            .validate_text(*mode == Some(TypeMode::Keys), text)
-            .map_err(|message| error("CONTROL.INVALID_REQUEST", message))?;
-    }
+    action
+        .validate_input_timing()
+        .map_err(|message| error("CONTROL.INVALID_REQUEST", message))?;
     if let Action::SecretInput { secret_ref } = action {
         if !valid_secret_ref(secret_ref) {
             return Err(error(
