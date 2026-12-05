@@ -16,13 +16,13 @@
 //! `node` describes the element the way that provider's snapshot does, so a
 //! locator built from it finds the same element on replay.
 use crate::steps::{self, App, Input, Step};
-use crate::{error, Locator, Session};
+use crate::{error, Expect, Locator, Operation, Request, Session, View};
 use aad_core::AutomationError;
 use aad_runtime::Provider;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WINDOWS: &str = "desktop.windows_uia";
 const LINUX: &str = "desktop.linux_atspi";
@@ -330,6 +330,190 @@ fn page_of(url: &str) -> Option<String> {
     let cut = url.find(['?', '#']).unwrap_or(url.len());
     let page = &url[..cut];
     (page.starts_with("http://") || page.starts_with("https://")).then(|| page.to_string())
+}
+
+/// Prove that a checkpoint's locator resolves to exactly one element on the
+/// main document of the recorded page, and that replay can select that page by
+/// its address alone. Returns the page address without query or fragment.
+///
+/// The observation and the replay selection reuse the step runtime's own
+/// rules, so a checkpoint that binds here is one a saved step can find again.
+pub fn bind_checkpoint(
+    session: &Session,
+    page_id: &str,
+    locator: &Locator,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let listed = execute(
+        session,
+        Operation::Targets {
+            provider: Some(BROWSER.into()),
+        },
+        deadline,
+    )?;
+    if let Some(failure) = listed["unavailable"].get(BROWSER) {
+        return Err(error(
+            failure["code"].as_str().unwrap_or("BROWSER.CDP_ERROR"),
+            failure["message"]
+                .as_str()
+                .unwrap_or("Chromium discovery failed"),
+        ));
+    }
+    let resources: Vec<Value> = listed["resources"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let bound = select_bound_page(&resources, page_id)?;
+    let resource_id = bound.resource_id.as_str();
+    let observation = execute(
+        session,
+        Operation::Observe {
+            resource_id: resource_id.into(),
+            max_nodes: crate::MAX_NODES,
+            view: View::default(),
+        },
+        deadline,
+    )?;
+    if observation["truncated"] == true {
+        return Err(error(
+            "CONTROL.OBSERVATION_TRUNCATED",
+            "the page's observation was truncated; reduce its size before marking",
+        ));
+    }
+    let found = execute(
+        session,
+        Operation::Find {
+            observation_id: observation["observation_id"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            locator: Box::new(locator.clone()),
+            expect: Expect::Optional,
+        },
+        deadline,
+    )?;
+    if found["found"] != true {
+        return Err(error(
+            "CONTROL.NOT_FOUND",
+            "no element matched the checkpoint on the recorded page's main document; check the name and role, and note that iframes are not searched",
+        )
+        .with_detail(
+            "locator",
+            json!({"role": locator.role, "name": locator.name}),
+        ));
+    }
+    Ok(bound.page)
+}
+
+#[derive(Debug)]
+struct BoundPage {
+    resource_id: String,
+    page: String,
+}
+
+/// Pick the recorded page out of a `targets` listing and prove that replay can
+/// select it by address alone. Everything here is decided from the listing, so
+/// it is testable without a browser.
+fn select_bound_page(resources: &[Value], page_id: &str) -> Result<BoundPage> {
+    let target = resources
+        .iter()
+        .find(|resource| {
+            resource["metadata"]["page_id"].as_str() == Some(page_id)
+                && resource["metadata"]["main_frame"] == true
+        })
+        .ok_or_else(|| {
+            error(
+                "STEP.APP_NOT_FOUND",
+                format!("the recorded page {page_id} is not open; select it again before marking"),
+            )
+        })?;
+    if let Some(access) = target["metadata"]["access_error"].as_object() {
+        return Err(error(
+            access
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("BROWSER.ACCESS_DENIED"),
+            access
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the recorded page is not accessible"),
+        ));
+    }
+    if target["metadata"]["responsive"] == false {
+        return Err(error(
+            "BROWSER.PAGE_UNRESPONSIVE",
+            "the recorded page did not answer; reopen it and mark again",
+        ));
+    }
+    let url = target["metadata"]["url"].as_str().unwrap_or_default();
+    let Some(page) = page_of(url).filter(|page| !page.contains("${{")) else {
+        return Err(error(
+            "RECORDING.CHECKPOINT_INVALID",
+            format!("page address {url:?} cannot be replayed; only http(s) addresses without ${{{{ are supported"),
+        ));
+    };
+    // The checkpoint is bound to this page only if replay, which selects a
+    // page by address, can pick this same page out on its own.
+    let app = App {
+        provider: Some(BROWSER.into()),
+        url: Some(page.clone()),
+        ..Default::default()
+    };
+    let found: Vec<&Value> = resources.iter().filter(|r| steps::matches(&app, r)).collect();
+    let selected = steps::closest(&app, found);
+    let resource_id = target["resource_id"].as_str().unwrap_or_default();
+    match selected.as_slice() {
+        [only] if only["resource_id"].as_str() == Some(resource_id) => Ok(BoundPage {
+            resource_id: resource_id.into(),
+            page,
+        }),
+        several => Err(error(
+            "STEP.APP_AMBIGUOUS",
+            format!(
+                "{} pages match the checkpoint's address; replay cannot select the recorded page",
+                several.len()
+            ),
+        )
+        .with_detail(
+            "candidates",
+            json!(several
+                .iter()
+                .take(10)
+                .map(|r| json!({"name": r["name"], "url": r["metadata"]["url"]}))
+                .collect::<Vec<_>>()),
+        )),
+    }
+}
+
+fn execute(session: &Session, operation: Operation, deadline: Instant) -> Result<Value> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(error(
+            "CONTROL.TIMEOUT",
+            "binding the checkpoint ran out of time",
+        ));
+    }
+    let mut request = Request::new(Some(session.id().into()), operation);
+    request.timeout_ms = (remaining.as_millis() as u64)
+        .clamp(1, crate::MAX_TIMEOUT_MS);
+    let response = session.execute(&request);
+    match response.data {
+        Some(data) => Ok(data),
+        None => {
+            let failure = response.error.unwrap_or_default();
+            let mut error = error(
+                failure["code"].as_str().unwrap_or("CONTROL.FAILED"),
+                failure["message"]
+                    .as_str()
+                    .unwrap_or("the session refused the request"),
+            );
+            if let Some(details) = failure["details"].as_object() {
+                error = error.with_details(details.clone());
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Steps for a browser recording's `steps.jsonl` (aad-browser's recorder), oldest
@@ -692,6 +876,69 @@ mod tests {
         ] {
             assert!(action("flowchart", json!({"kind":"rectangle","view_hint":invalid})).is_none());
         }
+    }
+
+    fn resource(id: &str, page_id: &str, url: &str) -> Value {
+        json!({"resource_id":id,"provider":"browser.cdp","name":"page",
+            "metadata":{"page_id":page_id,"frame_id":format!("{page_id}-root"),
+                "main_frame":true,"url":url}})
+    }
+
+    #[test]
+    fn a_checkpoint_binds_the_one_page_replay_can_select_by_address() {
+        let resources = [resource("r1", "page-a", "https://example.test/checkout?step=2")];
+        let bound = select_bound_page(&resources, "page-a").unwrap();
+        assert_eq!(bound.resource_id, "r1");
+        assert_eq!(bound.page, "https://example.test/checkout");
+    }
+
+    #[test]
+    fn a_closed_or_missing_page_does_not_bind() {
+        let resources = [resource("r1", "page-a", "https://example.test/checkout")];
+        let failure = select_bound_page(&resources, "page-b").unwrap_err();
+        assert_eq!(failure.code, "STEP.APP_NOT_FOUND");
+    }
+
+    #[test]
+    fn two_pages_on_one_address_are_ambiguous_for_replay() {
+        let resources = [
+            resource("r1", "page-a", "https://example.test/checkout"),
+            resource("r2", "page-b", "https://example.test/checkout?cart=1"),
+        ];
+        let failure = select_bound_page(&resources, "page-a").unwrap_err();
+        assert_eq!(failure.code, "STEP.APP_AMBIGUOUS");
+        assert_eq!(failure.details["candidates"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_sibling_address_sharing_the_prefix_is_not_mistaken_for_the_page() {
+        // Replay matches addresses by prefix, so /a also lists /ab; the exact
+        // page still wins and the checkpoint binds.
+        let resources = [
+            resource("r1", "page-a", "https://example.test/a"),
+            resource("r2", "page-b", "https://example.test/ab"),
+        ];
+        let bound = select_bound_page(&resources, "page-a").unwrap();
+        assert_eq!(bound.resource_id, "r1");
+    }
+
+    #[test]
+    fn an_address_that_cannot_be_replayed_does_not_bind() {
+        let resources = [resource("r1", "page-a", "about:blank")];
+        let failure = select_bound_page(&resources, "page-a").unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+    }
+
+    #[test]
+    fn a_page_replay_cannot_access_does_not_bind() {
+        let mut denied = resource("r1", "page-a", "https://example.test/checkout");
+        denied["metadata"]["access_error"] = json!({"code":"BROWSER.ACCESS_DENIED","message":"blocked"});
+        let failure = select_bound_page(&[denied], "page-a").unwrap_err();
+        assert_eq!(failure.code, "BROWSER.ACCESS_DENIED");
+        let mut unresponsive = resource("r2", "page-b", "https://example.test/checkout");
+        unresponsive["metadata"]["responsive"] = json!(false);
+        let failure = select_bound_page(&[unresponsive], "page-b").unwrap_err();
+        assert_eq!(failure.code, "BROWSER.PAGE_UNRESPONSIVE");
     }
 
     #[test]
