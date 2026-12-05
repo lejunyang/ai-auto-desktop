@@ -3058,6 +3058,13 @@ fn portable_find(nodes: &[Value], locator: &Locator, expect: Expect) -> Result<V
 mod admission_tests {
     use super::*;
 
+    /// A request gate may be configured from the environment (OMEM_URL and
+    /// OMEM_TOKEN). Its CDP attach attempt is bounded at five seconds before
+    /// the port is published, so a test that only wants the ordering must not
+    /// treat that bounded delay as a failure. Without a configured gate the
+    /// port is published immediately and these waits return at once.
+    const WAIT: Duration = Duration::from_secs(30);
+
     #[test]
     fn close_waits_for_attachment_final_state_update() {
         let mut session = Session::new(Vec::new(), Policy::default());
@@ -3066,7 +3073,7 @@ mod admission_tests {
         let state = session.state.lock().unwrap();
         let attaching = session.clone();
         let worker = std::thread::spawn(move || attaching.attach_launched_browser(32123));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + WAIT;
         while session.browser_port() != Some(32123) {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
@@ -3097,21 +3104,21 @@ mod admission_tests {
         let worker = std::thread::spawn(move || {
             worker_session.publish_launched_browser(32123, || {
                 entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                release_rx.recv_timeout(WAIT).unwrap();
                 worker_owned.store(true, Ordering::SeqCst);
                 Box::new(move || {
                     worker_owned.store(false, Ordering::SeqCst);
                 })
             })
         });
-        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        entered_rx.recv_timeout(WAIT).unwrap();
         let closing = session.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let closer = std::thread::spawn(move || {
             closing.close();
             done_tx.send(()).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + WAIT;
         while !session.closed.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
