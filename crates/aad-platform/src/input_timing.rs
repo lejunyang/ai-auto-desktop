@@ -259,7 +259,7 @@ mod tests {
     }
 }
 
-pub const TYPING_PLANNER_VERSION: u32 = 1;
+pub const TYPING_PLANNER_VERSION: u32 = 2;
 pub const MIN_TYPING_SPEED: f64 = 0.5;
 pub const MAX_TYPING_SPEED: f64 = 2.0;
 pub const MAX_TYPING_HOLD_MS: u32 = 300;
@@ -351,7 +351,10 @@ pub fn plan_typing(request: TypingRequest<'_>) -> Option<TypingPlan> {
             .enumerate()
             .filter_map(|(index, &ch)| neighboring_letter(ch).map(|wrong| (index, wrong)))
             .collect();
-        if candidates.is_empty() {
+        // Version 2 draws once per eligible, explicitly enabled action. Five
+        // outcomes out of 100 permit one correction; the next draw selects its
+        // position. Disabled or ineligible actions consume no trigger draw.
+        if candidates.is_empty() || rng.draw(100) >= 5 {
             None
         } else {
             Some(candidates[rng.draw(candidates.len() as u32) as usize])
@@ -411,14 +414,14 @@ mod typing_tests {
     }
 
     #[test]
-    fn version_one_has_stable_draws_and_speed_scaling() {
+    fn version_two_has_stable_draws_and_speed_scaling() {
         let text = "AaLLoo!!, .? Zz";
         let normal = plan(text, 42, 1.0, false).unwrap();
         assert_eq!(normal, plan(text, 42, 1.0, false).unwrap());
         let different = plan(text, 43, 1.0, false).unwrap();
         let fast = plan(text, 42, 2.0, false).unwrap();
         let slow = plan(text, 42, 0.5, false).unwrap();
-        assert_eq!(normal.version, 1);
+        assert_eq!(normal.version, 2);
         assert_eq!(normal.seed, 42);
         assert_eq!(
             normal.strokes.iter().map(|s| s.ch).collect::<String>(),
@@ -458,9 +461,17 @@ mod typing_tests {
         let plain = plan(text, 347, 1.0, false).unwrap();
         assert_eq!(plain.typo_index, None);
         assert!(plain.strokes.iter().all(|s| s.role == StrokeRole::Text));
-        for seed in 0..100 {
+        let mut hits = 0;
+        for seed in 0..1000 {
+            let disabled = plan(text, seed, 1.0, false).unwrap();
+            assert_eq!(disabled.typo_index, None);
             let corrected = plan(text, seed, 1.0, true).unwrap();
-            let at = corrected.typo_index.unwrap();
+            let Some(at) = corrected.typo_index else {
+                assert_eq!(corrected.strokes.len(), plain.strokes.len());
+                assert!(corrected.strokes.iter().all(|s| s.role == StrokeRole::Text));
+                continue;
+            };
+            hits += 1;
             let original = plain.strokes[at].ch;
             assert_eq!(corrected.strokes.len(), plain.strokes.len() + 2);
             assert_eq!(corrected.strokes[at].role, StrokeRole::Typo);
@@ -487,8 +498,24 @@ mod typing_tests {
                 text
             );
         }
+        assert_eq!(hits, 51, "version 2: 51 of seeds 0..1000 trigger a typo");
         for text in ["你好，世界！你好。", "Ab", "!?."] {
             assert_eq!(plan(text, 42, 1.0, true), plan(text, 42, 1.0, false));
+        }
+    }
+
+    #[test]
+    fn fixed_typo_samples_cover_hit_miss_and_disabled() {
+        let text = "AaLLoo!!, .? Zz";
+        for (name, seed, enabled, hit) in [
+            ("hit", 18, true, true),
+            ("miss", 42, true, false),
+            ("disabled", 18, false, false),
+        ] {
+            let sample = plan(text, seed, 1.0, enabled).unwrap();
+            assert_eq!(sample, plan(text, seed, 1.0, enabled).unwrap());
+            assert_eq!(sample.typo_index.is_some(), hit);
+            println!("{name}: speed=1 typo={enabled} {sample:?}");
         }
     }
 
