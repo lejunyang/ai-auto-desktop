@@ -142,8 +142,12 @@ MCP `control_act`、`run_steps` 和 `save_workflow` 使用同一动作对象：
 原生工作流 `desktop.linux_atspi.pointer_gesture@1` 的 `with` 同样接受 `input_timing`，
 方向和档数仍放在 `scroll` 中。混合录制编译保留 `fraction` 与 `input_timing`，并在回放时先重新观察和查找。
 
-[待验证] 本功能已完成离线契约检查，GTK 双列表的实际档间、两列表最终位置、取消和移位回放，
-须在获准的独立 Xvfb/D-Bus 会话中串行验证。GUI 验证须持有 `/tmp/aad-study-gui.lock`，避开 `DISPLAY=:10`。
+2026-12-05 已用原 GTK 双列表在私有 Xvfb/D-Bus 中核对四方向、实际档间、两列表最终位置、
+取消、遮挡和移位回放。每档全量 AT-SPI 复核在此夹具耗时约 0.7–1.6 秒，实际档间包含这段暂停；
+速度只缩放计划等待。30 档样本在 7 秒动作上限内完成 3 档后超时，回报部分进度和未知效果。
+同一 provider 的锚定校验 worker 在动作期间保持独占，其他使用它的锚定输入会在派发前拒绝；
+全量 D-Bus 采集次数随档数增长。复现命令、默认基线和时序口径见 [GTK 滚轮验收](testing/x11-timed-scroll.md)。
+GUI 验证须持有 `/tmp/aad-study-gui.lock`，避开 `DISPLAY=:10`。
 
 Chromium/CDP 键盘：先聚焦被观察元素并确认焦点（含开放 shadow root 内的深层焦点）和文档焦点都在它上面，再发键。
 `type_text` 只在可编辑节点上提供，逐字符发送，每个字符前重新确认焦点，焦点移走即以 `CONTROL.FOCUS_LOST`
