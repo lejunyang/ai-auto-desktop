@@ -472,7 +472,7 @@ fn resource(session: &StepSession<'_>, app: &App, deadline: Instant) -> Result<O
 /// A page and the frames inside it can all start with a step's address: the
 /// step means the one whose address is exactly that (query and fragment
 /// aside), when only one is.
-fn closest<'a>(app: &App, found: Vec<&'a Value>) -> Vec<&'a Value> {
+pub(crate) fn closest<'a>(app: &App, found: Vec<&'a Value>) -> Vec<&'a Value> {
     let Some(url) = app.url.as_deref().filter(|_| found.len() > 1) else {
         return found;
     };
