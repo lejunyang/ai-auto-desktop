@@ -187,6 +187,21 @@ impl NativeBackend {
             }
         }
         if matches!(self.flavor, Flavor::Linux) {
+            // A node found through a named container keeps that filter for
+            // every later capture or write revalidation.
+            if let Some(retained) = node["retained_within"]
+                .as_array()
+                .filter(|list| !list.is_empty())
+            {
+                locator.insert(
+                    "within".into(),
+                    if retained.len() == 1 {
+                        retained[0].clone()
+                    } else {
+                        Value::Array(retained.clone())
+                    },
+                );
+            }
             for field in ["bus_name", "object_path"] {
                 if let Some(value) = node["provenance"][field].as_str() {
                     locator.insert(field.into(), json!(value));

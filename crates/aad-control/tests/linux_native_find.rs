@@ -277,41 +277,47 @@ fn session_find_uses_native_identity_and_preserves_optional_and_node_id() {
     }
 }
 
-/// Session-level find against the two-panel fixture, returning the observed
-/// observation value so tests can reuse the same observation_id.
-fn panel_session(change: Option<&'static str>, truncated: bool) -> (Session, Value) {
+/// Session-level find against the two-panel fixture. `observe_count` controls
+/// how many times the fixture is captured before the returned observation: a
+/// change fixture mutates only after its first capture, so two observes show
+/// the mutated tree while one observe keeps the original tree and lets the
+/// next action's fresh capture apply the change.
+fn panel_session(
+    change: Option<&'static str>,
+    truncated: bool,
+    observe_count: usize,
+) -> (Session, Value, Arc<Tree>) {
     let tree = Arc::new(Tree {
         panels: true,
         panels_change: change,
         truncated,
         ..Default::default()
     });
-    let provider = Arc::new(AtspiProvider::new(tree).unwrap());
+    let provider = Arc::new(AtspiProvider::new(tree.clone()).unwrap());
     let session = Session::new(
         vec![Arc::new(NativeBackend::new(provider, Flavor::Linux))],
-        Policy::default(),
+        Policy {
+            allow_input: true,
+            ..Default::default()
+        },
     );
     let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
     let targets = call(Operation::Targets { provider: None }).data.unwrap();
-    let observe = || {
-        call(Operation::Observe {
-            resource_id: targets["resources"][0]["resource_id"]
-                .as_str()
-                .unwrap()
-                .into(),
+    let resource = targets["resources"][0]["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut observation = Value::Null;
+    for _ in 0..observe_count {
+        observation = call(Operation::Observe {
+            resource_id: resource.clone(),
             max_nodes: 10,
             view: Default::default(),
         })
-    };
-    // A change fixture mutates only after the first capture, so observe twice
-    // and keep the second observation.
-    let observation = if change.is_some() {
-        observe();
-        observe()
-    } else {
-        observe()
-    };
-    (session, observation.data.unwrap())
+        .data
+        .unwrap();
+    }
+    (session, observation, tree)
 }
 
 #[test]
@@ -320,7 +326,7 @@ fn session_within_selects_the_unique_named_container() {
         json!({"name": "库存面板"}),
         json!({"name": "库存面板", "role": "panel"}),
     ] {
-        let (session, observation) = panel_session(None, false);
+        let (session, observation, _) = panel_session(None, false, 1);
         let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
         let find = |locator: Locator, expect| {
             call(Operation::Find {
@@ -352,7 +358,7 @@ fn session_within_selects_the_unique_named_container() {
 
 #[test]
 fn session_within_optional_missing_container_or_leaf_is_not_found() {
-    let (session, observation) = panel_session(None, false);
+    let (session, observation, _) = panel_session(None, false, 1);
     let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
     let find = |locator: Locator, expect| {
         call(Operation::Find {
@@ -395,7 +401,7 @@ fn session_within_optional_missing_container_or_leaf_is_not_found() {
 
 #[test]
 fn session_within_duplicate_container_is_ambiguous_even_optional() {
-    let (session, observation) = panel_session(Some("extra_container"), false);
+    let (session, observation, _) = panel_session(Some("extra_container"), false, 2);
     let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
     let locator = Locator {
         role: Some("push_button".into()),
@@ -417,7 +423,7 @@ fn session_within_duplicate_container_is_ambiguous_even_optional() {
 
 #[test]
 fn session_within_rejects_unsupported_locator_shapes() {
-    let (session, observation) = panel_session(None, false);
+    let (session, observation, _) = panel_session(None, false, 1);
     let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
     let find = |locator: Locator| {
         call(Operation::Find {
@@ -467,7 +473,7 @@ fn session_within_rejects_unsupported_locator_shapes() {
 
 #[test]
 fn session_within_rejects_a_truncated_observation() {
-    let (session, observation) = panel_session(None, true);
+    let (session, observation, _) = panel_session(None, true, 1);
     assert_eq!(observation["truncated"], true);
     let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
     let locator = Locator {
@@ -485,6 +491,65 @@ fn session_within_rejects_a_truncated_observation() {
         result.error.unwrap()["code"],
         "CONTROL.OBSERVATION_TRUNCATED"
     );
+}
+
+/// Find the stock button through `within`, then capture it. Capture shares
+/// `locator_of` with every write action, revalidates the container and leaf
+/// against a fresh capture, and does not take the global input lease, so it
+/// stays deterministic while other GUI runs may hold that lease.
+fn capture_after_within(session: &Session, observation: &Value, within: Value) -> Response {
+    let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+    let found = call(Operation::Find {
+        observation_id: observation["observation_id"].as_str().unwrap().into(),
+        locator: Box::new(Locator {
+            role: Some("push_button".into()),
+            name: Some("详情".into()),
+            within: Some(within),
+            ..Default::default()
+        }),
+        expect: Expect::One,
+    });
+    let target = found.data.expect("find must resolve the stock button")["target"].clone();
+    call(serde_json::from_value(json!({"method": "capture", "target": target})).unwrap())
+}
+
+#[test]
+fn session_within_capture_revalidates_the_container_and_leaf() {
+    // The fixture is not visible/showing, so an unchanged capture stops at the
+    // visibility check after revalidation rather than reporting a stale target.
+    let (session, observation, _) = panel_session(None, false, 1);
+    let response = capture_after_within(&session, &observation, json!({"name": "库存面板"}));
+    let failure = response.error.expect("the fixture has no real pixels");
+    assert_eq!(failure["code"], "DRIVER.ACTION_UNSUPPORTED", "{failure:?}");
+    assert_eq!(
+        failure["message"],
+        "capture_target requires a visible, showing target"
+    );
+}
+
+#[test]
+fn session_within_capture_is_stale_when_the_container_changes() {
+    for change in ["rename", "move", "replace", "extra_container"] {
+        let (session, observation, tree) = panel_session(Some(change), false, 1);
+        let response = capture_after_within(&session, &observation, json!({"name": "库存面板"}));
+        assert_eq!(response.effect, "not_applied", "{change}");
+        assert_eq!(
+            response.error.unwrap()["code"],
+            "DRIVER.STALE_SNAPSHOT",
+            "{change}"
+        );
+        assert_eq!(tree.writes.load(Ordering::SeqCst), 0, "{change}");
+    }
+}
+
+#[test]
+fn session_within_capture_passes_when_a_second_leaf_appears() {
+    // The observed leaf is still pinned by its native object_path, so a new
+    // same-named leaf in the same container does not make it stale.
+    let (session, observation, _) = panel_session(Some("extra_leaf"), false, 1);
+    let response = capture_after_within(&session, &observation, json!({"name": "库存面板"}));
+    let failure = response.error.expect("the fixture has no real pixels");
+    assert_eq!(failure["code"], "DRIVER.ACTION_UNSUPPORTED", "{failure:?}");
 }
 
 #[test]
