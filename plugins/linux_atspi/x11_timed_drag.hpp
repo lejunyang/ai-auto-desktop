@@ -144,22 +144,47 @@ int RunTimedDrag(Display *display, unsigned long pid, Atom pid_atom,
             return emit();
         }, [] {});
     };
-    // Reject a plan that cannot finish inside the deadline before any input.
-    const auto total = Ms((plan.approach.empty() ? 0 : plan.approach.back().at) + plan.settle +
-                          plan.hold + (plan.carry.empty() ? 0 : plan.carry.back().at) +
-                          plan.release_settle);
-    if (static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            (Clock::now() + total).time_since_epoch()).count()) >= deadline)
-        return finish("deadline_exceeded");
+    Clock::time_point approach_start{};
+    // Unexecuted plan time from `now`, measured against the deadline. The
+    // pre-press settle and the held part are only counted when they are still
+    // ahead; Rust already reserved cleanup outside this helper's deadline.
+    auto remaining_needed = [&](Clock::time_point now, std::size_t next_approach,
+                                bool settle, bool held) -> long long {
+        long long need = 0;
+        if (!plan.approach.empty() && next_approach < plan.approach.size()) {
+            const auto elapsed = std::chrono::duration_cast<Ms>(now - approach_start).count();
+            need = std::max<long long>(0, static_cast<long long>(plan.approach.back().at) - elapsed);
+        }
+        if (settle) need += plan.settle;
+        if (held) need += plan.hold + (plan.carry.empty() ? 0 : plan.carry.back().at) +
+                           plan.release_settle;
+        return need;
+    };
+    auto plan_fits = [&](Clock::time_point now, std::size_t next_approach,
+                         bool settle, bool held) {
+        const auto end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            (now + Ms(remaining_needed(now, next_approach, settle, held))).time_since_epoch())
+                                .count();
+        return end_ns >= 0 && static_cast<std::uint64_t>(end_ns) < deadline;
+    };
     // Both endpoints must still resolve before the pointer leaves the start.
     if (const auto problem = revalidate(false); !problem.empty()) return finish(problem);
+    // The PreMove reobservation can consume the budget Rust estimated before
+    // launching the helper. Recheck the whole plan now, after that handshake
+    // and before the first pointer event, so an unfinishable plan sends
+    // nothing at all.
+    approach_start = Clock::now();
+    if (!plan_fits(approach_start, 0, true, true)) return finish("deadline_exceeded");
 
-    const auto approach_start = Clock::now();
     auto previous = approach_start;
     bool overshoot_checked = false;
-    for (const auto &move : plan.approach) {
+    for (std::size_t index = 0; index < plan.approach.size(); ++index) {
+        const auto &move = plan.approach[index];
         if (move.overshoot && !overshoot_checked) {
             if (const auto problem = revalidate(false); !problem.empty()) return finish(problem);
+            // The overshoot reobservation pauses dispatch. Do not resume if
+            // the rest of the plan no longer fits.
+            if (!plan_fits(Clock::now(), index, true, true)) return finish("deadline_exceeded");
             overshoot_checked = true;
         }
         const auto due = std::max(approach_start + Ms(move.at), previous + Ms(4));
@@ -177,6 +202,10 @@ int RunTimedDrag(Display *display, unsigned long pid, Atom pid_atom,
     // Pre-press settle, then prove the source and destination once more.
     if (const auto problem = wait(previous + Ms(plan.settle), false); !problem.empty()) return finish(problem);
     if (const auto problem = revalidate(false); !problem.empty()) return finish(problem);
+    // Once the button is down only the hold, carry and release settle remain.
+    // Reject here if that tail can no longer finish, before any button event.
+    if (!plan_fits(Clock::now(), plan.approach.size(), false, true))
+        return finish("deadline_exceeded");
     if (!hit(plan.source_x, plan.source_y) || !hit(plan.dest_x, plan.dest_y))
         return finish("target_point_mismatch");
     if (!drag_hit.Watch(binding.id)) return finish("x11_error");
