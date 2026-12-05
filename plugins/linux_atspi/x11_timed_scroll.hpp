@@ -139,12 +139,16 @@ int RunTimedScroll(Display *display, unsigned long pid, Atom pid_atom,
         ++progress.delivered;
         scroll.dispatch_ms.push_back(std::chrono::duration_cast<Ms>(Clock::now() - start).count());
         previous = Clock::now();
+        scroll.barrier_wait_ms.push_back(0);
         // Let the application consume a group's last detent before the next
         // full AT-SPI proof occupies its main loop. XSync only drains the
         // server; the EWMH ping drains the target's client queue. The wait
         // overlaps the next planned interval, which still starts at release.
         if (event_barrier && (index + 1) % kVerificationGroupNotches == 0 && index + 1 < plan.notches) {
-            if (const auto problem = event_barrier->Wait(deadline, kTextEventWait); !problem.empty())
+            const auto barrier_start = Clock::now();
+            const auto problem = event_barrier->Wait(deadline, kTextEventWait);
+            scroll.barrier_wait_ms.back() = std::chrono::duration_cast<Ms>(Clock::now() - barrier_start).count();
+            if (!problem.empty())
                 return finish(problem == "text_stroke_unconfirmed" ? "scroll_event_unconfirmed" : problem);
         }
     }

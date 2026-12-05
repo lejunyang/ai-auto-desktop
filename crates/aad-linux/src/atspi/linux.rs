@@ -2840,17 +2840,25 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
         let attempted = progress["attempted"].as_u64()?;
         let dispatched = progress["dispatch_ms"].as_array()?;
         let checks = progress["check_ms"].as_array()?;
+        // Helpers predating the group barrier have no synchronization wait.
+        let barriers = progress
+            .get("barrier_wait_ms")
+            .cloned()
+            .unwrap_or_else(|| json!(vec![0; dispatched.len()]));
+        let barriers = barriers.as_array()?;
         if !(1..=30).contains(&total)
             || attempted > total
             || attempted < delivered
             || attempted - delivered > 1
             || (attempted > 0 && !moved)
             || dispatched.len() as u64 != delivered
+            || barriers.len() as u64 != delivered
             || checks.len() as u64 > total
             || (checks.len() as u64) < attempted
             || dispatched
                 .iter()
                 .chain(checks)
+                .chain(barriers)
                 .any(|ms| ms.as_u64().is_none_or(|ms| ms > 7000))
             || dispatched
                 .windows(2)
@@ -2862,6 +2870,7 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
         result["attempted"] = json!(attempted);
         result["dispatch_ms"] = json!(dispatched);
         result["check_ms"] = json!(checks);
+        result["barrier_wait_ms"] = json!(barriers);
     }
     if unit == "pointer_event" {
         let moves = progress["moves"].as_u64()?;
@@ -4331,6 +4340,13 @@ mod capture_tests {
             "dispatch_ms":[9],"check_ms":[8],"point":{"x":10,"y":20}});
         let safe = parse_helper_progress(&progress).unwrap();
         assert!(safe.get("point").is_none());
+        assert_eq!(safe["barrier_wait_ms"], json!([0]));
+        let mut measured = progress.clone();
+        measured["barrier_wait_ms"] = json!([120]);
+        assert_eq!(
+            parse_helper_progress(&measured).unwrap()["barrier_wait_ms"],
+            json!([120])
+        );
         for (field, value) in [
             ("total", json!(31)),
             ("attempted", json!(3)),
@@ -4338,6 +4354,8 @@ mod capture_tests {
             ("dispatch_ms", json!([7001])),
             ("check_ms", json!([])),
             ("dispatch_ms", json!([1, 2])),
+            ("barrier_wait_ms", json!([])),
+            ("barrier_wait_ms", json!([7001])),
         ] {
             let mut bad = progress.clone();
             bad[field] = value;
