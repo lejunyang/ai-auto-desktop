@@ -1079,6 +1079,7 @@ impl AtspiProvider {
         self.record_capture(raw, selector, max_depth, max_nodes, scope, deadline, pinned)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_capture(
         &self,
         mut raw: BackendSnapshot,
