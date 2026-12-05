@@ -353,6 +353,15 @@ impl Backend for NativeBackend {
             .map(|name| name.to_string())
             .collect()
     }
+    fn check_input_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.flavor, Flavor::Linux) && !aad_linux::wayland_portal::is_wayland_session()
+        {
+            return Ok(());
+        }
+        Err(crate::input_timing_unsupported())
+    }
+
     fn check_action_support(
         &self,
         snapshot: &Value,
@@ -360,7 +369,7 @@ impl Backend for NativeBackend {
         cross_resource: bool,
     ) -> Result<()> {
         let helper = &snapshot["metadata"]["input_helper"];
-        if action.has_input_timing() {
+        if action.has_pointer_timing() {
             #[cfg(target_os = "linux")]
             if matches!(self.flavor, Flavor::Linux) {
                 return if matches!(action, Action::Scroll { .. }) {
@@ -772,8 +781,13 @@ impl Backend for NativeBackend {
                 },
                 json!(value),
             ),
-            Action::TypeText { text, mode } => {
+            Action::TypeText {
+                text,
+                mode,
+                input_timing,
+            } => {
                 set("text", json!(text));
+                set("input_timing", json!(input_timing));
                 // UIA and AT-SPI explicitly distinguish Unicode insertion from
                 // layout keys; AX has no layout-aware key implementation yet.
                 match (self.flavor, mode) {

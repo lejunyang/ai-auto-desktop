@@ -21,7 +21,7 @@ struct Totals {
     collect_table: Phase,
 }
 
-/// Phase counters and timed-click receipts for a run. Request contents are never stored.
+/// Phase counters and input timing receipts for a run. Request contents are never stored.
 #[derive(Default)]
 pub struct StepTimings {
     phases: Mutex<Totals>,
