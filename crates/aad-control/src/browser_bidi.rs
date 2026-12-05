@@ -1261,11 +1261,14 @@ fn validate_action(action: &Action) -> Result<()> {
         Action::Key { keys, hold_ms } if hold_ms.is_none_or(|ms| (1..=5000).contains(&ms)) => {
             key_values(keys).map(|_| ())
         }
-        Action::TypeText { text, mode }
-            if *mode == Some(TypeMode::Keys)
-                && text
-                    .chars()
-                    .all(|c| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&c)) =>
+        Action::TypeText {
+            text,
+            mode,
+            input_timing: None,
+        } if *mode == Some(TypeMode::Keys)
+            && text
+                .chars()
+                .all(|c| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&c)) =>
         {
             Ok(())
         }
@@ -1310,7 +1313,8 @@ mod tests {
         .is_err());
         assert!(validate_action(&Action::TypeText {
             text: "safe".into(),
-            mode: Some(TypeMode::Unicode)
+            mode: Some(TypeMode::Unicode),
+            input_timing: None,
         })
         .is_err());
         assert!(validate_action(&Action::Hover {
@@ -1320,7 +1324,8 @@ mod tests {
         .is_err());
         assert!(validate_action(&Action::TypeText {
             text: "\u{e009}".into(),
-            mode: Some(TypeMode::Keys)
+            mode: Some(TypeMode::Keys),
+            input_timing: None,
         })
         .is_err());
         assert!(validate_action(&Action::Key {

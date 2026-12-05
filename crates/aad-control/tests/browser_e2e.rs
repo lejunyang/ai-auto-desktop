@@ -490,6 +490,7 @@ fn type_text(text: &str, mode: Option<TypeMode>) -> Action {
     Action::TypeText {
         text: text.into(),
         mode,
+        input_timing: None,
     }
 }
 
@@ -3049,6 +3050,7 @@ fn secret_input_revalidates_passwords_and_keeps_revealed_fields_redacted() {
         Action::TypeText {
             text: "ordinary".into(),
             mode: None,
+            input_timing: None,
         },
         Action::Paste {
             text: "ordinary".into(),
