@@ -172,7 +172,7 @@ fn ordinary_text_and_key_actions_cannot_bypass_the_secret_grant() {
         Action::TypeText {
             text: "public".into(),
             mode: None,
-            input_timing: Some(aad_control::InputTiming { interval_ms: 50 }),
+            input_timing: Some(aad_control::InputTiming::Fixed { interval_ms: 50 }),
         },
         Action::Paste {
             text: "public".into(),

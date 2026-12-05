@@ -137,11 +137,7 @@ fn action_schema() -> Value {
     no key events); keys sends keydown/keypress/keyup with key and code on a US layout and \
     rejects other characters. Typing stops with CONTROL.FOCUS_LOST if focus moves away."
             },
-            "input_timing": {
-                "type": "object", "additionalProperties": false, "required": ["interval_ms"],
-                "description": "Optional fixed interval between character keystrokes on Linux X11.",
-                "properties": {"interval_ms": {"type": "integer", "minimum": aad_control::MIN_TYPE_INTERVAL_MS, "maximum": aad_control::MAX_TYPE_INTERVAL_MS}}
-            }
+            "input_timing": aad_control::typing_options_schema()
         }), &["text"]),
         variant("key", "Press a key combination on the element after focusing it: \
     shortcuts and keys no text can express, such as Ctrl+Z, F5, Tab or Escape. Modifiers \
@@ -1277,23 +1273,42 @@ mod tests {
             .unwrap();
         let timing = &immediate["properties"]["input_timing"];
         assert_eq!(timing, &saved_type["properties"]["input_timing"]);
-        assert_eq!(timing["required"], json!(["interval_ms"]));
-        assert_eq!(timing["additionalProperties"], false);
-        assert_eq!(timing["properties"]["interval_ms"]["minimum"], 1);
-        assert_eq!(timing["properties"]["interval_ms"]["maximum"], 2000);
-        for interval in [1, 2000] {
+        let fixed = &timing["oneOf"][0];
+        let human = &timing["oneOf"][1];
+        assert_eq!(fixed["required"], json!(["interval_ms"]));
+        assert_eq!(fixed["additionalProperties"], false);
+        assert_eq!(fixed["properties"]["interval_ms"]["minimum"], 1);
+        assert_eq!(fixed["properties"]["interval_ms"]["maximum"], 2000);
+        assert_eq!(human["additionalProperties"], false);
+        assert_eq!(human["properties"]["speed"]["minimum"], 0.5);
+        assert_eq!(human["properties"]["speed"]["maximum"], 2.0);
+        assert_eq!(human["properties"]["seed"]["maximum"], u32::MAX);
+        for options in [
+            json!({"interval_ms":1}),
+            json!({"interval_ms":2000}),
+            json!({}),
+            json!({"speed":0.5, "seed":0}),
+            json!({"speed":2.0, "seed":u32::MAX, "typo_correction":true}),
+        ] {
             let value =
-                json!({"type":"type_text", "text":"abc", "input_timing":{"interval_ms":interval}});
+                json!({"type":"type_text", "mode":"keys", "text":"abc", "input_timing":options});
             let action: aad_control::Action = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(action).unwrap(), value);
         }
         for options in [
             Value::Null,
-            json!({}),
+            json!([]),
             json!({"interval_ms":0}),
             json!({"interval_ms":2001}),
             json!({"interval_ms":1.5}),
             json!({"interval_ms":50,"seed":42}),
+            json!({"speed":0.49}),
+            json!({"speed":2.01}),
+            json!({"speed":null}),
+            json!({"seed":-1}),
+            json!({"seed":u64::from(u32::MAX)+1}),
+            json!({"typo_correction":1}),
+            json!({"unexpected":false}),
         ] {
             assert!(serde_json::from_value::<aad_control::Action>(
                 json!({"type":"type_text", "text":"abc", "input_timing":options})

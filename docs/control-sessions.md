@@ -443,6 +443,23 @@ helper 支持 `text-confirmation-ack-v1` 时，最低预算取两种估算中较
 实际耗时，以及迟到笔数。应用实收时间另由应用记录。输入中断时看错误里的 `input_progress` 和 `input_timing`；已写入的
 字不会撤销，应重新观察控件内容后再决定是否补输。
 
+**X11 拟人打字。** `aad do type-text --human` 为每个字符规划实际持键时长和相邻按下间隔。
+`--speed` 为 0.5–2，默认 1；`--seed` 为无符号 32 位整数，省略时生成并在回执中返回。
+control、MCP、即时步骤、保存工作流及原生 `desktop.linux_atspi.type_text@1` 的 `with` 使用同一对象：
+
+```json
+{"type":"type_text","mode":"keys","text":"AaLLoo!!, .? Zz","input_timing":{"speed":1,"seed":18,"typo_correction":true}}
+```
+
+空对象 `{}` 也显式启用拟人节奏。固定 `{interval_ms}` 与 `speed`、`seed`、`typo_correction` 互斥。
+其他后端在派发前返回 `CONTROL.ACTION_UNSUPPORTED`；X11 helper 必须支持 `timed-typing-v1`。
+保存时保留选项与 locator，回放重新观察和定位。
+
+`--typo-correction` 默认关闭。开启后，打字规划器 v2 在合格动作中按种子以 5% 概率规划至多一次错键、退格和补字。
+只适用于普通单行、非保护、无输入法组合、可映射 ASCII 布局键的 `keys` 动作。
+退格前必须重新证实同一字段的焦点、正文、无选区和插入位置；证明失效则停发并返回部分派发进度。
+`unicode`、非 ASCII 和多行请求使用纠错时在输入前拒绝。
+
 ## 观察视图与定位器
 
 `observe` 总是保留完整捕获（`max_nodes` 上限 2000），`view` 只决定返回什么，不影响哪些节点可以 find/act：

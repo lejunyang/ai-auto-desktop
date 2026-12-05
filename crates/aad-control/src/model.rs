@@ -1,5 +1,9 @@
 //! Transport-independent control contract. Provider-native snapshots stay opaque.
 
+pub use aad_platform::input_timing::{
+    typing_options_schema, InputTiming, MAX_TYPE_INTERVAL_MS, MAX_TYPING_SPEED,
+    MIN_TYPE_INTERVAL_MS, MIN_TYPING_SPEED,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -146,25 +150,6 @@ pub enum Direction {
 pub enum TypeMode {
     Unicode,
     Keys,
-}
-
-pub const MIN_TYPE_INTERVAL_MS: u32 = 1;
-pub const MAX_TYPE_INTERVAL_MS: u32 = 2_000;
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct InputTiming {
-    #[serde(deserialize_with = "deserialize_type_interval")]
-    pub interval_ms: u32,
-}
-
-fn deserialize_type_interval<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u32, D::Error> {
-    let interval = u32::deserialize(value)?;
-    if (MIN_TYPE_INTERVAL_MS..=MAX_TYPE_INTERVAL_MS).contains(&interval) {
-        Ok(interval)
-    } else {
-        Err(serde::de::Error::custom("interval_ms must be 1..=2000"))
-    }
 }
 
 fn deserialize_input_timing<'de, D: serde::Deserializer<'de>>(

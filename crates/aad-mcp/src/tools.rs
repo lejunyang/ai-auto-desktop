@@ -2231,12 +2231,17 @@ pub(crate) mod tests {
                         "app": {"provider":"desktop.linux_atspi", "title":"click fixture"},
                         "locator": {"role":"push_button", "name":"Target"},
                         "action": {"type":"click", "input_timing":{"seed":42,"speed":1.5}}
+                    },
+                    {
+                        "app": {"provider":"desktop.linux_atspi", "title":"typing fixture"},
+                        "locator": {"role":"entry", "name":"Editor"},
+                        "action": {"type":"type_text", "text":"AaLLoo!!, .? Zz", "mode":"keys", "input_timing":{"seed":18,"speed":1,"typo_correction":true}}
                     }
                 ]
             }),
         )
         .expect("save structured actions");
-        assert_eq!(saved["executed_steps"], 4);
+        assert_eq!(saved["executed_steps"], 5);
         assert!(saved["recording_path"].is_string());
 
         let stored: Value = serde_json::from_str(
@@ -2262,14 +2267,14 @@ pub(crate) mod tests {
             aad_control::steps::steps_of(&recording)
                 .expect("steps")
                 .len(),
-            4
+            5
         );
 
         let described =
             call_without_driver("describe_workflow", &json!({"name": "structured_actions"}))
                 .expect("describe structured actions");
         let actions = described["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 4);
+        assert_eq!(actions.len(), 5);
         assert_eq!(actions[0]["action"], "key");
         assert_eq!(actions[0]["app"]["process"], "fixture.exe");
         assert_eq!(actions[0]["parameters"]["keys"], json!(["ctrl", "a"]));
@@ -2280,6 +2285,16 @@ pub(crate) mod tests {
         assert_eq!(
             actions[3]["parameters"]["input_timing"],
             json!({"seed":42,"speed":1.5})
+        );
+        let options = json!({"seed":18,"speed":1,"typo_correction":true});
+        assert_eq!(actions[4]["parameters"]["input_timing"], options);
+        assert_eq!(
+            stored["steps"][4]["with"]["step"]["action"]["input_timing"],
+            options
+        );
+        assert_eq!(
+            stored["steps"][4]["with"]["step"]["locator"]["name"],
+            "Editor"
         );
     }
 
