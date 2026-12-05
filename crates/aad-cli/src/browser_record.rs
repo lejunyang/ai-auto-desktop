@@ -221,7 +221,9 @@ pub fn run(command: &Command) -> recording::Result<Value> {
             Ok(json!({"mark_requested":true,"out":out}))
         }
         Command::Export { out } => {
-            recording::export(out)?;
+            let recorded = std::fs::read_to_string(out.join("steps.jsonl"))?;
+            verify_steps(out, &recorded)?;
+            recording::export_text(out, &recorded)?;
             Ok(json!({"exported":true,"out":out.join("walkthrough.md")}))
         }
         Command::Steps {
@@ -229,10 +231,11 @@ pub fn run(command: &Command) -> recording::Result<Value> {
             save,
             overwrite,
         } => {
+            let recorded = std::fs::read_to_string(out.join("steps.jsonl"))?;
+            verify_steps(out, &recorded)?;
             if let Some(name) = save {
                 crate::desk::may_save(name, *overwrite)?;
             }
-            let recorded = std::fs::read_to_string(out.join("steps.jsonl"))?;
             let batch = aad_control::recording::from_browser_steps(&recorded, &mut 1);
             let mut answer = json!({
                 "count": batch.steps.len(),
@@ -248,16 +251,7 @@ pub fn run(command: &Command) -> recording::Result<Value> {
 }
 
 fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(out.join("manifest.json"))?
-        .take(256 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 256 * 1024 {
-        return Err("recording manifest is too large".into());
-    }
-    let manifest: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "unreadable recording manifest")?;
+    let manifest = recording::read_manifest(out)?;
     if manifest["kind"] != "BrowserRecording" || manifest["version"] != 1 {
         return Err("expected a browser recording manifest".into());
     }
@@ -267,6 +261,7 @@ fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
         _ => return Err("finish recording before exporting its summary".into()),
     };
     let count = |key: &str| manifest[key].as_u64().ok_or("missing recording count");
+    let steps = count("steps")?;
     let gaps = count("gaps")?;
     let filtered = manifest["filtered_requests"]
         .as_object()
@@ -274,10 +269,47 @@ fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
         .values()
         .try_fold(0u64, |sum, item| sum.checked_add(item.as_u64()?))
         .ok_or("invalid filtered request count")?;
-    Ok(
-        json!({"kind":"RecordingSummary","status":status,"steps":count("steps")?,"gaps":gaps,
-        "needs_review":status=="incomplete" || gaps!=0,"filtered_requests":filtered}),
-    )
+    let recorded = std::fs::read_to_string(out.join("steps.jsonl")).unwrap_or_default();
+    let integrity = recording::steps_integrity(&recorded, steps);
+    let mut summary = json!({"kind":"RecordingSummary","status":status,"steps":steps,"gaps":gaps,
+        "needs_review":status=="incomplete" || gaps!=0 || !integrity.consistent(),"filtered_requests":filtered});
+    if !integrity.consistent() {
+        summary["integrity"] = integrity.report();
+    }
+    Ok(summary)
+}
+
+/// Refuse to rebuild or save from a finished recording whose steps stream no
+/// longer matches the manifest, before the caller consumes that stream.
+fn verify_steps(out: &std::path::Path, contents: &str) -> recording::Result<()> {
+    let Some(expected) = finished_step_count(out)? else {
+        return Ok(());
+    };
+    let integrity = recording::steps_integrity(contents, expected);
+    if !integrity.consistent() {
+        return Err(recording::StepsInconsistent(integrity).into());
+    }
+    Ok(())
+}
+
+/// The step count of a finished `BrowserRecording` v1, or `None` when this is
+/// not one (no manifest, another format, or a recording still in progress).
+fn finished_step_count(out: &std::path::Path) -> recording::Result<Option<u64>> {
+    if !out.join("manifest.json").exists() {
+        return Ok(None);
+    }
+    let manifest = recording::read_manifest(out)?;
+    if manifest["kind"] != "BrowserRecording" || manifest["version"] != 1 {
+        return Ok(None);
+    }
+    if !matches!(manifest["status"].as_str(), Some("complete" | "incomplete")) {
+        return Ok(None);
+    }
+    Ok(Some(
+        manifest["steps"]
+            .as_u64()
+            .ok_or("missing recording count")?,
+    ))
 }
 
 fn source_root(browser: &str, explicit: &Option<PathBuf>) -> recording::Result<PathBuf> {
