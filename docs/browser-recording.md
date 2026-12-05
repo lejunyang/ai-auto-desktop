@@ -273,7 +273,7 @@ aad run export-ledger --permission desktop.input --permission desktop.observe --
 ## 完整性与当前边界
 
 - CDP 断连、写入失败、超预算会失败退出并尽力写入 `incomplete`，不要把缺失当作用户没有操作。网络和步骤分组在正常停止时最终落盘；崩溃时可读动作/UI 检查点，但不能保证所有内存中的请求分组已保存。当前不自动重连恢复录制。
-- 已收尾的录制在离线入口核对 `manifest.json` 的 `steps` 与 `steps.jsonl` 的非空行数，并要求 ID 从 0 起连续、按序。不一致时 `summary` 照常报告清单计数，但设 `needs_review=true` 并附 `integrity`（`RECORDING.STEPS_INCONSISTENT`、预期/实际行数和缺失 ID）；`export`、`steps` 和 `steps --save` 在写说明、输出草案或保存工作流前失败退出，提示取回完整副本。完整目录的输出不变。
+- 已收尾的录制在离线入口核对 `manifest.json` 的 `steps` 与 `steps.jsonl` 的非空行数，并要求 ID 从 0 起连续、按序。不一致时 `summary` 照常报告清单计数，但设 `needs_review=true` 并附 `integrity`（`RECORDING.STEPS_INCONSISTENT`、预期/实际行数、精确的 `missing_count`、按升序最多 64 个 `missing_ids` 及 `missing_ids_truncated`）；缺失集合由实际记录的有效 ID 扫描缺口得出，成本随文件大小而非 `steps` 增长，`steps` 为 `u64::MAX` 时也能立即完成。`export`、`steps` 和 `steps --save` 在写说明、输出草案或保存工作流前失败退出，提示取回完整副本。完整目录的输出不变。
 - 同进程 iframe 与跨进程 iframe 有独立上下文归属。跨进程 frame 附加前的短暂空窗会写 health；登录 popup 每秒按 opener 关系发现，初始请求可能早于附加，记录明确的 gap。无 opener 关系的新标签、其他已有标签不在范围内。
 - 不独立附加 service worker；不是“全浏览器所有网络”。Canvas 内部独立重绘靠检查点截图，不具备持续像素变化检测。
 - UI 证据按采样时状态记录，多个快速操作之间的短暂界面可能未被拍到。网络与动作的对应是时间/frame 关联推断，不是因果证明。
