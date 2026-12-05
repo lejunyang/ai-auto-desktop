@@ -525,6 +525,8 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
     let mut batch = Batch::default();
     // Consecutive actions on one page replay against that page.
     let mut runs: Vec<(App, Vec<Value>)> = Vec::new();
+    // Unbound declarations that a later bound mark may still supersede.
+    let mut pending: Vec<(u64, Value)> = Vec::new();
     // Checkpoint problems that make the whole conversion fail.
     let mut problems: Vec<Value> = Vec::new();
     for line in steps_jsonl.lines().filter(|l| !l.trim().is_empty()) {
@@ -557,6 +559,11 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
             flush_runs(&mut runs, &mut batch, next);
             match checkpoint_wait(&step) {
                 Ok(CheckpointOutcome::Bound { source_row, step }) => {
+                    for (row, _) in pending.drain(..) {
+                        batch.skipped.push(json!({
+                            "reason": "checkpoint_superseded", "source_row": row, "noop": true
+                        }));
+                    }
                     batch.source_rows.insert(step.id.clone(), source_row);
                     batch.steps.push(step);
                 }
@@ -564,9 +571,7 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
                     source_row,
                     failure,
                 }) => {
-                    problems.push(json!({
-                        "source_row": source_row, "reason": "checkpoint_unbound", "failure": failure
-                    }));
+                    pending.push((source_row, failure));
                 }
                 Err(reason) => problems.push(json!({"source_row": step["id"], "reason": reason})),
             }
@@ -574,6 +579,13 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
         }
         if step["kind"] != "action" {
             continue;
+        }
+        // An action taken while a declared wait was still unbound can never be
+        // replayed with that condition in place; a later mark cannot fix it.
+        for (row, failure) in pending.drain(..) {
+            problems.push(json!({
+                "source_row": row, "reason": "checkpoint_unbound_before_action", "failure": failure
+            }));
         }
         let action = &step["action"];
         let kind = action["kind"].as_str().unwrap_or_default();
@@ -715,6 +727,11 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
         }
     }
     flush_runs(&mut runs, &mut batch, next);
+    // A declaration still unbound when the recording ends blocks conversion.
+    for (row, failure) in pending.drain(..) {
+        problems
+            .push(json!({"source_row": row, "reason": "checkpoint_unbound", "failure": failure}));
+    }
     if !problems.is_empty() {
         let mut failure = error(
             "RECORDING.CHECKPOINT_INVALID",
@@ -1401,6 +1418,37 @@ mod tests {
         assert_eq!(checkpoints[0]["source_row"], 2);
         assert_eq!(checkpoints[0]["reason"], "checkpoint_unbound");
         assert_eq!(checkpoints[0]["failure"]["code"], "CONTROL.NOT_FOUND");
+    }
+
+    #[test]
+    fn a_later_bound_checkpoint_supersedes_an_unbound_one() {
+        let recorded = rows(&[
+            click_row(1, 100, "开始校验"),
+            unbound_checkpoint(2),
+            bound_checkpoint(3, Value::Null),
+            click_row(4, 400, "继续"),
+        ]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let ids: Vec<&str> = batch.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["rec1", "wait3", "rec2"]);
+        assert_eq!(
+            batch.skipped,
+            vec![json!({"reason":"checkpoint_superseded","source_row":2,"noop":true})]
+        );
+    }
+
+    #[test]
+    fn an_action_after_an_unbound_checkpoint_blocks_even_if_relabelled() {
+        let recorded = rows(&[
+            unbound_checkpoint(1),
+            click_row(2, 100, "继续"),
+            bound_checkpoint(3, Value::Null),
+        ]);
+        let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+        let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints[0]["source_row"], 1);
+        assert_eq!(checkpoints[0]["reason"], "checkpoint_unbound_before_action");
     }
 
     #[test]
