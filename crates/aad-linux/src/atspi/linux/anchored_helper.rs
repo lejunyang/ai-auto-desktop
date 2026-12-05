@@ -682,7 +682,6 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicUsize;
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const PROGRESS: &str = r#"{"event":"input_progress","unit":"button","delivered":1,"total":1,"proven_window":42,"released":true}"#;
@@ -708,8 +707,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
         ));
         let proofs = AtomicUsize::new(0);
         let output = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: Some(b"a"),
             plan: Some(b"v2plan"),
@@ -740,18 +739,21 @@ printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
             let progress = r#"{"event":"input_progress","unit":"codepoint","delivered":1,"total":1,"proven_window":42,"released":true}"#;
             let stroke = r#"{"event":"stroke","index":0,"down_ms":0,"up_ms":100}"#;
             let cleanup_progress = if report_progress { progress } else { "" };
+            let ready =
+                std::env::temp_dir().join(format!("aad-typing-ready-{}", uuid::Uuid::new_v4()));
             let script = Script::new(&format!(
                 r#"
 trap 'printf "%s\n" '\''{{"event":"dispatch_started"}}'\'' '\''{stroke}'\'' '\''{cleanup_progress}'\''; exit 0' TERM
 printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
 IFS= read -r ack || exit 1
 [ "$ack" = "ack {NONCE} 0 250" ] || exit 2
-if [ "{cancel}" = "true" ]; then sleep 10; else
+if [ "{cancel}" = "true" ]; then : > '{ready}'; IFS= read -r ignored; else
 printf '{{"event":"dispatch_started"}}\n'
 printf '%s\n' '{stroke}' '{progress}'
 printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
 fi
-"#
+"#,
+                ready = ready.display(),
             ));
             let mut timing = TimedTyping::new(
                 plan_typing(TypingRequest {
@@ -767,15 +769,21 @@ fi
             );
             let token = CancellationToken::new();
             let cancellation = token.clone();
+            let acknowledged = ready.clone();
             let thread = std::thread::spawn(move || {
                 if cancel {
-                    std::thread::sleep(Duration::from_millis(100));
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !acknowledged.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let received = acknowledged.exists();
                     cancellation.cancel();
+                    assert!(received, "helper must receive the ACK before cancellation");
                 }
             });
             let result = run(Request {
-                path: &script.0,
-                args: &[],
+                path: Path::new("/bin/sh"),
+                args: &script.args,
                 nonce: NONCE,
                 payload: None,
                 plan: None,
@@ -790,6 +798,7 @@ fi
             });
             thread.join().unwrap();
             if cancel {
+                std::fs::remove_file(&ready).unwrap();
                 let error = result.err().unwrap();
                 assert_eq!(error.code, "DRIVER.CANCELLED");
                 timing.progress(
@@ -858,8 +867,8 @@ done
             })
         };
         let output = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: None,
             plan: None,
@@ -942,8 +951,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":34}}\n'
             )
         };
         let output = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: None,
             plan: None,
@@ -1017,8 +1026,8 @@ exit 1
             }
         };
         let result = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: None,
             plan: None,
@@ -1186,20 +1195,54 @@ exit 1
         }
     }
 
-    struct Script(PathBuf);
+    struct Script {
+        path: PathBuf,
+        args: Vec<String>,
+    }
     impl Script {
         fn new(body: &str) -> Self {
             let path =
                 std::env::temp_dir().join(format!("aad-path-protocol-{}", uuid::Uuid::new_v4()));
-            std::fs::write(&path, format!("#!/bin/sh\ntrap 'exit 0' TERM\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            Self(path)
+            std::fs::write(&path, format!("trap 'exit 0' TERM\n{body}\n")).unwrap();
+            // Other test threads can fork while this file is being written.
+            // Execute the installed shell and read the fixture as data, so an
+            // inherited writable descriptor cannot make exec fail with ETXTBSY.
+            let args = vec![path.to_str().unwrap().to_owned()];
+            Self { path, args }
         }
     }
     impl Drop for Script {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    #[test]
+    fn protocol_fixture_runs_while_a_writable_descriptor_is_retained() {
+        let script = Script::new("printf '{\"ok\":true}\\n'");
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&script.path)
+            .unwrap();
+        let result = run(Request {
+            path: Path::new("/bin/sh"),
+            args: &script.args,
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: 0,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: Instant::now() + Duration::from_secs(2),
+            token: None,
+            validation: Validation::Inline(&|_| panic!("fixture has no input")),
+            timing: None,
+            timed: None,
+        })
+        .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"{\"ok\":true}\n");
+        drop(writer);
     }
 
     fn handshake() -> Script {
@@ -1234,8 +1277,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             FixedInterval::new(interval, 4, Instant::now() + Duration::from_secs(5), true);
         let proofs = Mutex::new(Vec::new());
         let output = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: None,
             plan: None,
@@ -1267,8 +1310,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
         let seen = visited.clone();
         let busy = Arc::new(AtomicBool::new(false));
         let result = run_drag(
-            &script.0,
-            &[],
+            Path::new("/bin/sh"),
+            &script.args,
             NONCE,
             3,
             Instant::now() + Duration::from_secs(2),
@@ -1291,8 +1334,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
         ] {
             let script = Script::new(&format!("printf '%s\\n' '{event}'\nread ignored"));
             let error = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 Instant::now() + Duration::from_secs(2),
@@ -1338,8 +1381,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
         ] {
             let script = Script::new(&format!("{body}\nexit 73"));
             let error = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 Instant::now() + Duration::from_secs(2),
@@ -1375,8 +1418,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             "#,
         ));
         let result = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: Some(b"hi\nab"),
             plan: None,
@@ -1416,8 +1459,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             });
             let started = Instant::now();
             let failure = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 started
@@ -1456,8 +1499,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
                 "blocked worker must keep its admission permit"
             );
             let denied = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 Instant::now() + Duration::from_secs(1),
