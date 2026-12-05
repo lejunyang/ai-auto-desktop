@@ -70,7 +70,10 @@ pub fn control(out: &std::path::Path, kind: &str, note: Option<&str>) -> Result<
     if note.is_some_and(|note| note.len() > 4096) {
         return Err("note exceeds 4096 bytes".into());
     }
-    append(out, json!({"session_id":manifest["session_id"],"kind":kind,"note":note}))
+    append(
+        out,
+        json!({"session_id":manifest["session_id"],"kind":kind,"note":note}),
+    )
 }
 
 /// Append an explicit wait checkpoint command. The recorder reads the
