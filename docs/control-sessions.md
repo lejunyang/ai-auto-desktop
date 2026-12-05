@@ -41,7 +41,7 @@ AT-SPI 中心点命中校验无法确认落在新鲜目标子树时返回 `DRIVE
 
 ### X11 输入时序
 
-X11 的单击与打字都通过动作对象中的 `input_timing` 显式启用时序。
+X11 的单击、拖放与打字都通过动作对象中的 `input_timing` 显式启用时序。
 control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流使用同一个动作对象。
 选项只作用于这次动作，不受会话配置影响；省略时沿用原有派发和回包，不增加时序回执。
 其他后端在派发前拒绝显式时序选项。
@@ -49,6 +49,7 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 | 动作 | 时序选项 | CLI |
 | --- | --- | --- |
 | 单次、无修饰键的物理左键单击 | `speed` 默认 1、范围 0.5–2；`seed` 为可选的 32 位无符号整数 | `aad do click --human`，可加 `--speed`、`--seed` |
+| 同一 X11 窗口内、无修饰键的物理左键拖放 | 同上；不能与 `path` 同用，`hold_ms` 作为按下后、首个持按移动前的停留 | `aad do drag --human`，可加 `--speed`、`--seed` |
 | `type_text` 的 `keys` 或 `unicode` 模式 | `interval_ms` 为 1–2000 毫秒整数 | `aad do type-text --interval-ms 150` |
 
 ```json
@@ -56,13 +57,17 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 ```
 
 ```json
+{"type":"drag","to":{…},"input_timing":{"speed":1.5,"seed":42}}
+```
+
+```json
 {"type":"type_text","mode":"keys","text":"Hello","input_timing":{"interval_ms":150}}
 ```
 
-两种动作共用回执字段 `input_timing` 与 `input_progress`。前者记录计划和时序测量，
+这些动作共用回执字段 `input_timing` 与 `input_progress`。前者记录计划和时序测量，
 后者记录实际派发进度及释放状态。保存的步骤只有应用选择器、locator 和动作参数；
 每次回放都先重新观察和定位，不保存会话引用或运行回执。
-单击回放按实时指针和新几何重算轨迹。
+单击回放按实时指针和新几何重算轨迹；拖放回放分别重新观察源和目标两端，再按实时指针和两端几何重算。
 
 | 入口 | 回执位置 |
 | --- | --- |
@@ -72,6 +77,8 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 | 动作失败 | `error.details.input_timing` 与 `error.details.input_progress`；有时序信息的失败步骤也保留回执 |
 
 单击的 `input_timing` 给出规划器版本、种子、速度、移动数及计划的移动、停稳和持按时长。
+拖放的 `input_timing` 另给出 `approach_ms`、`carry_ms`、`release_settle_ms`、`approach_moves`、
+`carry_moves` 和是否包含过冲；`input_progress` 沿用指针事件字段。
 打字的 `input_timing` 给出 `schedule: fixed_interval_v1`、`interval_ms`、`strokes`、
 `planned_ms`、`actual_ms` 和 `late_strokes`。`actual_ms` 测量首次至最后一次发出焦点校验确认的耗时；
 首笔前被拒绝时为 `null`。应用实收时间另由应用记录。
@@ -83,6 +90,16 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 helper 须公布 `timed-click-v1`、窗口几何证明和合作取消能力。
 按下和释放前的只读复核耗时分别记录在 `input_progress.press_check_ms` 与
 `input_progress.release_check_ms`；释放前复核计入应用实收的持按时长。
+
+拟人拖放要求源和目标分别来自同一次新鲜观察、落在同一个已证明的 X11 客户窗口内，
+指针也从该客户窗口内出发；`fraction` 和 `to_fraction` 缺省取元素中心。
+规划分两段：先不按键移到源，停稳后按下，再沿持按曲线加速、减速并回正到目标，停稳后抬起。
+曲线按客户区规划，避免弯进标题栏或边框。按下前复核两端身份、几何、可用性和命中；
+按下后途中每个点按 X11 实际命中判定，真实遮挡继续拒绝；抬起前只复核目标。
+显式 `hold_ms` 不随 `speed` 缩放。跨资源、两个顶层窗口、右中键或带修饰键的组合在任何输入前拒绝。
+helper 须公布 `timed-drag-v1`，同时具备 `timed-click-v1` 的指针起点查询、窗口几何证明和合作取消。
+同进程的普通浮层、他进程窗口、伪 DND 类型、旧窗口重映射、查询失败或几何变化都会停发；
+已按下时原地释放并报 `effect: unknown`，不自动重放。
 
 固定间隔打字的每字按下和抬起仍是同一笔原子派发。第一笔不等待；
 后续每笔在计划时刻到达后重新验证焦点控件。某笔明显迟到时，余下计划相应顺延，
@@ -101,7 +118,7 @@ helper 支持 `text-confirmation-ack-v1` 时，最低预算取两种估算中较
 首笔前预算不足时返回 `DRIVER.TIMEOUT`，不发按键。
 应用超出分配到的回执时限时停止后续派发，已收到的文字可能保留。
 
-两种动作中止后都应查看 `input_progress`：单击查看移动数、是否尝试按下和按钮释放状态，
+这些动作中止后都应查看 `input_progress`：单击和拖放查看移动数、是否尝试按下和按钮释放状态，
 打字查看 `delivered`、`total` 和 `released`。发生过派发而效果未能确认时返回 `effect: unknown`。
 已写入的文字不会撤销；先重新观察及核对应用状态，再决定后续操作。
 持久化运行沿用写动作拒绝策略；只有调用者显式设置 `fallback_in_memory: true` 时才回退到内存回放。

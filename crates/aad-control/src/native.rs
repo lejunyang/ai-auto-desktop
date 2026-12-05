@@ -362,6 +362,15 @@ impl Backend for NativeBackend {
         Err(crate::input_timing_unsupported())
     }
 
+    fn check_drag_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.flavor, Flavor::Linux) && !aad_linux::wayland_portal::is_wayland_session()
+        {
+            return Ok(());
+        }
+        Err(crate::drag_timing_unsupported())
+    }
+
     fn check_action_support(
         &self,
         snapshot: &Value,
@@ -375,6 +384,13 @@ impl Backend for NativeBackend {
                 return aad_linux::atspi::check_x11_timed_click_support(helper);
             }
             return Err(crate::click_timing_unsupported());
+        }
+        if action.has_drag_timing() {
+            #[cfg(target_os = "linux")]
+            if matches!(self.flavor, Flavor::Linux) {
+                return aad_linux::atspi::check_x11_timed_drag_support(helper);
+            }
+            return Err(crate::drag_timing_unsupported());
         }
         if !matches!(self.flavor, Flavor::Linux) {
             return Ok(());
@@ -500,6 +516,7 @@ impl Backend for NativeBackend {
             modifiers,
             hold_ms,
             path,
+            input_timing: _,
         } = action
         else {
             return Err(error("CONTROL.INVALID_REQUEST", "expected a drag action"));
@@ -845,6 +862,7 @@ impl Backend for NativeBackend {
                 modifiers,
                 hold_ms,
                 path,
+                input_timing,
             } => {
                 set("to", target_of(&json!(to.node_id)));
                 if portable {
@@ -863,6 +881,7 @@ impl Backend for NativeBackend {
                 set("fraction", fraction(from_at));
                 set("to_fraction", fraction(to_fraction));
                 set("hold_ms", json!(hold_ms));
+                set("input_timing", json!(input_timing));
                 if !path.is_empty() {
                     let anchors = path
                         .iter()
@@ -888,7 +907,8 @@ impl Backend for NativeBackend {
             _ => {}
         }
         let mut result = self.invoke_controlled(native, args, context)?;
-        if action.has_click_timing() || action.input_timing().is_some() {
+        if action.has_click_timing() || action.has_drag_timing() || action.input_timing().is_some()
+        {
             return Ok(result["backend_result"].take());
         }
         Ok(result)

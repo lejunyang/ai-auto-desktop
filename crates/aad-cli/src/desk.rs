@@ -261,6 +261,15 @@ pub struct DragArgs {
     /// Vertical release position inside the destination (with --to-fx).
     #[arg(long, requires = "to_fx")]
     to_fy: Option<f64>,
+    /// Use a human-like physical drag on an observed X11 window.
+    #[arg(long)]
+    human: bool,
+    /// Human drag speed from 0.5 to 2 (default 1).
+    #[arg(long, requires = "human")]
+    speed: Option<f64>,
+    /// Reproduce the human drag plan for the same start and endpoint geometry.
+    #[arg(long, requires = "human")]
+    seed: Option<u32>,
 }
 
 #[derive(Subcommand)]
@@ -785,6 +794,16 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
             None,
         ),
         DoCommand::Drag(args) => {
+            if args
+                .speed
+                .is_some_and(|speed| !(0.5..=2.0).contains(&speed))
+            {
+                return Err(usage("speed must be in 0.5..2"));
+            }
+            let timing = args.human.then_some(aad_control::ClickTiming {
+                seed: args.seed,
+                speed: args.speed,
+            });
             let to = if let Some(raw) = &args.to_locator {
                 serde_json::from_str::<Value>(raw)
                     .map_err(|error| usage(format!("--to-locator is not valid JSON: {error}")))?
@@ -811,7 +830,7 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
             };
             (
                 &args.pick,
-                json!({"type": "drag", "button": args.button, "fraction": args.at.fraction(), "to_fraction": to_fraction}),
+                json!({"type": "drag", "button": args.button, "fraction": args.at.fraction(), "to_fraction": to_fraction, "input_timing": timing}),
                 Some(to),
             )
         }
@@ -1074,6 +1093,54 @@ mod tests {
         assert!(parse(&["invoke", "Fixture", "--name", "OK", "--human"]).is_err());
         let bad = parse(&[
             "click", "Fixture", "--name", "OK", "--human", "--speed", "NaN",
+        ])
+        .unwrap();
+        assert!(plan(&bad).is_err());
+    }
+
+    #[test]
+    fn timed_drag_flags_are_explicit_and_action_local() {
+        let command = parse(&[
+            "drag",
+            "Fixture",
+            "--name",
+            "Row",
+            "--to-name",
+            "Slot",
+            "--human",
+            "--seed",
+            "3",
+            "--speed",
+            "1.5",
+        ])
+        .unwrap();
+        assert_eq!(
+            plan(&command).unwrap().1["input_timing"],
+            json!({"seed":3,"speed":1.5})
+        );
+        let ordinary = parse(&["drag", "Fixture", "--name", "Row", "--to-name", "Slot"]).unwrap();
+        assert!(plan(&ordinary).unwrap().1.get("input_timing").is_none());
+        assert!(parse(&[
+            "drag",
+            "Fixture",
+            "--name",
+            "Row",
+            "--to-name",
+            "Slot",
+            "--seed",
+            "3",
+        ])
+        .is_err());
+        let bad = parse(&[
+            "drag",
+            "Fixture",
+            "--name",
+            "Row",
+            "--to-name",
+            "Slot",
+            "--human",
+            "--speed",
+            "NaN",
         ])
         .unwrap();
         assert!(plan(&bad).is_err());

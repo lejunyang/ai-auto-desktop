@@ -1053,6 +1053,7 @@ fn closed_shadow_hosts_are_observed_visual_surfaces_with_trusted_pointer_input()
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: Vec::new(),
             hold_ms: None,
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -1375,6 +1376,7 @@ fn fractions_stay_relative_to_the_full_element_when_the_viewport_clips_it() {
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: Vec::new(),
             hold_ms: None,
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -1470,6 +1472,7 @@ fn bounded_holds_have_real_durations_and_release_on_focus_occlusion_and_cancel()
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: Vec::new(),
             hold_ms: Some(180),
+            input_timing: None,
         },
     );
     assert!(result.error.is_none(), "{result:?}");
@@ -1582,6 +1585,7 @@ fn drag_to(session: &Session, main: &str, from: &str, (role, to): (&str, &str)) 
             button: None,
             fraction: None,
             to_fraction: Some(Fraction { fx: 0.5, fy: 0.8 }),
+            input_timing: None,
         },
     )
 }
@@ -1601,6 +1605,7 @@ fn surface_path(target: &Target, points: &[(f64, f64)], hold_ms: Option<u64>) ->
                 fraction: Fraction { fx, fy },
             })
             .collect(),
+        input_timing: None,
     }
 }
 
@@ -1969,6 +1974,7 @@ fn canvas_surfaces_take_trusted_clicks_wheels_and_drags_inside_the_same_element(
             button: None,
             fraction: Some(Fraction { fx: 0.2, fy: 0.5 }),
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -2219,6 +2225,7 @@ fn pointer_modifiers_reach_click_drag_and_drop_without_keyboard_state() {
             fraction: Some(Fraction { fx: 0.2, fy: 0.5 }),
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: vec![PointerModifier::Ctrl, PointerModifier::Shift],
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -2248,6 +2255,7 @@ fn pointer_modifiers_reach_click_drag_and_drop_without_keyboard_state() {
             fraction: None,
             to_fraction: None,
             modifiers: vec![PointerModifier::Alt, PointerModifier::Ctrl],
+            input_timing: None,
         },
     );
     assert!(dropped.error.is_none(), "{dropped:?}");
@@ -2315,6 +2323,7 @@ fn drags_move_pointer_sortables_and_html5_draggables() {
             button: None,
             fraction: None,
             to_fraction: None,
+            input_timing: None,
         },
     );
     assert!(dropped.error.is_none(), "{dropped:?}");

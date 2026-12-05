@@ -178,6 +178,14 @@ fn action_schema() -> Value {
             "to_fraction": fraction_schema("Where inside the destination element to release"),
             "modifiers": pointer_modifiers_schema(),
             "hold_ms": hold_schema("Wait at the source with the button held, before the first drag movement, in milliseconds."),
+            "input_timing": {
+                "type":"object", "additionalProperties":false,
+                "description":"Enable a human-like physical drag on an observed X11 window: the pointer glides to the source, presses, follows a generated curve while held and releases on the destination. Both endpoints must be observed in one window. Omit to use the default dispatch.",
+                "properties":{
+                    "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
+                    "seed":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Reproduce the timing plan for the same start, geometry and planner version. If omitted, the reply reports the generated seed."}
+                }
+            },
             "path": {
                 "type":"array", "maxItems":32,
                 "description":"Intermediate anchors to visit in order while holding the button. Every anchor and both endpoints must be the same observed surface, with explicit source and destination fractions. Only immediate actions; saved workflows do not accept these session-bound anchors. Unsupported providers refuse before input.",

@@ -209,6 +209,7 @@ fn in_flight_file_grants_stop_keys_clicks_paths_typing_and_ancestor_input() {
                 modifiers: Vec::new(),
                 hold_ms: None,
                 path: Vec::new(),
+                input_timing: None,
             },
             "path" => surface_path(&target, &[(0.1, 0.9), (0.9, 0.9)], None),
             "type_keys" | "type_unicode" => Action::TypeText {
