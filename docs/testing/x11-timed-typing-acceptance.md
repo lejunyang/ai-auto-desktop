@@ -48,6 +48,36 @@ target/debug/aad --version
 `describe` 的 `features` 必须同时含 `timed-typing-v1` 与 `timed-typing-correction-v1`；
 缺失时拟人分支在派发前返回 `DRIVER.ACTION_UNSUPPORTED`，不会降级成固定间隔。
 
+### 本轮离线核对（真机前）
+
+在 `feat/x11-timed-typing@7b7e1b1` 上构建并核对；重建后哈希会变，以实际构建为准：
+
+| 产物 | sha256 |
+| --- | --- |
+| `plugins/linux_atspi/.build/x11_xtest_helper` | `e28509eb3a82a9d9e974099ad45f018cd18c00a0ec1e2ccc48657d4de0aaedff` |
+| `target/debug/aad` | `dab1728d28bde9c277a9951623ec83a3968a9202967cf0218f87d5254e6fd3ae` |
+
+- `aad --version` → `aad 0.0.10`
+- `x11_xtest_helper describe` 的 `features` 含 `timed-typing-v1`、`timed-typing-correction-v1`
+- `aad do type-text --help` 列出 `--mode`、`--interval-ms`、`--human`、`--speed`、`--seed`、`--typo-correction`
+
+公开入口契约测试（离线，全部通过）：
+
+| crate | 过滤 | 结果 |
+| --- | --- | --- |
+| aad-cli | `type_text_interval_is_an_explicit_bounded_action_option` | 1 passed |
+| aad-control | `fixed_type_interval_is_opt_in_and_rejected_before_an_unsupported_provider_dispatches` | 1 passed |
+| aad-control | `ordinary_text_and_key_actions_cannot_bypass_the_secret_grant` | 1 passed |
+| aad-linux | `explicit_keys_typing_selects_its_backend_and_refuses_invalid_modes_before_capture` | 1 passed |
+| aad-mcp | `type_interval_contract_matches_immediate_and_saved_action_schemas` | 1 passed |
+| aad-mcp | `nested_selectors_cannot_smuggle_in_a_coordinate` | 1 passed |
+| aad-mcp | `coordinate_guard_reaches_deep_schema_branches` | 1 passed |
+
+全量：`cargo test --locked -p aad-cli -p aad-control -p aad-linux -p aad-mcp -p aad-platform`
+→ 547 passed / 0 failed / 42 ignored。一次高负载（load average ≈26，64 核）并行运行时，
+`aad-control` 的 `admission_tests::close_*` 两项因 2 s 忙等截止超时失败；单独运行与随后同一命令重跑均全通过，
+属既有测试在重负载下的调度敏感，与本次改动无关。
+
 ## 显示会话交接
 
 - 共享锁：`/tmp/aad-study-gui.lock`。**锁空闲不代表交接**，必须收到上级明确“滚轮验收结束、显示释放”的通知。
