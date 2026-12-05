@@ -566,6 +566,41 @@ fn session_within_capture_passes_when_a_second_leaf_appears() {
 }
 
 #[test]
+fn a_new_observation_does_not_inherit_a_retained_container_filter() {
+    let (session, observation, _) = panel_session(None, false, 1);
+    let call = |op| session.execute(&Request::new(Some(session.id().into()), op));
+    let find = |observation_id: &str, within: Option<Value>| {
+        call(Operation::Find {
+            observation_id: observation_id.into(),
+            locator: Box::new(Locator {
+                role: Some("push_button".into()),
+                name: Some("详情".into()),
+                within,
+                ..Default::default()
+            }),
+            expect: Expect::One,
+        })
+    };
+    // The first find records the container on the matched node.
+    let found = find(
+        observation["observation_id"].as_str().unwrap(),
+        Some(json!({"name": "库存面板"})),
+    );
+    assert!(found.error.is_none(), "{found:?}");
+
+    // A fresh observation starts clean, so the bare leaf is ambiguous again.
+    let fresh = call(Operation::Observe {
+        resource_id: observation["resource_id"].as_str().unwrap().into(),
+        max_nodes: 10,
+        view: Default::default(),
+    })
+    .data
+    .unwrap();
+    let bare = find(fresh["observation_id"].as_str().unwrap(), None);
+    assert_eq!(bare.error.unwrap()["code"], "DRIVER.AMBIGUOUS");
+}
+
+#[test]
 fn session_wait_reobserves_native_ambiguity_until_unique_or_absent() {
     for (count, condition) in [(1, "appears"), (0, "disappears")] {
         let tree = Arc::new(Tree {
