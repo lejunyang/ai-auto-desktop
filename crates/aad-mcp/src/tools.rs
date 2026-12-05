@@ -2219,12 +2219,17 @@ pub(crate) mod tests {
                         "app": {"provider":"desktop.linux_atspi", "title":"click fixture"},
                         "locator": {"role":"push_button", "name":"Target"},
                         "action": {"type":"click", "input_timing":{"seed":42,"speed":1.5}}
+                    },
+                    {
+                        "app":{"provider":"desktop.linux_atspi","title":"wheel fixture"},
+                        "locator":{"role":"scroll_pane","name":"Target list"},
+                        "action":{"type":"scroll","direction":"right","notches":5,"fraction":{"fx":0.25,"fy":0.75},"input_timing":{"seed":42,"speed":2.0}}
                     }
                 ]
             }),
         )
         .expect("save structured actions");
-        assert_eq!(saved["executed_steps"], 4);
+        assert_eq!(saved["executed_steps"], 5);
         assert!(saved["recording_path"].is_string());
 
         let stored: Value = serde_json::from_str(
@@ -2250,14 +2255,14 @@ pub(crate) mod tests {
             aad_control::steps::steps_of(&recording)
                 .expect("steps")
                 .len(),
-            4
+            5
         );
 
         let described =
             call_without_driver("describe_workflow", &json!({"name": "structured_actions"}))
                 .expect("describe structured actions");
         let actions = described["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 4);
+        assert_eq!(actions.len(), 5);
         assert_eq!(actions[0]["action"], "key");
         assert_eq!(actions[0]["app"]["process"], "fixture.exe");
         assert_eq!(actions[0]["parameters"]["keys"], json!(["ctrl", "a"]));
@@ -2269,6 +2274,16 @@ pub(crate) mod tests {
             actions[3]["parameters"]["input_timing"],
             json!({"seed":42,"speed":1.5})
         );
+        assert_eq!(
+            actions[4]["parameters"]["input_timing"],
+            json!({"seed":42,"speed":2.0})
+        );
+        assert_eq!(
+            actions[4]["parameters"]["fraction"],
+            json!({"fx":0.25,"fy":0.75})
+        );
+        assert_eq!(actions[4]["parameters"]["direction"], "right");
+        assert_eq!(actions[4]["parameters"]["notches"], 5);
     }
 
     #[test]

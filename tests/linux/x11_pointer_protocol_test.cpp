@@ -65,8 +65,64 @@ int main() {
             }
         }
         RequirePointer(clicked, "click was not independently observed by target");
+
+        // Exercise the actual scroll finish path, with independent X event
+        // readback. EOF after the first detent models interrupted validation.
+        const WindowBinding binding{target, {20, 20, 200, 200}};
+        for (unsigned button = 4; button <= 7; ++button) {
+            for (unsigned acknowledgements : {4U, 2U, 0U}) {
+                int input[2];
+                RequirePointer(pipe(input) == 0, "scroll ACK pipe failed");
+                std::string acks;
+                for (unsigned index = 0; index < acknowledgements; ++index)
+                    acks += "ack scroll-release-test " + std::to_string(index) + "\n";
+                RequirePointer(write(input[1], acks.data(), acks.size()) == static_cast<ssize_t>(acks.size()),
+                               "scroll ACK write failed");
+                close(input[1]);
+                const int saved_input = dup(STDIN_FILENO);
+                RequirePointer(saved_input >= 0 && dup2(input[0], STDIN_FILENO) >= 0, "scroll stdin swap failed");
+                close(input[0]);
+                Display *scroll_display = XOpenDisplay(nullptr);
+                RequirePointer(scroll_display != nullptr, "scroll display unavailable");
+                const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                const TimedScrollPlan plan{30, 30, button, 3, {13, 13}};
+                std::ostringstream output;
+                auto *saved_output = std::cout.rdbuf(output.rdbuf());
+                const int code = RunTimedScroll(scroll_display, pid, pid_atom, binding,
+                    now + 1000000000LL, "scroll-release-test", plan);
+                std::cout.rdbuf(saved_output);
+                RequirePointer(dup2(saved_input, STDIN_FILENO) >= 0, "scroll stdin restore failed");
+                close(saved_input);
+                const unsigned delivered = acknowledgements == 4 ? 3 : acknowledgements == 2 ? 1 : 0;
+                RequirePointer(code == (acknowledgements == 4 ? 0 : delivered ? kExitUnknownEffect : kExitTargetMismatch),
+                               "scroll completion/interruption effect changed");
+                const auto reply = output.str();
+                RequirePointer(reply.find("\"delivered\":" + std::to_string(delivered) + ",\"total\":3") != std::string::npos,
+                               "scroll receipt lost completed detents");
+                RequirePointer(reply.find(button > 5 ? "\"released\":false" : "\"released\":true") != std::string::npos,
+                               "scroll release confidence does not match button mask support");
+                unsigned presses = 0, releases = 0;
+                XSync(display, False);
+                while (XPending(display)) {
+                    XEvent event{};
+                    XNextEvent(display, &event);
+                    if (event.type == ButtonPress || event.type == ButtonRelease) {
+                        RequirePointer(event.xbutton.window == target && event.xbutton.button == button,
+                                       "scroll reached the wrong target or direction");
+                        presses += event.type == ButtonPress;
+                        releases += event.type == ButtonRelease;
+                    }
+                }
+                RequirePointer(presses == delivered && releases == delivered,
+                               "scroll release receipt differs from independently received events");
+                std::cout << "PASS: wheel button " << button << ", delivered " << delivered
+                          << ", received presses/releases " << presses << '/' << releases << '\n'
+                          << reply;
+            }
+        }
         XCloseDisplay(display);
-        std::cout << "PASS: independent pointer focus, real click readback, target PID guard, keyboard focus guard\n";
+        std::cout << "PASS: independent pointer focus, real click readback, target PID guard, keyboard focus guard; 12 scroll release cases\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "FAIL: " << error.what() << '\n';

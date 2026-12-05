@@ -41,7 +41,7 @@ impl Backend for Fixture {
     }
     fn act(&self, _: &Value, _: &Value, action: &Action, context: &Context) -> Result<Value> {
         context.commit()?;
-        if action.has_click_timing() || action.input_timing().is_some() {
+        if action.has_input_timing() {
             if self.fail {
                 return Err(aad_control::error("DRIVER.UNKNOWN_EFFECT", "interrupted")
                     .with_effect("unknown")
