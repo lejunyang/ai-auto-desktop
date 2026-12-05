@@ -62,6 +62,9 @@ pub(super) struct AnchoredKeyboard<'a> {
     pub minimum_events: u64,
     pub timing: Option<&'a mut anchored_helper::FixedInterval>,
     pub timed: Option<&'a mut anchored_helper::TimedTyping>,
+    pub validate: Option<
+        &'a dyn Fn(usize, Instant) -> Result<anchored_helper::KeyboardDecision, AutomationError>,
+    >,
 }
 
 const ANCHOR_POLL: Duration = Duration::from_millis(1);
@@ -151,6 +154,7 @@ impl LinuxBackend {
             minimum_events,
             timing,
             timed,
+            validate: extra_proof,
         } = request;
         let deadline = if let Some(timing) = &timing {
             timing.preflight(Instant::now())?;
@@ -170,6 +174,10 @@ impl LinuxBackend {
         ]);
         let validate =
             |proof_deadline| self.verify_keyboard_anchor(target, process_id, proof_deadline);
+        let validate_text = |index, proof_deadline| {
+            validate(proof_deadline)?;
+            extra_proof.unwrap()(index, proof_deadline)
+        };
         // Clipboard handoff is allowed to finish on its own two-second
         // deadline, even if the request was cancelled or timed out.
         let cleanup_grace = if timing.is_some() || timed.is_some() {
@@ -190,7 +198,11 @@ impl LinuxBackend {
             cleanup_grace,
             deadline,
             token: self.cancellation.as_ref(),
-            validation: anchored_helper::Validation::Inline(&validate),
+            validation: if extra_proof.is_some() {
+                anchored_helper::Validation::Keyboard(&validate_text)
+            } else {
+                anchored_helper::Validation::Inline(&validate)
+            },
             timing,
             timed,
         })
@@ -249,6 +261,14 @@ impl LinuxBackend {
         };
         // The bus connection's method timeout may be longer than the time
         // left for this request. Keep both deadline and cancellation bounded.
+        self.bounded_keyboard_read(deadline, proof)
+    }
+
+    pub(super) fn bounded_keyboard_read<T>(
+        &self,
+        deadline: Instant,
+        proof: impl std::future::Future<Output = Result<T, AutomationError>>,
+    ) -> Result<T, AutomationError> {
         let interrupted = async {
             loop {
                 self.check_cancelled(false)?;

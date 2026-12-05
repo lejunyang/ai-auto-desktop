@@ -2,7 +2,7 @@ use super::*;
 use aad_platform::input_timing::TypingPlan;
 
 pub(in crate::atspi::linux) struct TimedTyping {
-    pub plan: TypingPlan,
+    pub plan: Arc<TypingPlan>,
     speed: f64,
     pub requested: bool,
     deadline: Instant,
@@ -12,6 +12,7 @@ pub(in crate::atspi::linux) struct TimedTyping {
     delivered: u64,
     released: Value,
     phase: &'static str,
+    reason: Option<&'static str>,
 }
 
 impl TimedTyping {
@@ -22,7 +23,7 @@ impl TimedTyping {
         deadline: Instant,
     ) -> Self {
         Self {
-            plan,
+            plan: Arc::new(plan),
             speed,
             requested,
             deadline,
@@ -32,6 +33,7 @@ impl TimedTyping {
             delivered: 0,
             released: json!(true),
             phase: "planning",
+            reason: None,
         }
     }
 
@@ -56,13 +58,26 @@ impl TimedTyping {
             required += gap.max(previous) + proof + ACK_HANDOFF_RESERVE;
         }
         if self.plan.typo_index.is_some() {
-            required += Duration::from_millis(300);
+            required += Duration::from_millis(150).saturating_sub(proof) * 2;
         }
         required
     }
 
     pub(in crate::atspi::linux) fn dispatch_deadline(&self) -> Instant {
         self.deadline - RELEASE_RESERVE
+    }
+
+    pub(in crate::atspi::linux) fn proof_deadline(&self, index: usize, now: Instant) -> Instant {
+        use aad_platform::input_timing::StrokeRole;
+        now + if (self.requested && index == 0)
+            || matches!(
+                self.plan.strokes[index].role,
+                StrokeRole::Typo | StrokeRole::Backspace
+            ) {
+            Duration::from_millis(150)
+        } else {
+            self.proof_timeout
+        }
     }
 
     pub(in crate::atspi::linux) fn preflight(&self, now: Instant) -> Result<(), AutomationError> {
@@ -135,8 +150,16 @@ impl TimedTyping {
                 ) + self.proof_timeout
                     + ACK_HANDOFF_RESERVE;
         }
-        if self.plan.typo_index.is_some_and(|typo| index <= typo + 1) {
-            required += Duration::from_millis(300);
+        if let Some(typo) = self.plan.typo_index {
+            let future_proofs = if index < typo {
+                2
+            } else if index == typo {
+                1
+            } else {
+                0
+            };
+            required +=
+                Duration::from_millis(150).saturating_sub(self.proof_timeout) * future_proofs;
         }
         let remaining = self.deadline.saturating_duration_since(now);
         if required > remaining {
@@ -179,6 +202,7 @@ impl TimedTyping {
                     return Err(protocol("unexpected timed typing measurement sequence"));
                 }
                 self.measured.push((down, up));
+                self.delivered = self.delivered.max(index as u64 + 1);
             }
             _ => {}
         }
@@ -190,10 +214,35 @@ impl TimedTyping {
             self.released = json!(true);
         }
         if let Some(delivered) = progress["delivered"].as_u64() {
-            self.delivered = delivered;
+            self.delivered = self.delivered.max(delivered);
+            if delivered > 0 && self.phase == "planning" {
+                self.phase = "dispatch";
+            }
         }
         if complete {
             self.phase = "complete";
+        }
+    }
+
+    pub(in crate::atspi::linux) fn failed(&mut self, error: &AutomationError) {
+        let helper = error.details.get("helper_code").and_then(Value::as_str);
+        self.reason = Some(
+            if helper == Some("caret_proof_failed")
+                || error.code == "DRIVER.CORRECTION_PROOF_FAILED"
+            {
+                "caret_proof_failed"
+            } else if error.code == "DRIVER.CANCELLED" {
+                "cancelled"
+            } else if error.code == "DRIVER.TIMEOUT" {
+                "deadline_exceeded"
+            } else if error.code == "DRIVER.INVALID_REQUEST" {
+                "proof_unavailable"
+            } else {
+                "stopped"
+            },
+        );
+        if helper == Some("keyboard_restore_failed") {
+            self.phase = "cleanup";
         }
     }
 
@@ -202,7 +251,8 @@ impl TimedTyping {
         progress: &Value,
     ) -> Result<(), AutomationError> {
         self.progress(progress, false);
-        if self.delivered != self.plan.strokes.len() as u64
+        if progress["delivered"].as_u64() != Some(self.plan.strokes.len() as u64)
+            || self.delivered != self.plan.strokes.len() as u64
             || self.measured.len() != self.plan.strokes.len()
             || self.released != true
         {
@@ -223,10 +273,24 @@ impl TimedTyping {
                 .zip(values.iter().max())
                 .map(|(min, max)| json!({"min":min,"max":max}))
         };
+        let applied = self
+            .plan
+            .typo_index
+            .is_some_and(|index| self.measured.len() > index + 2);
+        let reason = if !self.requested {
+            "disabled"
+        } else if self.plan.typo_index.is_none() {
+            "not_planned"
+        } else if applied {
+            "corrected"
+        } else {
+            self.reason.unwrap_or("not_applied")
+        };
         json!({
             "schedule":"timed_typing_v1", "planner_version":self.plan.version,
             "seed":self.plan.seed, "speed":self.speed,
-            "typo_correction":{"requested":self.requested,"planned":self.plan.typo_index.is_some(),"applied":false,"reason":"not_planned"},
+            "typo_correction":{"requested":self.requested,"planned":self.plan.typo_index.is_some(),"applied":applied,"reason":reason,
+                "correction_pending":self.plan.typo_index.is_some_and(|index|self.delivered > index as u64) && !applied},
             "strokes":self.plan.strokes.len(),"delivered":self.delivered,
             "planned_ms":self.plan.duration_ms,"actual_ms":self.measured.last().map(|(_,up)|up),
             "planned_hold_ms":bounds(self.plan.strokes.iter().map(|stroke| u64::from(stroke.hold_ms)).collect()),

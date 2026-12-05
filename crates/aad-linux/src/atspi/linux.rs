@@ -34,6 +34,7 @@ pub(super) mod kde_picker;
 mod table;
 mod timed_click;
 mod timed_typing;
+mod typing_proof;
 mod wayland_input;
 use focus_discovery::FocusDiscovery;
 pub use timed_click::check_x11_timed_click_support;
@@ -312,6 +313,7 @@ impl LinuxBackend {
                 minimum_events: 2,
                 timing: timing.as_mut(),
                 timed: None,
+                validate: None,
             })
             .map_err(|error| match &timing {
                 Some(timing) => error.with_detail("input_timing", timing.receipt()),
@@ -1172,7 +1174,11 @@ impl AtspiBackend for LinuxBackend {
         Ok(())
     }
 
-    fn check_timed_typing_support(&self, deadline: Instant) -> Result<(), AutomationError> {
+    fn check_timed_typing_support(
+        &self,
+        correction: bool,
+        deadline: Instant,
+    ) -> Result<(), AutomationError> {
         if crate::wayland_portal::is_wayland_session() {
             return Err(driver_error(
                 "DRIVER.ACTION_UNSUPPORTED",
@@ -1180,7 +1186,7 @@ impl AtspiBackend for LinuxBackend {
             ));
         }
         let support = self.probe_input(deadline)?;
-        require_x11_timed_typing_features(|feature| support.has(feature))
+        require_x11_timed_typing_features(correction, |feature| support.has(feature))
     }
 
     fn list_applications(
@@ -1832,6 +1838,7 @@ impl AtspiBackend for LinuxBackend {
             minimum_events: 2 * keys.len() as u64,
             timing: None,
             timed: None,
+            validate: None,
         })?;
         input["focus"] = focus;
         Ok(
@@ -1998,6 +2005,7 @@ impl AtspiBackend for LinuxBackend {
             minimum_events: 4,
             timing: None,
             timed: None,
+            validate: None,
         })?;
         if input["consumed"] != true {
             let mut error = driver_error(
@@ -2346,6 +2354,7 @@ pub fn require_x11_keyboard_features(
 
 /// Use the same helper capability check for native workflows and control.
 pub fn require_x11_timed_typing_features(
+    correction: bool,
     mut has_feature: impl FnMut(&str) -> bool,
 ) -> Result<(), AutomationError> {
     if !has_feature(TIMED_TYPING) {
@@ -2356,6 +2365,9 @@ pub fn require_x11_timed_typing_features(
         if !has_feature(feature) {
             return Err(missing_helper_feature(feature));
         }
+    }
+    if correction && !has_feature("timed-typing-correction-v1") {
+        return Err(missing_helper_feature("timed-typing-correction-v1"));
     }
     Ok(())
 }

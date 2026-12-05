@@ -379,7 +379,11 @@ pub trait AtspiBackend: Send + Sync {
             "layout-aware key typing is unavailable",
         ))
     }
-    fn check_timed_typing_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+    fn check_timed_typing_support(
+        &self,
+        _correction: bool,
+        _deadline: Instant,
+    ) -> Result<(), AutomationError> {
         Err(timed_typing_unavailable())
     }
     fn type_text_timed(&self, _request: TimedTextRequest<'_>) -> Result<Value, AutomationError> {
@@ -1513,7 +1517,16 @@ impl AtspiProvider {
                 .validate_text(type_keys, ordinary_text(args.get("text"))?)
                 .map_err(invalid)?;
             if matches!(timing, InputTiming::Timed { .. }) {
-                self.backend.check_timed_typing_support(deadline)?;
+                self.backend.check_timed_typing_support(
+                    matches!(
+                        timing,
+                        InputTiming::Timed {
+                            typo_correction: Some(true),
+                            ..
+                        }
+                    ),
+                    deadline,
+                )?;
             }
         }
         let path = if action == "drag" {

@@ -21,6 +21,14 @@ pub(super) enum Validation<'a> {
         validate: DragPathValidation,
     },
     Inline(&'a dyn Fn(Instant) -> Result<(), AutomationError>),
+    Keyboard(&'a dyn Fn(usize, Instant) -> Result<KeyboardDecision, AutomationError>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum KeyboardDecision {
+    Continue,
+    Go,
+    Stop,
 }
 
 pub(super) struct Request<'a> {
@@ -422,6 +430,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
     let mut validation_pending = false;
     let mut phase = StreamPhase::Dispatch;
     let mut proof_timeout = Duration::ZERO;
+    let mut decision = KeyboardDecision::Continue;
     let result = (|| loop {
         check_wait(deadline, token)?;
         let stdin = child.stdin.as_mut().expect("piped stdin");
@@ -504,6 +513,15 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                     validate(proof_deadline)?;
                     ready = true;
                 }
+                Validation::Keyboard(validate) => {
+                    let proof_deadline = timed
+                        .as_ref()
+                        .unwrap()
+                        .proof_deadline(next, Instant::now())
+                        .min(deadline);
+                    decision = validate(next, proof_deadline)?;
+                    ready = true;
+                }
                 Validation::Worker { validate, .. } => {
                     let (tx, rx) = mpsc::sync_channel(1);
                     let validate = validate.clone();
@@ -545,6 +563,11 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             if let Some(timed) = &timed {
                 timed.before_ack(next, now)?;
             }
+            match decision {
+                KeyboardDecision::Continue => {}
+                KeyboardDecision::Go => ack.push_str(" g"),
+                KeyboardDecision::Stop => ack.push_str(" x"),
+            }
             if let Some(timing) = timing.as_deref_mut().filter(|_| next == 0) {
                 // Startup, keyboard mapping and the first element proof
                 // have already used part of the action's budget.
@@ -583,10 +606,11 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             stderr: diagnostics,
         }),
         Err(error) => {
-            let refused = matches!(
-                error.code.as_str(),
-                "DRIVER.FOCUS_LOST" | "DRIVER.STALE_SNAPSHOT"
-            ) && matches!(validation, Validation::Inline(_));
+            let refused =
+                matches!(
+                    error.code.as_str(),
+                    "DRIVER.FOCUS_LOST" | "DRIVER.STALE_SNAPSHOT"
+                ) && matches!(validation, Validation::Inline(_) | Validation::Keyboard(_));
             if refused {
                 // Let the helper observe EOF and report its native window
                 // check and cleanup before falling back to cancellation.
@@ -606,7 +630,9 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                 for value in frames
                     .split(|byte| *byte == b'\n')
                     .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                    .filter(|value| value["event"] == "stroke")
+                    .filter(|value| {
+                        matches!(value["event"].as_str(), Some("stroke" | "dispatch_started"))
+                    })
                 {
                     if let Err(error) = timed.observe(&value) {
                         return Err(with_helper_receipt(
@@ -618,7 +644,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                     }
                 }
             }
-            let error = if matches!(validation, Validation::Inline(_)) {
+            let error = if matches!(validation, Validation::Inline(_) | Validation::Keyboard(_)) {
                 if let Some(code) = helper_error_code(&output) {
                     error.with_detail("helper_code", json!(code))
                 } else {
@@ -699,17 +725,18 @@ printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
     #[test]
     fn timed_typing_receipts_read_normal_and_cleanup_stroke_frames() {
         use aad_platform::input_timing::{plan_typing, TypingRequest};
-        for cancel in [false, true] {
+        for (cancel, report_progress) in [(false, true), (true, true), (true, false)] {
             let progress = r#"{"event":"input_progress","unit":"codepoint","delivered":1,"total":1,"proven_window":42,"released":true}"#;
             let stroke = r#"{"event":"stroke","index":0,"down_ms":0,"up_ms":100}"#;
+            let cleanup_progress = if report_progress { progress } else { "" };
             let script = Script::new(&format!(
                 r#"
-trap 'printf "%s\n" '\''{stroke}'\'' '\''{progress}'\''; exit 0' TERM
+trap 'printf "%s\n" '\''{{"event":"dispatch_started"}}'\'' '\''{stroke}'\'' '\''{cleanup_progress}'\''; exit 0' TERM
 printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
 IFS= read -r ack || exit 1
 [ "$ack" = "ack {NONCE} 0 250" ] || exit 2
-printf '{{"event":"dispatch_started"}}\n'
 if [ "{cancel}" = "true" ]; then sleep 10; else
+printf '{{"event":"dispatch_started"}}\n'
 printf '%s\n' '{stroke}' '{progress}'
 printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
 fi
@@ -754,7 +781,10 @@ fi
             if cancel {
                 let error = result.err().unwrap();
                 assert_eq!(error.code, "DRIVER.CANCELLED");
-                timing.progress(&error.details["input_progress"], false);
+                timing.progress(
+                    error.details.get("input_progress").unwrap_or(&Value::Null),
+                    false,
+                );
                 assert_eq!(timing.receipt()["phase"], "dispatch");
             } else {
                 let output = result.unwrap();
@@ -764,8 +794,165 @@ fi
                     .unwrap();
             }
             assert_eq!(timing.receipt()["measured_hold_ms"]["max"], 100);
-            assert_eq!(timing.receipt()["held_released"], true);
+            assert_eq!(
+                timing.receipt()["held_released"],
+                if report_progress {
+                    json!(true)
+                } else {
+                    json!("unknown")
+                }
+            );
+            assert_eq!(timing.receipt()["delivered"], 1);
         }
+    }
+
+    #[test]
+    fn correction_stop_ack_preserves_typo_progress_without_dispatching_backspace() {
+        use aad_platform::input_timing::{plan_typing, StrokeRole, TypingRequest};
+        let plan = plan_typing(TypingRequest {
+            chars: &"AaLLoo!!, .? Zz".chars().collect::<Vec<_>>(),
+            seed: 18,
+            speed: 1.0,
+            typo: true,
+        })
+        .unwrap();
+        let typo = plan.typo_index.unwrap();
+        let count = plan.strokes.len();
+        let script = Script::new(&format!(
+            r#"
+for index in 0 1 2 3 4 5 6; do
+printf '{{"event":"validate_segment","token":"{NONCE}","index":%s}}\n' "$index"
+IFS= read -r ack || exit 1
+if [ "$index" = 0 ]; then [ "$ack" = "ack {NONCE} 0 250" ] || exit 2; printf '{{"event":"dispatch_started"}}\n'
+elif [ "$index" = {typo} ]; then [ "$ack" = "ack {NONCE} $index g" ] || exit 3
+elif [ "$index" = 6 ]; then
+[ "$ack" = "ack {NONCE} $index x" ] || exit 4
+printf '{{"event":"input_progress","unit":"codepoint","delivered":6,"total":{count},"proven_window":42,"released":true}}\n'
+printf '{{"ok":false,"code":"caret_proof_failed","dispatch_started":true}}\n'
+exit 70
+else [ "$ack" = "ack {NONCE} $index" ] || exit 5
+fi
+printf '{{"event":"stroke","index":%s,"down_ms":%s,"up_ms":%s}}\n' "$index" "$((index*200))" "$((index*200+100))"
+done
+"#
+        ));
+        let mut timing =
+            TimedTyping::new(plan, 1.0, true, Instant::now() + Duration::from_secs(30));
+        let proof_plan = timing.plan.clone();
+        let decision = |index: usize, _| {
+            Ok(match proof_plan.strokes[index].role {
+                StrokeRole::Typo => KeyboardDecision::Go,
+                StrokeRole::Backspace => KeyboardDecision::Stop,
+                _ => KeyboardDecision::Continue,
+            })
+        };
+        let output = run(Request {
+            path: &script.0,
+            args: &[],
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: count,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: timing.dispatch_deadline(),
+            token: None,
+            validation: Validation::Keyboard(&decision),
+            timing: None,
+            timed: Some(&mut timing),
+        })
+        .unwrap();
+        assert_eq!(output.status.code(), Some(70));
+        let error = parse_input_helper(output, "keyboard_dispatch", 2, 42).unwrap_err();
+        timing.progress(&error.details["input_progress"], false);
+        timing.failed(&error);
+        assert_eq!(timing.receipt()["delivered"], 6);
+        assert_eq!(timing.receipt()["held_released"], true);
+        assert_eq!(
+            timing.receipt()["typo_correction"]["correction_pending"],
+            true
+        );
+        assert_eq!(timing.receipt()["typo_correction"]["applied"], false);
+        assert_eq!(
+            timing.receipt()["typo_correction"]["reason"],
+            "caret_proof_failed"
+        );
+    }
+
+    #[test]
+    fn correction_go_ack_delivers_the_planned_sequence_and_receipt() {
+        use aad_platform::input_timing::{plan_typing, StrokeRole, TypingRequest};
+        let plan = plan_typing(TypingRequest {
+            chars: &"AaLLoo!!, .? Zz".chars().collect::<Vec<_>>(),
+            seed: 18,
+            speed: 1.0,
+            typo: true,
+        })
+        .unwrap();
+        let typo = plan.typo_index.unwrap();
+        let backspace = typo + 1;
+        let count = plan.strokes.len();
+        let indices = (0..count)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = Script::new(&format!(
+            r#"
+for index in {indices}; do
+printf '{{"event":"validate_segment","token":"{NONCE}","index":%s}}\n' "$index"
+IFS= read -r ack || exit 1
+expected="ack {NONCE} $index"
+if [ "$index" = 0 ]; then expected="$expected 250"; fi
+if [ "$index" = {typo} ] || [ "$index" = {backspace} ]; then expected="$expected g"; fi
+[ "$ack" = "$expected" ] || exit 2
+if [ "$index" = 0 ]; then printf '{{"event":"dispatch_started"}}\n'; fi
+printf '{{"event":"stroke","index":%s,"down_ms":%s,"up_ms":%s}}\n' "$index" "$((index*200))" "$((index*200+100))"
+done
+printf '{{"event":"input_progress","unit":"codepoint","delivered":{count},"total":{count},"proven_window":42,"released":true}}\n'
+printf '{{"ok":true,"dispatch_started":true,"events":34}}\n'
+"#
+        ));
+        let mut timing =
+            TimedTyping::new(plan, 1.0, true, Instant::now() + Duration::from_secs(30));
+        let proof_plan = timing.plan.clone();
+        let decision = |index: usize, _| {
+            Ok(
+                if matches!(
+                    proof_plan.strokes[index].role,
+                    StrokeRole::Typo | StrokeRole::Backspace
+                ) {
+                    KeyboardDecision::Go
+                } else {
+                    KeyboardDecision::Continue
+                },
+            )
+        };
+        let output = run(Request {
+            path: &script.0,
+            args: &[],
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: count,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: timing.dispatch_deadline(),
+            token: None,
+            validation: Validation::Keyboard(&decision),
+            timing: None,
+            timed: Some(&mut timing),
+        })
+        .unwrap();
+        assert!(output.status.success());
+        let result = parse_input_helper(output, "keyboard_dispatch", 2, 42).unwrap();
+        timing.complete(&result["input_progress"]).unwrap();
+        assert_eq!(timing.receipt()["typo_correction"]["applied"], true);
+        assert_eq!(
+            timing.receipt()["typo_correction"]["correction_pending"],
+            false
+        );
+        assert_eq!(timing.receipt()["seed"], 18);
+        assert_eq!(timing.receipt()["delivered"], count);
     }
 
     #[test]
