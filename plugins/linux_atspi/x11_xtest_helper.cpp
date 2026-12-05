@@ -318,8 +318,8 @@ struct KeyboardEventBarrier {
                });
     }
 
-    std::string_view Wait(std::uint64_t deadline_ns) const {
-        const auto until = std::chrono::steady_clock::now() + kTextEventWait;
+    std::string_view Wait(std::uint64_t deadline_ns, std::chrono::milliseconds timeout) const {
+        const auto until = std::chrono::steady_clock::now() + timeout;
         const auto wait_for = [&](auto matches) {
             while (!DeadlineExpired(deadline_ns) && std::chrono::steady_clock::now() < until) {
                 if (XPending(display)) {
@@ -367,13 +367,14 @@ struct KeyboardEventBarrier {
 
 std::string_view FinishTextStroke(const std::optional<KeyboardEventBarrier> &barrier, bool wait_for_client,
                                   Display *display, unsigned long pid, Atom pid_atom,
-                                  const std::optional<WindowBinding> &binding, std::uint64_t deadline_ns) {
+                                  const std::optional<WindowBinding> &binding, std::uint64_t deadline_ns,
+                                  std::chrono::milliseconds confirmation_timeout) {
     if (!wait_for_client) return DeadlineExpired(deadline_ns) ? "deadline_exceeded" : "";
     if (!barrier) {
         usleep(kTextStrokeGapUs);
         return {};
     }
-    const auto problem = barrier->Wait(deadline_ns);
+    const auto problem = barrier->Wait(deadline_ns, confirmation_timeout);
     if (!problem.empty()) {
         if (const auto focus = KeyboardFocusProblem(display, pid, pid_atom, binding, deadline_ns);
             !focus.empty()) return focus;
@@ -709,12 +710,16 @@ bool PhysicalShift(XkbDescPtr map, KeyCode code) {
 // continues checking cancellation/ownership while the read-only worker waits.
 std::string_view ValidateSegment(std::string_view token, std::size_t index,
                                     std::uint64_t deadline_ns,
-                                    const std::function<std::string_view()> &verify, int poll_ms, bool recheck_on_eof = false) {
+                                    const std::function<std::string_view()> &verify, int poll_ms, bool recheck_on_eof = false,
+                                    std::chrono::milliseconds *confirmation = nullptr) {
     std::cout << "{\"event\":\"validate_segment\",\"token\":\"" << token
               << "\",\"index\":" << index << "}" << std::endl;
     std::size_t received = 0;
     char bytes[96];
-    const std::string expected = "ack " + std::string(token) + " " + std::to_string(index) + "\n";
+    const std::string expected = "ack " + std::string(token) + " " + std::to_string(index) +
+                                 (confirmation ? " " : "\n");
+    const std::size_t size = expected.size() + (confirmation ? 4 : 0);
+    if (size > sizeof(bytes)) return "path_ack_invalid";
     for (;;) {
         if (DeadlineExpired(deadline_ns)) return "deadline_exceeded";
         if (const auto problem = verify(); !problem.empty()) return problem;
@@ -725,7 +730,7 @@ std::string_view ValidateSegment(std::string_view token, std::size_t index,
         if ((input.revents & (POLLERR | POLLNVAL)) != 0) return "path_ack_failed";
         // The caller writes one short, atomic ACK. Check native focus once per
         // poll/read, rather than querying X11 separately for every byte.
-        const auto count = read(STDIN_FILENO, bytes, std::min(sizeof(bytes), expected.size() - received));
+        const auto count = read(STDIN_FILENO, bytes + received, size - received);
         if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (count <= 0) {
             if (recheck_on_eof) {
@@ -733,9 +738,17 @@ std::string_view ValidateSegment(std::string_view token, std::size_t index,
             }
             return "path_ack_eof";
         }
-        if (!std::equal(bytes, bytes + count, expected.begin() + received)) return "path_ack_invalid";
+        if (received < expected.size() &&
+            !std::equal(bytes + received, bytes + std::min(expected.size(), received + count),
+                        expected.begin() + received)) return "path_ack_invalid";
         received += static_cast<std::size_t>(count);
-        if (received == expected.size()) {
+        if (received == size) {
+            if (confirmation) {
+                const auto value = ParseUnsigned(std::string_view(bytes + expected.size(), 3));
+                if (bytes[size - 1] != '\n' || !value || *value == 0 ||
+                    *value > static_cast<std::uint64_t>(kTextEventWait.count())) return "path_ack_invalid";
+                *confirmation = std::chrono::milliseconds(*value);
+            }
             if (DeadlineExpired(deadline_ns)) return "deadline_exceeded";
             return verify();
         }
@@ -746,11 +759,11 @@ std::string_view ValidateSegment(std::string_view token, std::size_t index,
 std::string_view ValidateKeyboardAnchor(std::string_view token, std::size_t index,
                                        Display *display, unsigned long pid, Atom pid_atom,
                                        const std::optional<WindowBinding> &binding,
-                                       std::uint64_t deadline_ns) {
+                                       std::uint64_t deadline_ns, std::chrono::milliseconds *confirmation = nullptr) {
     if (token.empty()) return {};
     const auto verify = [&] { return KeyboardFocusProblem(display, pid, pid_atom, binding, deadline_ns); };
     if (const auto problem = verify(); !problem.empty()) return problem;
-    return ValidateSegment(token, index, deadline_ns, verify, 1, true);
+    return ValidateSegment(token, index, deadline_ns, verify, 1, true, index == 0 ? confirmation : nullptr);
 }
 
 // Explicit physical typing lets the target's existing IME compose keystrokes.
@@ -758,8 +771,10 @@ std::string_view ValidateKeyboardAnchor(std::string_view token, std::size_t inde
 int RunPhysicalText(Display *display, const std::vector<std::uint32_t> &codepoints,
                     std::uint64_t expected_pid, std::uint64_t deadline_ns, Atom pid_atom,
                     const std::optional<WindowBinding> &binding, InputProgress &progress,
-                    std::string_view anchor_token, const std::optional<KeyboardEventBarrier> &barrier) {
+                    std::string_view anchor_token, const std::optional<KeyboardEventBarrier> &barrier,
+                    bool confirmation_in_ack) {
     bool dispatched = false;
+    auto intermediate_confirmation = kTextEventWait;
     unsigned long events = 0;
     auto fail = [&](std::string_view code, int exit_code) {
         progress.Emit(display);
@@ -836,7 +851,9 @@ int RunPhysicalText(Display *display, const std::vector<std::uint32_t> &codepoin
     };
     for (std::size_t index = 0; index < plan.size(); ++index) {
         if (const auto problem = ValidateKeyboardAnchor(anchor_token, index, display, expected_pid,
-                                                        pid_atom, binding, deadline_ns); !problem.empty()) {
+                                                        pid_atom, binding, deadline_ns,
+                                                        confirmation_in_ack ? &intermediate_confirmation : nullptr);
+            !problem.empty()) {
             return fail(problem, problem == "deadline_exceeded" ? kExitTimeoutBeforeDispatch : kExitTargetMismatch);
         }
         const auto &stroke = plan[index];
@@ -856,7 +873,7 @@ int RunPhysicalText(Display *display, const std::vector<std::uint32_t> &codepoin
         events += stroke_shift ? 4 : 2;
         ++progress.delivered;
         if (const auto wait = FinishTextStroke(barrier, index + 1 < plan.size(), display, expected_pid,
-                                              pid_atom, binding, deadline_ns); !wait.empty()) {
+                                              pid_atom, binding, deadline_ns, intermediate_confirmation); !wait.empty()) {
             return fail(wait, kExitTargetMismatch);
         }
     }
@@ -3340,7 +3357,7 @@ int main(int argc, char **argv) {
             return kExitInvalid;
         }
         // This protocol handshake does not open a display or touch input state.
-        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1"]})"
+        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1"]})"
                   << std::endl;
         return 0;
     }
@@ -3395,6 +3412,7 @@ int main(int argc, char **argv) {
     std::optional<GestureRequest> gesture;
     bool physical_keys = false;
     bool require_event_barrier = false;
+    bool confirmation_in_ack = false;
     if (command == "pointer-gesture" || command == "drag" || command == "key-chord") {
         gesture = ParseGesture(command, argc, argv, &expected_pid, &deadline_ns);
         if (!gesture.has_value()) {
@@ -3409,12 +3427,20 @@ int main(int argc, char **argv) {
             return kExitInvalid;
         }
     } else if (command == "type-text") {
-        const auto pairs = ParsePairs(argc, argv, {"expected-pid", "deadline-monotonic-ns", "mode", "text-event-barrier"});
+        const auto pairs = ParsePairs(argc, argv, {"expected-pid", "deadline-monotonic-ns", "mode",
+                                                   "text-event-barrier", "text-confirmation-ack"});
         const auto mode = pairs ? Pair(*pairs, "mode") : std::nullopt;
         const auto barrier = pairs ? Pair(*pairs, "text-event-barrier") : std::nullopt;
         if (!pairs || (mode && *mode != "keys") || (barrier && (*barrier != "required" || anchor_token.empty()))) {
             EmitError("invalid_arguments", "arguments", false);
             return kExitInvalid;
+        }
+        if (const auto confirmation = Pair(*pairs, "text-confirmation-ack")) {
+            if (!barrier || *confirmation != "required") {
+                EmitError("invalid_arguments", "arguments", false);
+                return kExitInvalid;
+            }
+            confirmation_in_ack = true;
         }
         expected_pid = ParseUnsigned(Pair(*pairs, "expected-pid").value_or(""));
         deadline_ns = ParseUnsigned(Pair(*pairs, "deadline-monotonic-ns").value_or(""));
@@ -3584,7 +3610,8 @@ int main(int argc, char **argv) {
     }
     if (physical_keys) {
         return RunPhysicalText(display, codepoints.value(), expected_pid.value(),
-                               deadline_ns.value(), pid_atom, binding, *progress, anchor_token, event_barrier);
+                               deadline_ns.value(), pid_atom, binding, *progress, anchor_token, event_barrier,
+                               confirmation_in_ack);
     }
 
     int minimum = 0;
@@ -3674,9 +3701,12 @@ int main(int argc, char **argv) {
         usleep(50'000);
     }
 
+    auto intermediate_confirmation = kTextEventWait;
     for (std::size_t index = 0; index < plan->strokes.size(); ++index) {
         if (const auto problem = ValidateKeyboardAnchor(anchor_token, index, display, *expected_pid,
-                                                        pid_atom, binding, *deadline_ns); !problem.empty()) {
+                                                        pid_atom, binding, *deadline_ns,
+                                                        confirmation_in_ack ? &intermediate_confirmation : nullptr);
+            !problem.empty()) {
             return finish_failure(problem, "keyboard_dispatch",
                                   problem == "deadline_exceeded" ? kExitTimeoutBeforeDispatch : kExitTargetMismatch);
         }
@@ -3706,11 +3736,13 @@ int main(int argc, char **argv) {
         ++progress->delivered;
         // A native final stroke can close the target. A temporary keycode
         // must stay mapped until the client has processed it.
-        const bool wait_for_client = index + 1 < plan->strokes.size() ||
+        const bool intermediate = index + 1 < plan->strokes.size();
+        const bool wait_for_client = intermediate ||
             (event_barrier && std::any_of(plan->dynamic_mappings.begin(), plan->dynamic_mappings.end(),
                                          [&](const DynamicMapping &mapping) { return mapping.keycode == stroke.keycode; }));
         if (const auto wait = FinishTextStroke(event_barrier, wait_for_client, display,
-                                              *expected_pid, pid_atom, binding, *deadline_ns); !wait.empty()) {
+                                              *expected_pid, pid_atom, binding, *deadline_ns,
+                                              intermediate ? intermediate_confirmation : kTextEventWait); !wait.empty()) {
             return finish_failure(wait, "keyboard_dispatch", kExitTargetMismatch);
         }
     }

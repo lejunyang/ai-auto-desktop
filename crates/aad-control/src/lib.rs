@@ -87,6 +87,9 @@ pub trait Backend: Send + Sync {
         ))
     }
     fn capabilities(&self) -> Vec<String>;
+    fn check_input_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
+        Err(input_timing_unsupported())
+    }
     /// Report an explicit action's backend prerequisite before the generic
     /// capability check. Discovery can omit an unavailable action.
     fn check_action_support(
@@ -1651,6 +1654,9 @@ impl Session {
                         }
                     }
                 }
+                if action.input_timing().is_some() {
+                    backend.check_input_timing(&observation.raw, action)?;
+                }
                 backend.check_action_support(&observation.raw, action, drag_destination.is_some())?;
                 if let Some((_, destination_node)) = &drag_destination {
                     if !backend.supports_cross_resource_drag() {
@@ -2590,7 +2596,22 @@ fn text_answer(read: &Value, provider: &str) -> Value {
     answer
 }
 
+fn input_timing_unsupported() -> AutomationError {
+    error(
+        "CONTROL.ACTION_UNSUPPORTED",
+        "a fixed keystroke interval is only available on Linux X11",
+    )
+}
+
 fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> Result<()> {
+    if action.input_timing().is_some_and(|timing| {
+        !(MIN_TYPE_INTERVAL_MS..=MAX_TYPE_INTERVAL_MS).contains(&timing.interval_ms)
+    }) {
+        return Err(error(
+            "CONTROL.INVALID_REQUEST",
+            "interval_ms must be 1..=2000",
+        ));
+    }
     if let Action::SecretInput { secret_ref } = action {
         if !valid_secret_ref(secret_ref) {
             return Err(error(

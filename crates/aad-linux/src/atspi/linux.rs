@@ -48,6 +48,7 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const ANCHORED_KEYBOARD: &str = "anchored-type-text";
 const TEXT_EVENT_BARRIER: &str = "text-event-barrier";
+const TEXT_CONFIRMATION_ACK: &str = "text-confirmation-ack-v1";
 const XTEST_OUTPUT_LIMIT: usize = 64 * 1024;
 const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
@@ -261,6 +262,7 @@ impl LinuxBackend {
         keys: bool,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
         let mut args = vec![
             "type-text".to_string(),
@@ -272,7 +274,7 @@ impl LinuxBackend {
         if keys {
             args.extend(["--mode".into(), "keys".into()]);
         }
-        let (path, focus) = self.prepare_anchored_keyboard(
+        let (support, focus) = self.prepare_anchored_keyboard(
             if keys { "type-text-keys" } else { "type-text" },
             target,
             window,
@@ -286,21 +288,37 @@ impl LinuxBackend {
             self.check_text_input_method(deadline)
                 .map_err(after_focus)?;
         }
-        let input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
-            args,
-            payload: Some(text.as_bytes()),
-            strokes: text.chars().count(),
-            target,
-            process_id,
-            deadline,
-            phase: "keyboard_dispatch",
-            minimum_events: 2,
-        })?;
-        Ok(
-            json!({"native_interface": "Component.grab_focus -> XTEST", "focus": focus,
-            "input": input, "synthetic_input": true, "mode": if keys { "keys" } else { "unicode" }}),
-        )
+        let strokes = text.chars().count();
+        let confirmation_in_ack = interval.is_some() && support.has(TEXT_CONFIRMATION_ACK);
+        if confirmation_in_ack {
+            args.extend(["--text-confirmation-ack".into(), "required".into()]);
+        }
+        let mut timing = interval.map(|interval| {
+            anchored_helper::FixedInterval::new(interval, strokes, deadline, confirmation_in_ack)
+        });
+        let input = self
+            .run_anchored_keyboard(AnchoredKeyboard {
+                support: &support,
+                args,
+                payload: Some(text.as_bytes()),
+                strokes,
+                target,
+                process_id,
+                deadline,
+                phase: "keyboard_dispatch",
+                minimum_events: 2,
+                timing: timing.as_mut(),
+            })
+            .map_err(|error| match &timing {
+                Some(timing) => error.with_detail("input_timing", timing.receipt()),
+                None => error,
+            })?;
+        let mut result = json!({"native_interface": "Component.grab_focus -> XTEST", "focus": focus,
+            "input": input, "synthetic_input": true, "mode": if keys { "keys" } else { "unicode" }});
+        if let Some(timing) = timing {
+            result["input_timing"] = timing.receipt();
+        }
+        Ok(result)
     }
 
     fn native(reference: ObjectRef) -> NativeRef {
@@ -1431,8 +1449,9 @@ impl AtspiBackend for LinuxBackend {
         text: &str,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
-        self.type_text_mode(target, window, text, false, process_id, deadline)
+        self.type_text_mode(target, window, text, false, process_id, deadline, interval)
     }
 
     fn type_text_keys(
@@ -1442,8 +1461,9 @@ impl AtspiBackend for LinuxBackend {
         text: &str,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
-        self.type_text_mode(target, window, text, true, process_id, deadline)
+        self.type_text_mode(target, window, text, true, process_id, deadline, interval)
     }
     fn pointer_click_in_window(
         &self,
@@ -1770,7 +1790,7 @@ impl AtspiBackend for LinuxBackend {
         if let Some(ms) = hold_ms {
             args.extend(["--hold-ms".into(), ms.to_string()]);
         }
-        let (path, focus) = self.prepare_anchored_keyboard(
+        let (support, focus) = self.prepare_anchored_keyboard(
             "key-chord",
             target,
             window,
@@ -1779,7 +1799,7 @@ impl AtspiBackend for LinuxBackend {
             &mut args,
         )?;
         let mut input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
+            support: &support,
             args,
             payload: None,
             strokes: 1,
@@ -1788,6 +1808,7 @@ impl AtspiBackend for LinuxBackend {
             deadline,
             phase: "input_dispatch",
             minimum_events: 2 * keys.len() as u64,
+            timing: None,
         })?;
         input["focus"] = focus;
         Ok(
@@ -1939,10 +1960,10 @@ impl AtspiBackend for LinuxBackend {
             "--expected-pid".into(),
             process_id.to_string(),
         ];
-        let (path, focus) = self
+        let (support, focus) = self
             .prepare_anchored_keyboard("paste", target, window, process_id, deadline, &mut args)?;
         let input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
+            support: &support,
             args,
             payload: Some(text.as_bytes()),
             strokes: 1,
@@ -1951,6 +1972,7 @@ impl AtspiBackend for LinuxBackend {
             deadline,
             phase: "keyboard_dispatch",
             minimum_events: 4,
+            timing: None,
         })?;
         if input["consumed"] != true {
             let mut error = driver_error(

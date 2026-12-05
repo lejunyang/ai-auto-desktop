@@ -102,6 +102,24 @@ fn fixture(input: bool, delay: Duration) -> (Arc<Session>, Arc<Fake>) {
         backend,
     )
 }
+
+#[test]
+fn fixed_type_interval_is_opt_in_and_rejected_before_an_unsupported_provider_dispatches() {
+    let (session, backend) = fixture(true, Duration::ZERO);
+    let target = observed(&session);
+    let operation = serde_json::from_value(json!({
+        "method": "act", "target": target,
+        "action": {"type":"type_text", "text":"text", "input_timing":{"interval_ms":50}},
+    }))
+    .unwrap();
+    let response = call(&session, operation);
+    let error = response.error.unwrap();
+    assert_eq!(error["code"], "CONTROL.ACTION_UNSUPPORTED");
+    assert!(error["message"].as_str().unwrap().contains("Linux X11"));
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    assert!(!backend.entered.load(Ordering::SeqCst));
+}
+
 #[test]
 fn targets_are_session_bound_consumed_and_not_replayable() {
     let (a, backend) = fixture(true, Duration::ZERO);

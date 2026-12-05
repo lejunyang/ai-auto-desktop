@@ -50,7 +50,7 @@ pub(super) fn append_window_proof_args(
 }
 
 pub(super) struct AnchoredKeyboard<'a> {
-    pub path: &'a Path,
+    pub support: &'a InputSupport,
     pub args: Vec<String>,
     pub payload: Option<&'a [u8]>,
     pub strokes: usize,
@@ -59,6 +59,7 @@ pub(super) struct AnchoredKeyboard<'a> {
     pub deadline: Instant,
     pub phase: &'a str,
     pub minimum_events: u64,
+    pub timing: Option<&'a mut anchored_helper::FixedInterval>,
 }
 
 const ANCHOR_POLL: Duration = Duration::from_millis(1);
@@ -97,7 +98,7 @@ impl LinuxBackend {
         process_id: u32,
         deadline: Instant,
         args: &mut Vec<String>,
-    ) -> Result<(PathBuf, Value), AutomationError> {
+    ) -> Result<(InputSupport, Value), AutomationError> {
         self.check_cancelled(false)?;
         let support = self.probe_input(deadline)?;
         support.require_anchored_keyboard(feature)?;
@@ -128,7 +129,7 @@ impl LinuxBackend {
                 }
             })?;
         append_window_args(args, "--window-", window, Some(binding));
-        Ok((support.path, focus))
+        Ok((support, focus))
     }
 
     pub(super) fn run_anchored_keyboard(
@@ -136,7 +137,7 @@ impl LinuxBackend {
         request: AnchoredKeyboard<'_>,
     ) -> Result<Value, AutomationError> {
         let AnchoredKeyboard {
-            path,
+            support,
             mut args,
             payload,
             strokes,
@@ -145,7 +146,14 @@ impl LinuxBackend {
             deadline,
             phase,
             minimum_events,
+            timing,
         } = request;
+        let deadline = if let Some(timing) = &timing {
+            timing.preflight(Instant::now())?;
+            timing.dispatch_deadline()
+        } else {
+            deadline
+        };
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         args.extend([
             "--anchor-token".into(),
@@ -153,16 +161,19 @@ impl LinuxBackend {
             "--deadline-monotonic-ns".into(),
             monotonic_deadline_ns(deadline)?.to_string(),
         ]);
-        let validate = |_| self.verify_keyboard_anchor(target, process_id, deadline);
+        let validate =
+            |proof_deadline| self.verify_keyboard_anchor(target, process_id, proof_deadline);
         // Clipboard handoff is allowed to finish on its own two-second
         // deadline, even if the request was cancelled or timed out.
-        let cleanup_grace = if args[0] == "paste" {
+        let cleanup_grace = if timing.is_some() {
+            anchored_helper::RELEASE_RESERVE
+        } else if args[0] == "paste" {
             Duration::from_secs(3)
         } else {
             Duration::from_millis(500)
         };
         let output = anchored_helper::run(anchored_helper::Request {
-            path,
+            path: &support.path,
             args: &args,
             nonce: &nonce,
             payload,
@@ -172,6 +183,7 @@ impl LinuxBackend {
             deadline,
             token: self.cancellation.as_ref(),
             validation: anchored_helper::Validation::Inline(&validate),
+            timing,
         })
         .map_err(keyboard_anchor_error)?;
         if !output.status.success()
