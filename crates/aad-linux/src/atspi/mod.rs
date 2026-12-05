@@ -3981,6 +3981,9 @@ mod tests {
         path_changed_after: usize,
         path_window_visibility: u8,
         drag_windows: bool,
+        /// One bound frame with a draggable source row and destination slot.
+        timed_drag_windows: bool,
+        timed_drag_supported: bool,
         move_drag_destination: bool,
         capture_only_target: bool,
         cancel_in_window_capture: bool,
@@ -4086,6 +4089,15 @@ mod tests {
             snapshot: &mut BackendSnapshot,
             _deadline: Instant,
         ) -> BTreeMap<usize, X11WindowBinding> {
+            if self.timed_drag_windows {
+                return BTreeMap::from_iter([(
+                    1,
+                    X11WindowBinding {
+                        client: 1,
+                        proof: json!({"client_bounds": snapshot.nodes[1].bounds.unwrap().to_json()}),
+                    },
+                )]);
+            }
             if !self.drag_windows {
                 return BTreeMap::new();
             }
@@ -4150,6 +4162,52 @@ mod tests {
                     token.cancel();
                     token.check()?;
                 }
+            }
+            if self.timed_drag_windows {
+                let mut app = self.node("/app");
+                app.role = "application".into();
+                app.bounds = None;
+                let mut frame = self.node("/window");
+                frame.role = "frame".into();
+                frame.parent_index = Some(0);
+                frame.name = Some("Drag Window".into());
+                frame.bounds = Some(Bounds {
+                    x: 10,
+                    y: 20,
+                    width: 200,
+                    height: 100,
+                });
+                let mut source = self.node("/source");
+                source.role = "list item".into();
+                source.parent_index = Some(1);
+                source.name = Some("Source Row".into());
+                source.attributes =
+                    BTreeMap::from_iter([("automation-id".into(), "source-row".into())]);
+                source.bounds = Some(Bounds {
+                    x: 20,
+                    y: 30,
+                    width: 40,
+                    height: 20,
+                });
+                let mut destination = self.node("/destination");
+                destination.role = "list item".into();
+                destination.parent_index = Some(1);
+                destination.name = Some("Destination Slot".into());
+                destination.attributes =
+                    BTreeMap::from_iter([("automation-id".into(), "destination-slot".into())]);
+                destination.bounds = Some(Bounds {
+                    x: 140,
+                    y: 30,
+                    width: 40,
+                    height: 20,
+                });
+                return Ok(BackendSnapshot {
+                    application: Self::application(),
+                    nodes: vec![app, frame, source, destination],
+                    truncated: false,
+                    truncation_reasons: vec![],
+                    qt_x11_windows: None,
+                });
             }
             if self.drag_windows {
                 let mut app = self.node("/app");
@@ -4549,6 +4607,28 @@ mod tests {
             }
             Ok(json!({"points": request.points, "validated": request.points.len() + 1}))
         }
+        fn check_timed_drag_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+            if self.timed_drag_supported {
+                Ok(())
+            } else {
+                Err(timed_drag::unsupported())
+            }
+        }
+        fn timed_drag(&self, request: TimedDragRequest<'_>) -> Result<Value, AutomationError> {
+            // Mirror the helper's handshake order so the provider's phase
+            // revalidation chain runs against a fresh snapshot.
+            let source = request.source;
+            let destination = request.destination;
+            (request.validate)(timed_drag::TimedDragPhase::PreMove, &[source, destination])?;
+            (request.validate)(timed_drag::TimedDragPhase::PrePress, &[source, destination])?;
+            (request.validate)(timed_drag::TimedDragPhase::PreRelease, &[destination])?;
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "phases": ["PreMove", "PrePress", "PreRelease"],
+                "source": source,
+                "destination": destination
+            }))
+        }
         fn start_recording(
             &self,
             application: &Map<String, Value>,
@@ -4569,9 +4649,31 @@ mod tests {
         fn accessible_at_point(
             &self,
             root: &NativeRef,
-            _point: (i32, i32),
+            point: (i32, i32),
             _deadline: Instant,
         ) -> Result<Option<NativeRef>, AutomationError> {
+            if self.timed_drag_windows {
+                let path = match root.object_path.as_str() {
+                    "/source" | "/destination" => root.object_path.clone(),
+                    "/window" => {
+                        let inside = |x: i32, y: i32, w: i32, h: i32| {
+                            point.0 >= x && point.0 < x + w && point.1 >= y && point.1 < y + h
+                        };
+                        if inside(140, 30, 40, 20) {
+                            "/destination".into()
+                        } else if inside(20, 30, 40, 20) {
+                            "/source".into()
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    _ => return Ok(None),
+                };
+                return Ok(Some(NativeRef {
+                    bus_name: root.bus_name.clone(),
+                    object_path: path,
+                }));
+            }
             if let Some(level) = root.object_path.strip_prefix("/chain/") {
                 // 5: a popup covers the window; 6: nothing does.
                 let level: usize = level.parse().unwrap();
@@ -5144,6 +5246,42 @@ mod tests {
             }
             assert_eq!(backend.writes.load(Ordering::SeqCst), usize::from(!moved));
         }
+    }
+
+    #[test]
+    fn timed_drag_reobserves_both_endpoints_from_the_fresh_snapshot() {
+        let backend = Arc::new(FakeBackend {
+            timed_drag_windows: true,
+            timed_drag_supported: true,
+            ..Default::default()
+        });
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let observed = take_snapshot(&provider);
+        assert_eq!(observed["revision"], json!(1));
+        let target = |node_id| {
+            json!({"snapshot_id": observed["snapshot_id"],
+            "revision": observed["revision"], "node_id": node_id})
+        };
+        // The caller's observation is revision 1; the provider refreshes the
+        // tree to revision 2 before any input. Both endpoints must be rebuilt
+        // from that fresh tree or the destination check rejects PreMove.
+        let result = provider.invoke(
+            "desktop.linux_atspi.drag@1",
+            json!({
+                "target": target("n2"), "locator": {"name": "Source Row"},
+                "to": target("n3"), "to_locator": {"name": "Destination Slot"},
+                "input_timing": {"seed": 7, "speed": 1.0}
+            }),
+            Some(Duration::from_secs(2)),
+        );
+        let result = result.unwrap();
+        assert_eq!(
+            result["backend_result"]["phases"],
+            json!(["PreMove", "PrePress", "PreRelease"])
+        );
+        assert_eq!(result["backend_result"]["source"], json!([40, 40]));
+        assert_eq!(result["backend_result"]["destination"], json!([160, 40]));
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
     }
 
     fn path_args(observed: &Value) -> Value {

@@ -151,10 +151,10 @@ impl AtspiProvider {
         let mut source_args = args.clone();
         source_args.insert("target".into(), super::target(fresh, id));
         let mut destination_args = Map::new();
-        destination_args.insert(
-            "target".into(),
-            args.get("to").cloned().unwrap_or(Value::Null),
-        );
+        // The destination is reobserved from the same fresh tree as the source,
+        // so its reference must belong to that tree instead of the caller's
+        // earlier observation. The verified locator still pins the identity.
+        destination_args.insert("target".into(), super::target(fresh, destination_id));
         destination_args.insert(
             "locator".into(),
             args.get("to_locator").cloned().unwrap_or(Value::Null),
