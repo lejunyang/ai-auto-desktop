@@ -1,4 +1,8 @@
 // Included after x11_timed_click.hpp to share its actual pointer query.
+// Matches VERIFICATION_GROUP_NOTCHES in crates/aad-linux/src/atspi/timed_scroll.rs:
+// the provider fully proves the target before detents 1, 4, 7...
+constexpr unsigned kVerificationGroupNotches = 3;
+
 struct TimedScrollPlan {
     int x = 0, y = 0;
     unsigned button = 0, notches = 0;
@@ -42,6 +46,7 @@ int RunTimedScroll(Display *display, unsigned long pid, Atom pid_atom,
     auto pointer = TimedPointerState(display);
     int x = pointer ? pointer->x : -1, y = pointer ? pointer->y : -1;
     const auto start = Clock::now();
+    const auto event_barrier = KeyboardEventBarrier::Open(display, binding.id);
     auto live = [&]() -> std::string_view {
         if (DeadlineExpired(deadline)) return "deadline_exceeded";
         if (!WindowBindingMatches(display, pid, pid_atom, binding, 0)) return "target_window_changed";
@@ -134,6 +139,14 @@ int RunTimedScroll(Display *display, unsigned long pid, Atom pid_atom,
         ++progress.delivered;
         scroll.dispatch_ms.push_back(std::chrono::duration_cast<Ms>(Clock::now() - start).count());
         previous = Clock::now();
+        // Let the application consume a group's last detent before the next
+        // full AT-SPI proof occupies its main loop. XSync only drains the
+        // server; the EWMH ping drains the target's client queue. The wait
+        // overlaps the next planned interval, which still starts at release.
+        if (event_barrier && (index + 1) % kVerificationGroupNotches == 0 && index + 1 < plan.notches) {
+            if (const auto problem = event_barrier->Wait(deadline, kTextEventWait); !problem.empty())
+                return finish(problem == "text_stroke_unconfirmed" ? "scroll_event_unconfirmed" : problem);
+        }
     }
     return finish({});
 }

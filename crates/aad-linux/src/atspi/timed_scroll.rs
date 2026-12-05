@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) const CLEANUP: Duration = Duration::from_millis(250);
+// The X11 helper waits for the application at the same group boundaries
+// (kVerificationGroupNotches in plugins/linux_atspi/x11_timed_scroll.hpp).
 pub(super) const VERIFICATION_GROUP_NOTCHES: usize = 3;
 
 pub(super) fn unsupported() -> AutomationError {
