@@ -87,6 +87,7 @@ impl LinuxBackend {
                     busy: self.path_validation_busy.clone(),
                     validate,
                 },
+                timing: None,
             })?;
             parse_input_helper(output, "timed_scroll", u64::from(notches), process_id)
         };

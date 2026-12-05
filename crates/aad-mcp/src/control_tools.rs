@@ -112,7 +112,7 @@ fn action_schema() -> Value {
                 "type":"object", "additionalProperties":false,
                 "description":"Enable a timed physical single unmodified left click on an observed X11 button only. Omit to use the default dispatch.",
                 "properties":{
-                    "speed":{"type":"number","minimum":aad_control::InputTiming::MIN_SPEED,"maximum":aad_control::InputTiming::MAX_SPEED,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
+                    "speed":{"type":"number","minimum":aad_control::ClickTiming::MIN_SPEED,"maximum":aad_control::ClickTiming::MAX_SPEED,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
                     "seed":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Reproduce the timing plan for the same start, geometry and planner version. If omitted, the reply reports the generated seed."}
                 }
             }
@@ -163,7 +163,7 @@ fn action_schema() -> Value {
                 "type":"object", "additionalProperties":false,
                 "description":"Enable individually revalidated X11 wheel detents. Omit for the existing wheel path. Other providers reject before dispatch.",
                 "properties":{
-                    "speed":{"type":"number","minimum":aad_control::InputTiming::MIN_SPEED,"maximum":aad_control::InputTiming::MAX_SPEED,"default":1,"description":"Divide the seeded 25–45 ms detent intervals by this speed."},
+                    "speed":{"type":"number","minimum":aad_control::ClickTiming::MIN_SPEED,"maximum":aad_control::ClickTiming::MAX_SPEED,"default":1,"description":"Divide the seeded 25–45 ms detent intervals by this speed."},
                     "seed":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Optional reproducible seed. The reply reports the actual seed and planner version."}
                 }
             }
@@ -1063,11 +1063,11 @@ mod tests {
         assert_eq!(timing["additionalProperties"], false);
         assert_eq!(
             timing["properties"]["speed"]["minimum"],
-            aad_control::InputTiming::MIN_SPEED
+            aad_control::ClickTiming::MIN_SPEED
         );
         assert_eq!(
             timing["properties"]["speed"]["maximum"],
-            aad_control::InputTiming::MAX_SPEED
+            aad_control::ClickTiming::MAX_SPEED
         );
         assert_eq!(timing["properties"]["seed"]["maximum"], u32::MAX);
         assert_eq!(schema["properties"]["notches"]["maximum"], 30);
