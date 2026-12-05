@@ -224,6 +224,18 @@ fn timed_click_rejects_ineligible_requests_without_dispatching() {
     let target = observed(&session);
     for (action, code) in [
         (
+            json!({"type":"scroll","direction":"down","input_timing":{"seed":42,"speed":1.0}}),
+            "CONTROL.ACTION_UNSUPPORTED",
+        ),
+        (
+            json!({"type":"scroll","direction":"left","input_timing":{"speed":0.49}}),
+            "CONTROL.INVALID_REQUEST",
+        ),
+        (
+            json!({"type":"scroll","direction":"right","input_timing":{"speed":2.01}}),
+            "CONTROL.INVALID_REQUEST",
+        ),
+        (
             json!({"type":"click","input_timing":{"seed":42,"speed":1.5}}),
             "CONTROL.ACTION_UNSUPPORTED",
         ),
