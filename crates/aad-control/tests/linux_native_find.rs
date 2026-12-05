@@ -453,6 +453,19 @@ fn session_within_rejects_unsupported_locator_shapes() {
             "CONTROL.LOCATOR_UNSUPPORTED",
         );
     }
+    // node_id is resolved by the session, so a within alongside it is never
+    // forwarded to the driver and stays on the portable refusal.
+    let locator = Locator {
+        role: Some("push_button".into()),
+        name: Some("详情".into()),
+        node_id: Some("n5".into()),
+        within: Some(json!({"name": "库存面板"})),
+        ..Default::default()
+    };
+    assert_eq!(
+        find(locator).error.unwrap()["code"],
+        "CONTROL.LOCATOR_UNSUPPORTED",
+    );
     // The driver validates the container itself once it is forwarded.
     for within in [
         json!({"role": "panel"}),
