@@ -1,0 +1,261 @@
+"""Read GTK wheel events and final list state through the real public entry points."""
+import argparse
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from select import select
+import statistics
+import subprocess
+import sys
+import time
+
+from verify_x11_timed_click import Control, Mcp, process, run, schema_check, until
+
+TITLE = "AAD X11 wheel baseline"
+TARGET = "Wheel target container"
+PROVIDER = "desktop.linux_atspi"
+
+
+class ScrollControl(Control):
+    def request(self, method, sample=None, timeout=12000, **arguments):
+        return super().request(method, sample, timeout=timeout, **arguments)
+
+
+class Fixture:
+    def __init__(self, child, events):
+        self.child, self.events = child, events
+        self.trial = 0
+        assert select([child.stdout], [], [], 10)[0], "GTK window did not start"
+        self.ready = json.loads(child.stdout.readline())
+        assert self.ready["fixture"] == "ready", self.ready
+
+    def command(self, command, **args):
+        self.child.stdin.write((json.dumps({"command": command, **args}) + "\n").encode())
+        assert select([self.child.stdout], [], [], 8)[0], command
+        reply = json.loads(self.child.stdout.readline())
+        assert reply["fixture"] == command, reply
+        return reply["lists"]
+
+    def reset(self, offset=0, horizontal=False):
+        self.trial += 1
+        return self.command("horizontal-reset" if horizontal else "reset",
+                            trial=self.trial, offset=offset)
+
+    def received(self):
+        return [event for line in self.events.read_text().splitlines()
+                if (event := json.loads(line))["trial"] == self.trial]
+
+
+def target(control, resource, locator, sample=None):
+    observed = control.call("observe", sample, resource_id=resource, max_nodes=500)
+    assert not observed["truncated"], observed
+    return control.call("find", sample, observation_id=observed["observation_id"], locator=locator)["target"]
+
+
+def action(speed=1, seed=42, direction="down", notches=3):
+    return {"type": "scroll", "direction": direction, "notches": notches,
+            "fraction": {"fx": 0.5, "fy": 0.5},
+            "input_timing": {"speed": speed, "seed": seed}}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("aad", type=Path)
+    parser.add_argument("helper", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--baseline", action="store_true")
+    args = parser.parse_args()
+    display = os.environ["DISPLAY"]
+    assert re.fullmatch(r":[0-9]+", display) and int(display[1:]) >= 118, display
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] and Path(os.environ["XAUTHORITY"]).is_file()
+    args.output.mkdir(parents=True, exist_ok=True)
+    os.environ["AAD_LINUX_XTEST_HELPER"] = str(args.helper.resolve())
+    events = args.output / "gtk-scroll-events.ndjson"
+    events.touch()
+    files = [args.aad, args.helper, Path(__file__).with_name("x11_scroll_fixture.py")]
+    environment = {"display": display, "checkout": run("git", "rev-parse", "HEAD"),
+                   "baseline": "115686f" if args.baseline else None,
+                   "aad_version": run(args.aad, "--version"),
+                   "helper": json.loads(run(args.helper, "describe")),
+                   "sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
+    (args.output / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
+    results = []
+    with ExitStack() as stack:
+        # A private display still shares the study's GUI reservation.
+        lock = stack.enter_context(open("/tmp/aad-study-gui.lock", "a"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        errors = stack.enter_context((args.output / "processes.log").open("w"))
+        log = stack.enter_context((args.output / "public-replies.ndjson").open("w", buffering=1))
+        records = stack.enter_context((args.output / "samples.ndjson").open("w", buffering=1))
+        options = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": errors, "bufsize": 0}
+        stack.enter_context(process(["xfwm4", "--compositor=off"], stdout=errors, stderr=errors))
+        until(lambda: re.search("0x[1-9a-f]", run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")), "xfwm4")
+        child = stack.enter_context(process([sys.executable, files[2], events], **options))
+        fixture = Fixture(child, events)
+        xid = run("xdotool", "search", "--pid", str(child.pid), "--name", TITLE).splitlines()[-1]
+        run("xdotool", "windowactivate", "--sync", xid)
+
+        def open_control():
+            control = ScrollControl(stack.enter_context(process([args.aad, "control", "serve", "--allow-input",
+                                                          "--provider", PROVIDER], **options)), log)
+            resource = until(lambda: next((r["resource_id"] for r in control.call("targets", provider=PROVIDER)
+                                          ["resources"] if r["metadata"]["process_id"] == child.pid), None), "GTK resource")
+            return control, resource
+
+        control, resource = open_control()
+        locator = {"role": "scroll_pane", "name": TARGET}
+
+        def verify(name, before, reply, requested, backend=None, partial=False):
+            after = fixture.command("read")
+            received = fixture.received()
+            assert all(e["list"] == "target" for e in received), received
+            assert before["comparison"] == after["comparison"], (before, after)
+            direction, count = requested["direction"], requested["notches"]
+            assert all(e["direction"] == direction for e in received), received
+            if partial:
+                assert 0 < len(received) < count, received
+            else:
+                assert len(received) == count, (name, reply, received)
+            axis = "horizontal_offset_px" if direction in ("left", "right") else "vertical_offset_px"
+            delta = after["target"][axis] - before["target"][axis]
+            assert (delta > 0) == (direction in ("down", "right")) and delta != 0, (name, before, after)
+            times = [e["gdk_time_ms"] for e in received]
+            gaps = [(b - a) % 2**32 for a, b in zip(times, times[1:])]
+            receive_gaps = [(b["received_monotonic_ns"] - a["received_monotonic_ns"]) / 1e6
+                            for a, b in zip(received, received[1:])]
+            if backend is not None:
+                timing, progress = backend["input_timing"], backend["input"]["input_progress"]
+                assert timing["seed"] == requested["input_timing"]["seed"], timing
+                assert timing["speed"] == requested["input_timing"]["speed"], timing
+                assert progress["delivered"] == progress["attempted"] == len(received), progress
+                assert progress["released"] == (direction in ("up", "down")), progress
+                assert len(progress["check_ms"]) == count, progress
+                for gap, planned, checked in zip(gaps, timing["intervals_ms"], progress["check_ms"][1:]):
+                    # Measured validation pauses are part of the actual interval.
+                    assert -3 <= gap - planned - checked <= 100, (name, gap, planned, checked)
+            result = {"name": name, "trial": fixture.trial, "action": requested, "reply": reply,
+                      "before": before, "after": after, "events": received,
+                      "gdk_gaps_ms": gaps, "receive_gaps_ms": receive_gaps}
+            records.write(json.dumps(result) + "\n")
+            results.append(result)
+            return result
+
+        for mode in ([None] if args.baseline else [None, 1, 2]):
+            for attempt in range(5):
+                name = f"default-{attempt}" if mode is None else f"speed-{mode}-{attempt}"
+                before = fixture.reset()
+                anchor = target(control, resource, locator, name)
+                requested = action(speed=mode or 1)
+                if mode is None:
+                    del requested["input_timing"]
+                reply = control.call("act", name, target=anchor, action=requested)
+                verify(name, before, reply, requested, reply["backend_result"] if mode else None)
+
+        if not args.baseline:
+            previous = [r["reply"]["backend_result"]["input_timing"] for r in results if r["name"].startswith("speed-1-")]
+            assert all(p == previous[0] for p in previous), previous
+            before = fixture.reset()
+            requested = action(seed=43)
+            reply = control.call("act", target=target(control, resource, locator), action=requested)
+            verify("different-seed", before, reply, requested, reply["backend_result"])
+            assert reply["backend_result"]["input_timing"]["intervals_ms"] != previous[0]["intervals_ms"]
+            before = fixture.reset(offset=600)
+            requested = action(direction="up", notches=1)
+            reply = control.call("act", target=target(control, resource, locator), action=requested)
+            verify("up-one", before, reply, requested, reply["backend_result"])
+
+            anchor = target(control, resource, locator)
+            control.call("observe", resource_id=resource)
+            before = fixture.reset()
+            stale = control.read(control.request("act", target=anchor, action=action()), "stale")
+            assert stale["error"] and stale["effect"] == "not_applied", stale
+            assert fixture.command("read") == before and not fixture.received()
+            records.write(json.dumps({"name": "stale-reference", "reply": stale}) + "\n")
+            results.append({"name": "stale-reference", "reply": stale})
+
+            before = fixture.reset()
+            short = control.read(control.request("act", timeout=220, target=target(control, resource, locator),
+                                                 action=action(notches=30)), "short")
+            assert short["error"] and short["effect"] == "not_applied", short
+            assert fixture.command("read") == before and not fixture.received()
+            records.write(json.dumps({"name": "short-budget", "reply": short}) + "\n")
+            results.append({"name": "short-budget", "reply": short})
+
+            for interrupt in ("cancel", "cover", "move"):
+                before = fixture.reset()
+                requested = action(speed=0.5, notches=30)
+                ticket = control.request("act", interrupt, target=target(control, resource, locator), action=requested)
+                until(fixture.received, "first detent")
+                if interrupt == "cancel":
+                    assert control.call("cancel", request_id=ticket)["cancellation_requested"]
+                else:
+                    fixture.command(interrupt)
+                reply = control.read(ticket, interrupt)
+                assert reply["error"] and reply["effect"] == "unknown", reply
+                progress = reply["error"]["details"]["input_progress"]
+                assert progress["released"] and progress["delivered"] < 30, reply
+                result = verify(interrupt, before, reply, requested, partial=True)
+                assert progress["delivered"] == len(result["events"]), result
+                time.sleep(0.2)
+                assert fixture.received() == result["events"], "detents after interruption"
+                if interrupt == "cover":
+                    fixture.command("uncover")
+
+            control.call("close")
+            before = fixture.reset()
+            cli = json.loads(run(args.aad, "do", "scroll", resource, "--name", TARGET, "--human",
+                                 "--direction", "down", "--notches", "3", "--seed", "42", "--speed", "1"))
+            verify("cli", before, cli, action(), cli["result"]["backend_result"])
+            mcp = Mcp(stack.enter_context(process([args.aad, "mcp", "--allow-input"], **options)), log)
+            mcp.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                   "clientInfo": {"name": "timed-scroll-fixture", "version": "1"}})
+            for tool in mcp.rpc("tools/list", {})["tools"]:
+                schema_check(tool["inputSchema"])
+            mcp.tool("control_targets", {"provider": PROVIDER})
+            observed = mcp.tool("control_observe", {"resource_id": resource})["data"]
+            anchor = mcp.tool("control_find", {"observation_id": observed["observation_id"], "locator": locator})["data"]["target"]
+            before = fixture.reset()
+            reply = mcp.tool("control_act", {"target": anchor, "action": action()})
+            verify("mcp-act", before, reply, action(), reply["data"]["backend_result"])
+            step = {"id": "scroll", "app": {"process": "x11_scroll_fixture.py", "provider": PROVIDER},
+                    "locator": locator, "action": action()}
+            before = fixture.reset()
+            inline = mcp.tool("run_steps", {"steps": [step]})
+            verify("mcp-inline", before, inline, action())
+            assert inline["steps"][0]["input_timing"]["seed"] == 42, inline
+            mcp.tool("save_workflow", {"name": "timed_scroll_fixture", "steps": [step]})
+            described = mcp.tool("describe_workflow", {"name": "timed_scroll_fixture"})
+            assert described["actions"][0]["parameters"]["input_timing"] == action()["input_timing"], described
+            fixture.command("move")
+            before = fixture.reset()
+            replay = mcp.tool("run_workflow", {"name": "timed_scroll_fixture"})
+            verify("mcp-replay-moved", before, replay, action())
+            assert replay["status"] == "succeeded" and replay["steps"][0]["input_timing"]["seed"] == 42, replay
+            mcp.tool("control_close", {})
+            before = fixture.reset()
+            replay = json.loads(run(args.aad, "run", "timed_scroll_fixture", "--permission", "desktop.input",
+                                    "--permission", "desktop.observe"))
+            verify("cli-replay-moved", before, replay, action())
+            assert replay["step_input_timing"]["scroll"]["input_timing"]["seed"] == 42, replay
+            control, resource = open_control()
+            fixture.command("horizontal")
+            for direction, offset in (("right", 0), ("left", 600)):
+                before = fixture.reset(offset, horizontal=True)
+                requested = action(direction=direction)
+                reply = control.call("act", target=target(control, resource, locator), action=requested)
+                verify(direction, before, reply, requested, reply["backend_result"])
+            control.call("close")
+        summary = {"passed": len(results), "failed": 0, "display": display,
+                   "gdk_gap_medians_ms": {mode: statistics.median([gap for r in results
+                       if r["name"].startswith(mode) for gap in r.get("gdk_gaps_ms", [])])
+                       for mode in (["default"] if args.baseline else ["default", "speed-1-", "speed-2-"])}}
+        (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
