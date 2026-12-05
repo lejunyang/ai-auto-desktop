@@ -21,11 +21,11 @@ struct Totals {
     collect_table: Phase,
 }
 
-/// Phase counters and input timing receipts for one run of control steps.
+/// Phase counters and input timing receipts for a run. Request contents are never stored.
 #[derive(Default)]
 pub struct StepTimings {
     phases: Mutex<Totals>,
-    input_timing: Mutex<Map<String, Value>>,
+    receipts: Mutex<Map<String, Value>>,
 }
 
 impl StepTimings {
@@ -33,19 +33,23 @@ impl StepTimings {
         json!(*self.phases.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    pub fn input_timing(&self, step_id: &str) -> Option<Value> {
-        self.input_timing
+    pub fn input_timing_receipts(&self) -> Map<String, Value> {
+        self.receipts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(step_id)
-            .cloned()
+            .clone()
     }
 
-    pub(super) fn record_input_timing(&self, step_id: &str, receipt: &Value) {
-        self.input_timing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(step_id.into(), receipt.clone());
+    pub(super) fn record_input_timing(&self, step: &str, timing: &Value, progress: &Value) {
+        if timing.is_object() {
+            self.receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    step.into(),
+                    json!({"input_timing": timing, "input_progress": progress}),
+                );
+        }
     }
 
     pub(super) fn record(&self, op: &Operation, elapsed: Duration, failed: bool) {

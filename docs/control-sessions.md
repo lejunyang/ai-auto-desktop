@@ -39,6 +39,33 @@ AT-SPI 中心点命中校验无法确认落在新鲜目标子树时返回 `DRIVE
 `effect: not_applied`，不发送输入。重新观察并定位具体叶子节点，或滚动后重试；目标支持键盘动作时也可使用键盘。
 该错误表示命中证明失败；元素缺少动作能力仍返回 `DRIVER.ACTION_UNSUPPORTED`。
 
+### X11 按钮单击节奏
+
+对前台 X11 窗口内已观察、可见且可用的按钮，可以请求一次无修饰键的物理左键单击。
+指针须从同一 X11 客户窗口内出发，路线、落点和按钮身份在派发时复核。
+`aad do click` 通过 `--human` 启用。NDJSON `act`、MCP `control_act`、`run_steps` 和
+`save_workflow` 使用同一个动作对象。
+
+```json
+{"type":"click","input_timing":{"speed":1.5,"seed":42}}
+```
+
+`speed` 默认为 1，范围 0.5–2。`seed` 是可选的 32 位无符号整数。相同版本、种子、
+速度和几何条件会生成相同计划。省略种子时生成一次并在回包中给出。也可通过
+`fraction` 指定元素内落点，或通过 `hold_ms` 指定真实按下到释放的时长。
+省略 `input_timing` 时使用原有单击。语义激活用 `invoke`。该选项不受会话配置影响。
+其他后端会在派发前拒绝。X11 helper 须公布 `timed-click-v1`、窗口几何证明和合作取消能力。
+
+即时回包的 `backend_result.input_timing` 给出规划器版本、种子、速度和计划时序。
+`run_steps` 与 `run_workflow` 在步骤回包中给出该信息，`aad run` 在 `step_input_timing`
+中按步骤 ID 列出。保存的步骤只有应用选择器、locator 和动作参数。每次回放以新观察
+重新定位按钮，用实时指针和新几何计算轨迹。回包中的计划时间与应用实际接收时间分别测量。
+按下和释放前的只读复核耗时分别记录在 `input_progress.press_check_ms` 与
+`input_progress.release_check_ms`。释放前复核计入应用实收的持按时长。
+
+动作中止时，查看 `details.input_progress` 里的移动数、是否尝试按下和按钮释放状态。
+发生过派发而效果未能确认时返回 `effect: unknown`。先重新观察及核对应用状态，再决定后续操作。
+
 Chromium/CDP 键盘：先聚焦被观察元素并确认焦点（含开放 shadow root 内的深层焦点）和文档焦点都在它上面，再发键。
 `type_text` 只在可编辑节点上提供，逐字符发送，每个字符前重新确认焦点，焦点移走即以 `CONTROL.FOCUS_LOST`
 （`details.typed` 为已发字符数）停止：`mode: unicode`（默认）每字符一次 `Input.insertText`（有 input 事件，
@@ -530,6 +557,8 @@ MCP 的 `run_steps` 和全部由 `control.session` 步骤组成的非持久化 `
 
 可读属性为 `name`（观察中的控件名称）、`value`（控件值）、`checked`、`enabled`、`selected` 和 `present`。只有 `present` 会把找不到当成 `false`。同名命中多个要收窄 locator；控件没提供的属性会报错，受保护输入框的值不能读取。若要查一个元素并继续操作它，用 `control_find` 或 `control_find_many`。
 
+单个字段出错时，整批读失败，`details.field` 给出该字段请求里的 `as`。属性不可用时，`CONTROL.FIELD_UNAVAILABLE` 还会在 `details.property` 给出请求的属性，并在已定位到元素时通过 `details.available_properties` 列出它当前可读的属性名。
+
 ## 引用、期限与结果
 
 直接 NDJSON 示例（每行一个对象；先发送第一行，读取真实 session ID 后再发送后续行）：
@@ -588,6 +617,11 @@ aad control connect --command '["ssh","-T","-o","BatchMode=yes","-o","StrictHost
 `--provider` 与 `--resource` 可重复指定，只有服务端拥有授权；先用只读连接发现资源，再配置固定授权。
 资源 ID 来自当前平台对象身份，并不是重启后长期稳定的设备标识。
 
+启动脚本的 stdout 必须留给控制协议 NDJSON。启动提示写入 stderr。握手失败时，两个 CLI 入口均在
+stderr 输出诊断。`RemoteClient` 的握手错误使用 `CONTROL.CONNECT_FAILED`，通过 `details.reason`
+提供失败种类。握手失败时，如果观察到子进程自然退出，`details.child_exited` 为 `true`，
+`details.exit_code` 提供可用的数字退出码。无效帧伴随自然退出时，`details.reason` 保留 `invalid_frame`。
+
 首次输入时，同一 OS 用户下协作会话通过文件锁获取独占 `desktop-input` 租约，涵盖 native 与 browser，
 到会话关闭或输入调用结束才释放。Unix 锁目录检查 owner/0700、拒绝符号链接；锁文件无凭证内容。
 可信管理员可用 `AAD_CONTROL_LEASE_DIR` 配置所有相关进程共享的私有目录。
@@ -623,6 +657,19 @@ MCP `save_workflow` 直接收这种步骤（`id` 可省，按 s1、s2 编号）�
 定位、动作和要传入的 input。旧的 Windows 动作格式（`set_value`、`window` 等）不再接受，
 已保存的旧工作流仍可运行。实测（Windows）：`tests/windows/verify_mcp_saved_steps.py` 经 MCP 保存
 fill 与 check，清空后 `run_workflow` 回放，文字由 WM_GETTEXT 独立读回。
+
+`aad workflows <名称>` 的 `inputs` 数组逐项显示声明的 `schema`、必填状态、敏感标记和示例。
+MCP 的 `describe_workflow` 按键返回原输入声明。两端都提供 `inputs_template` 对象和 `inputs_json` 字符串，
+敏感输入使用类型占位值。CLI 的 `cli_example` 可用于构造 `aad run <名称>` 的命令行参数。
+缺必填项或步骤绑定的输入类型错误时，`error.details.inputs_template` 只包含需修正的键。
+例如，表格采集的 `max_rows` 绑定到整数输入 `row_limit` 时，传入字符串会返回以 `row_limit` 为键的数字示例。
+上传步骤可以通过 `with.inputs: "${{ inputs }}"` 接收整个输入对象。说明和报错会按步骤声明的附件键给出路径数组。
+把补填或修正的键合并到原输入对象，再提交完整对象重试。
+
+录制上传的输入是已授权目录内的绝对文件路径数组。CLI 回放需要工作流权限
+`--permission desktop.observe --permission desktop.input`，并用 `--allow-upload-dir <DIR>` 指定授权目录。
+MCP 的上传目录由服务方启动 `aad mcp --allow-input --allow-upload-dir <DIR>` 时授予，
+调用方可以用 `control_capabilities` 查询 `upload_dirs`。
 
 ## 录制
 

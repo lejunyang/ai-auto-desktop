@@ -1,4 +1,4 @@
-use crate::{error, Result, Session};
+use crate::{error, Action, Operation, Request, Result, Session, Target};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,12 @@ pub struct ExpectedFile {
     pub filename: String,
     pub bytes: Option<u64>,
     pub sha256: Option<String>,
+}
+
+/// A URL that was unique among the links checked in the clicked document.
+#[derive(Deserialize)]
+pub struct DownloadSource {
+    href: String,
 }
 
 pub(super) fn safe_filename(name: &str) -> bool {
@@ -54,6 +60,31 @@ pub struct DownloadCursor {
 }
 
 impl Session {
+    pub fn click_for_export(
+        &self,
+        target: Target,
+        expected: &ExpectedFile,
+        timeout_ms: u64,
+        cancellation: aad_runtime::CancellationToken,
+    ) -> Result<Option<DownloadSource>> {
+        let mut request = Request::new(
+            Some(self.id().to_owned()),
+            Operation::Act {
+                target,
+                action: Action::click(),
+                verify: None,
+            },
+        );
+        request.timeout_ms = timeout_ms;
+        let mut source = None;
+        self.run(
+            &request,
+            cancellation,
+            expected.sha256.is_none().then_some(&mut source),
+        )?;
+        Ok(source)
+    }
+
     pub fn download_cursor(&self, timeout: Duration) -> Result<DownloadCursor> {
         let list = self.browser_downloads(timeout)?;
         if list["tracking"] != true {
@@ -78,13 +109,14 @@ impl Session {
         &self,
         cursor: &DownloadCursor,
         frame: &str,
+        source: Option<&DownloadSource>,
         expected: &ExpectedFile,
         timeout: Duration,
         check: impl Fn() -> Result<()>,
     ) -> Result<Option<Value>> {
         expected.validate()?;
         let list = self.browser_downloads(timeout)?;
-        let Some(item) = cursor.candidate(&list, frame, expected)? else {
+        let Some(item) = cursor.candidate(&list, frame, source, expected)? else {
             return Ok(None);
         };
         let path = item["path"]
@@ -102,7 +134,7 @@ impl Session {
             check()?;
             let final_list = self.browser_downloads(timeout)?;
             if !cursor
-                .candidate(&final_list, frame, expected)?
+                .candidate(&final_list, frame, source, expected)?
                 .is_some_and(|done| done["guid"] == item["guid"] && done["path"] == item["path"])
             {
                 return Err(error(
@@ -119,8 +151,14 @@ impl Session {
             }
             return Err(err);
         }
+        let attribution = if expected.sha256.is_some() {
+            "expected_digest"
+        } else {
+            "link_url"
+        };
         Ok(Some(
             json!({"guid":item["guid"], "frame_id":frame, "filename":expected.filename, "path":path, "bytes":bytes, "sha256":sha256,
+            "attribution":attribution,
             "expected_bytes_checked":expected.bytes.is_some(),"expected_sha256_checked":expected.sha256.is_some()}),
         ))
     }
@@ -142,6 +180,7 @@ impl DownloadCursor {
         &self,
         list: &'a Value,
         frame: &str,
+        source: Option<&DownloadSource>,
         expected: &ExpectedFile,
     ) -> Result<Option<&'a Value>> {
         let items = list["downloads"]
@@ -179,6 +218,14 @@ impl DownloadCursor {
             return Err(error(
                 "BROWSER.EXPORT_AMBIGUOUS",
                 "download did not start in the observed task frame",
+            ));
+        }
+        if expected.sha256.is_none()
+            && !source.is_some_and(|source| item["url"].as_str() == Some(source.href.as_str()))
+        {
+            return Err(error(
+                "BROWSER.EXPORT_AMBIGUOUS",
+                "The download cannot be tied to the clicked trigger by URL. The trigger was clicked once. Check the original task and the browser download record before retrying with expected.sha256 from an independent manifest.",
             ));
         }
         if item["suggested_filename"] != expected.filename {
@@ -337,13 +384,13 @@ mod tests {
             {"frame_id":"other","sequence":5,"suggested_filename":"bill.csv","state":"completed"},
             {"frame_id":"main","sequence":7,"suggested_filename":"bill.csv","state":"in_progress"}]});
         assert!(cursor
-            .candidate(&list, "main", &expected())
+            .candidate(&list, "main", None, &expected())
             .unwrap()
             .is_none());
         list["downloads"][2]["state"] = json!("completed");
         assert_eq!(
             cursor
-                .candidate(&list, "main", &expected())
+                .candidate(&list, "main", None, &expected())
                 .unwrap()
                 .unwrap()["sequence"],
             7
@@ -351,7 +398,7 @@ mod tests {
         list["downloads"][2]["state"] = json!("canceled");
         assert_eq!(
             cursor
-                .candidate(&list, "main", &expected())
+                .candidate(&list, "main", None, &expected())
                 .unwrap_err()
                 .code,
             "BROWSER.EXPORT_INCOMPLETE"
@@ -360,7 +407,7 @@ mod tests {
         list["sequence"] = json!(8);
         assert_eq!(
             cursor
-                .candidate(&list, "main", &expected())
+                .candidate(&list, "main", None, &expected())
                 .unwrap_err()
                 .code,
             "BROWSER.EXPORT_AMBIGUOUS"
@@ -368,10 +415,61 @@ mod tests {
         list["sequence"] = json!(10);
         assert_eq!(
             cursor
-                .candidate(&list, "main", &expected())
+                .candidate(&list, "main", None, &expected())
                 .unwrap_err()
                 .code,
             "BROWSER.EXPORT_HISTORY_LOST"
+        );
+    }
+
+    #[test]
+    fn same_frame_and_filename_require_a_matching_link_or_expected_digest() {
+        let cursor = DownloadCursor {
+            directory: "owned".into(),
+            sequence: 0,
+            lost: 0,
+            active: false,
+        };
+        let mut list = json!({"directory":"owned","tracking":true,"sequence":1,"lost":0,"downloads":[
+            {"frame_id":"main","sequence":1,"url":"https://example.test/file/B","suggested_filename":"bill.csv","state":"in_progress"}
+        ]});
+        let source = DownloadSource {
+            href: "https://example.test/file/A".into(),
+        };
+        let by_link = ExpectedFile {
+            sha256: None,
+            ..expected()
+        };
+        assert_eq!(
+            cursor
+                .candidate(&list, "main", Some(&source), &by_link)
+                .unwrap_err()
+                .code,
+            "BROWSER.EXPORT_AMBIGUOUS"
+        );
+        list["downloads"][0]["state"] = json!("completed");
+        assert_eq!(
+            cursor
+                .candidate(&list, "main", Some(&source), &by_link)
+                .unwrap_err()
+                .code,
+            "BROWSER.EXPORT_AMBIGUOUS"
+        );
+        assert!(cursor
+            .candidate(&list, "main", Some(&source), &expected())
+            .unwrap()
+            .is_some());
+        list["downloads"][0]["url"] = json!(source.href);
+        assert!(cursor
+            .candidate(&list, "main", Some(&source), &by_link)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            cursor
+                .candidate(&list, "main", None, &by_link)
+                .unwrap_err()
+                .code,
+            "BROWSER.EXPORT_AMBIGUOUS"
         );
     }
 

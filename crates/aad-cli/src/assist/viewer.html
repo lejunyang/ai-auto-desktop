@@ -43,6 +43,7 @@ const TEXT={
     typed:why=>`Typed the text instead (${why})`,
     why:{contended:'another program there keeps taking the clipboard: a clipboard manager or remote-desktop clipboard sync',
       lost:'another program took the clipboard before the program in front read it',
+      reader_refused:'could not verify that the image reader belongs to the focused window',
       not_asked:'the program in front did not ask for it; is a text field focused?'},
     noFiles:'This shared screen takes no files; text and pictures only',tooMany:n=>`At most ${n} files can be pasted at once`,
     tooLarge:s=>`Larger than this shared screen takes (${s})`,folder:'Folders cannot be pasted; zip them first',
@@ -63,6 +64,7 @@ const TEXT={
     typed:why=>`已改为直接输入文字（${why}）`,
     why:{contended:'远程有别的程序一直在抢剪贴板，比如剪贴板管理器或远程桌面的剪贴板同步',
       lost:'前台程序还没读到，剪贴板就被别的程序拿走了',
+      reader_refused:'无法确认读取图片的进程属于当前焦点窗口',
       not_asked:'前台程序没有来读剪贴板，焦点在文本框里吗？'},
     noFiles:'远程不收文件，只能粘贴文字和图片',tooMany:n=>`一次最多粘贴 ${n} 个文件`,
     tooLarge:s=>`超过了远程能收的大小（${s}）`,folder:'文件夹不能直接粘贴，请打包后再复制',
@@ -257,7 +259,9 @@ const types=e=>e.key.length===1&&!e.ctrlKey&&!e.metaKey&&!e.altKey;
 const shortcut=e=>(e.ctrlKey||e.metaKey)&&!e.altKey;
 // Command itself goes as Control where it is swapped.
 const named=e=>e.key==='Meta'&&swap()?{key:'Control',code:e.code==='MetaRight'?'ControlRight':'ControlLeft'}:{key:e.key,code:e.code};
+let composing=false, lastCommit=null;
 keys.addEventListener('keydown',e=>{
+  if(!e.isComposing&&e.keyCode!==229)lastCommit=null;
   if(e.isComposing||e.keyCode===229||e.key==='Dead'||types(e)) return;
   // Paste pastes this side's clipboard: the paste event below sends its text.
   if(shortcut(e)&&!e.shiftKey&&e.code==='KeyV') return;
@@ -268,8 +272,24 @@ keys.addEventListener('keydown',e=>{
 });
 keys.addEventListener('keyup',e=>{if(!down.delete(e.code))return;e.preventDefault();send({type:'key',action:'up',...named(e),modifiers:held(e)});});
 // Text goes with no modifier held, so a paste with Ctrl down types, not shortcuts.
-keys.addEventListener('input',e=>{if(e.isComposing)return;if(keys.value)send({type:'text',text:keys.value,modifiers:[]});keys.value='';});
-keys.addEventListener('compositionend',e=>{if(e.data)send({type:'text',text:e.data,modifiers:[]});keys.value='';});
+// Losing focus can cancel an IME session without a compositionend.
+keys.addEventListener('blur',()=>{composing=false;lastCommit=null;keys.value='';});
+keys.addEventListener('compositionstart',()=>{composing=true;lastCommit=null;});
+keys.addEventListener('compositionend',e=>{
+  composing=false;keys.value='';
+  const commit={text:e.data,sameTask:true};lastCommit=commit;
+  setTimeout(()=>{commit.sameTask=false;},0);
+  if(e.data)send({type:'text',text:e.data,committed:true,modifiers:[]});
+});
+keys.addEventListener('input',e=>{
+  if(composing||e.isComposing)return;
+  const value=keys.value;keys.value='';
+  // Some browsers apply the final edit again after compositionend.
+  const finalEdit=e.inputType==='insertFromComposition';
+  const duplicate=value===lastCommit?.text&&(finalEdit||lastCommit.sameTask);
+  lastCommit=null;
+  if(value&&!duplicate)send({type:'text',text:value,...(finalEdit?{committed:true}:{}),modifiers:[]});
+});
 keys.addEventListener('paste',e=>{e.preventDefault();pasteThere(e.clipboardData);});
 // A paste sends every format this side's clipboard has -- text, HTML, RTF,
 // pictures and files -- and the other side pastes them all at once, so what

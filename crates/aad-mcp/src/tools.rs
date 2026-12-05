@@ -7,8 +7,9 @@
 //! by name, which re-find every element as they run.
 
 use aad_core::AutomationError;
+use aad_runtime::inputs::{self, Surface};
 use aad_runtime::Provider;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -693,7 +694,7 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         })
         .unwrap_or_default();
 
-    Ok(json!({
+    let mut answer = json!({
         "kind": "WorkflowDescription",
         "name": name,
         "planDigest": aad_runtime::plan_digest(&descriptor),
@@ -708,7 +709,9 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         // Stated up front so an agent learns the limit from a read-only call
         // rather than from a refused run.
         "runnable": !uses_scripts(raw),
-    }))
+    });
+    inputs::describe(raw).add_to_description(&mut answer, Surface::Mcp);
+    Ok(answer)
 }
 
 /// Fold the executed steps back into the actions they came from.
@@ -1330,11 +1333,13 @@ fn execute_compiled(
 ) -> Result<Value, String> {
     let name = &descriptor.name;
     let inputs = workflow_inputs(arguments)?;
-    let typed = descriptor.steps.iter().all(|step| {
-        step.get("uses")
-            .and_then(Value::as_str)
-            .is_some_and(|name| name.starts_with("control.session."))
-    });
+    let mut providers_used = descriptor
+        .steps
+        .iter()
+        .filter_map(|step| step.get("uses").and_then(Value::as_str));
+    let is_control_step = |uses: &str| uses.starts_with("control.session.");
+    let typed =
+        providers_used.next().is_some_and(is_control_step) && providers_used.all(is_control_step);
     let timings = Arc::new(aad_control::steps::StepTimings::default());
     let providers = session_providers(session, Some(timings.clone()))?;
     let artifacts = Arc::new(aad_runtime::ArtifactStore::default());
@@ -1348,7 +1353,7 @@ fn execute_compiled(
             .with_granted_permissions(WORKFLOW_PERMISSIONS),
     );
 
-    let mut progress = if typed {
+    let mut progress: Vec<Value> = if typed {
         result
             .events
             .iter()
@@ -1358,11 +1363,11 @@ fn execute_compiled(
     } else {
         walk_through(&descriptor, &result)
     };
+    let receipts = timings.input_timing_receipts();
     for step in &mut progress {
-        if step["status"] == "succeeded" {
-            if let Some(receipt) = step["id"].as_str().and_then(|id| timings.input_timing(id)) {
-                step["input_timing"] = receipt;
-            }
+        if let Some(receipt) = step["id"].as_str().and_then(|id| receipts.get(id)) {
+            step["input_timing"] = receipt["input_timing"].clone();
+            step["input_progress"] = receipt["input_progress"].clone();
         }
     }
 
@@ -1392,6 +1397,30 @@ fn execute_compiled(
             "effect": error.effect,
             "stepId": error.location.step_id,
         });
+        if error.details.contains_key("input_timing") {
+            payload["error"]["details"] = json!({
+                "input_timing": error.details.get("input_timing"),
+                "input_progress": error.details.get("input_progress")
+            });
+        }
+        if matches!(error.code.as_str(), "INPUT.MISSING" | "STEP.INVALID") {
+            let details: Map<String, Value> = [
+                "missing",
+                "input",
+                "inputs_template",
+                "inputs_json",
+                "upload_inputs",
+            ]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), error.details.get(key)?.clone())))
+            .collect();
+            if !details.is_empty() {
+                payload["error"]["details"] = Value::Object(details);
+            }
+            if let Some(hint) = inputs::error_hint(Surface::Mcp, error) {
+                payload["error"]["hint"] = json!(hint);
+            }
+        }
         if typed {
             let last = progress
                 .iter()
@@ -2197,12 +2226,17 @@ pub(crate) mod tests {
                         "app": app,
                         "locator": {"role": "text", "name": "Moved"},
                         "check": {"present": true, "within_ms": 2000}
+                    },
+                    {
+                        "app": {"provider":"desktop.linux_atspi", "title":"click fixture"},
+                        "locator": {"role":"push_button", "name":"Target"},
+                        "action": {"type":"click", "input_timing":{"seed":42,"speed":1.5}}
                     }
                 ]
             }),
         )
         .expect("save structured actions");
-        assert_eq!(saved["executed_steps"], 3);
+        assert_eq!(saved["executed_steps"], 4);
         assert!(saved["recording_path"].is_string());
 
         let stored: Value = serde_json::from_str(
@@ -2228,20 +2262,25 @@ pub(crate) mod tests {
             aad_control::steps::steps_of(&recording)
                 .expect("steps")
                 .len(),
-            3
+            4
         );
 
         let described =
             call_without_driver("describe_workflow", &json!({"name": "structured_actions"}))
                 .expect("describe structured actions");
         let actions = described["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 3);
+        assert_eq!(actions.len(), 4);
         assert_eq!(actions[0]["action"], "key");
         assert_eq!(actions[0]["app"]["process"], "fixture.exe");
         assert_eq!(actions[0]["parameters"]["keys"], json!(["ctrl", "a"]));
         assert_eq!(actions[1]["finds"]["name"], "Todo");
         assert_eq!(actions[1]["destination"]["name"], "Done");
         assert_eq!(actions[2]["action"], "check");
+        assert_eq!(actions[3]["finds"]["name"], "Target");
+        assert_eq!(
+            actions[3]["parameters"]["input_timing"],
+            json!({"seed":42,"speed":1.5})
+        );
     }
 
     #[test]
@@ -2353,6 +2392,8 @@ pub(crate) mod tests {
             described["inputs"]["who"].is_object(),
             "declared inputs are reported"
         );
+        assert_eq!(described["inputs_template"], json!({"who":"<string>"}));
+        assert_eq!(described["inputs_json"], r#"{"who":"<string>"}"#);
         assert!(described["outputs"]["greeting"].is_object());
         assert!(described["runnable"].as_bool().unwrap());
         assert!(
@@ -2362,6 +2403,67 @@ pub(crate) mod tests {
                 .starts_with("sha256:"),
             "the digest identifies exactly what was inspected"
         );
+    }
+
+    #[test]
+    fn workflow_input_errors_return_the_same_upload_template_as_description() {
+        let store = ScratchStore::new("attachment-input");
+        let step = serde_json::from_value(json!({
+            "id":"rec1", "app":{"provider":"browser.cdp"}, "locator":{"name":"Attachments"},
+            "action":{"type":"upload"}, "input":{"name":"rec1_files"}
+        }))
+        .unwrap();
+        let mut workflow = aad_control::steps::workflow("attachment", &[step]).unwrap();
+        workflow["inputs"]["label"] = json!({"schema":{"type":"string"},"required":true});
+        workflow["inputs"]["secret"] =
+            json!({"schema":{"type":"string"},"sensitive":true,"default":"stored secret"});
+        store.save("attachment", workflow);
+
+        let described = describe_workflow(&json!({"name":"attachment"})).unwrap();
+        assert_eq!(
+            described["inputs"]["rec1_files"]["schema"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(described["inputs_template"]["secret"], "<secret>");
+        assert!(described["upload_hint"]
+            .as_str()
+            .unwrap()
+            .contains("control_capabilities.upload_dirs"));
+        let session = stub_session();
+        let upload_template = json!({"rec1_files":["/absolute/path/to/file"]});
+        for (supplied, code) in [
+            (json!({"label":"report"}), "INPUT.MISSING"),
+            (
+                json!({"label":"report","rec1_files":"wrong shape","secret":"supplied secret"}),
+                "STEP.INVALID",
+            ),
+        ] {
+            let result = run_workflow(
+                &session,
+                &json!({"name":"attachment","inputs":supplied}),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            let error = &result["error"];
+            assert_eq!(result["status"], "failed");
+            assert_eq!(error["code"], code);
+            let details = error["details"].as_object().unwrap();
+            assert_eq!(details.len(), 4);
+            assert_eq!(details["upload_inputs"], json!(["rec1_files"]));
+            assert_eq!(details["inputs_template"], upload_template);
+            assert_eq!(details["inputs_json"], upload_template.to_string());
+            if code == "INPUT.MISSING" {
+                assert_eq!(details["missing"], json!(["rec1_files"]));
+            } else {
+                assert_eq!(details["input"], "rec1_files");
+            }
+            let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains("Merge the updated keys into your original inputs and pass the complete object in inputs when you retry."));
+            assert!(hint.contains("server operator"));
+            assert!(hint.contains("control_capabilities.upload_dirs"));
+            assert!(!error.to_string().contains("stored secret"));
+            assert!(!error.to_string().contains("supplied secret"));
+        }
     }
 
     #[test]
@@ -2566,35 +2668,48 @@ pub(crate) mod tests {
     fn a_failing_workflow_reports_the_step_and_whether_it_took_effect() {
         let store = ScratchStore::new("failure");
         let mut workflow = pure_workflow();
-        // Reading a variable that does not exist is refused, which is what an
-        // agent needs to react to.
         workflow["steps"] = json!([{
             "id": "boom", "type": "set",
+            "assign": {"vars.greeting": "${{ vars['mis' + 'sing'] }}"}
+        }]);
+        store.save("broken", workflow);
+
+        let result = run_workflow(
+            &stub_session(),
+            &json!({"name": "broken"}),
+            &CancellationToken::new(),
+        )
+        .expect("a dynamic key is resolved during execution");
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"]["code"], "EXPRESSION.EVALUATION_FAILED");
+        assert_eq!(result["error"]["effect"], "not_applied");
+        assert_eq!(result["error"]["stepId"], "boom");
+    }
+
+    #[test]
+    fn an_undeclared_set_read_returns_the_compiler_issue() {
+        let store = ScratchStore::new("invalid-set");
+        let mut workflow = pure_workflow();
+        workflow["steps"] = json!([{
+            "id": "assign", "type": "set",
             "assign": {"vars.greeting": "${{ vars.missing }}"}
         }]);
         store.save("broken", workflow);
 
-        // Either the compiler refuses it or the run fails; both must name the
-        // problem rather than returning a bare failure.
-        match run_workflow(
+        let error = run_workflow(
             &stub_session(),
             &json!({"name": "broken"}),
             &CancellationToken::new(),
-        ) {
-            Ok(result) => {
-                assert_ne!(result["status"], json!("succeeded"));
-                let error = &result["error"];
-                assert!(error["code"].as_str().is_some(), "a coded failure");
-                assert!(
-                    error["effect"].as_str().is_some(),
-                    "the agent must be told whether the desktop changed"
-                );
-            }
-            Err(payload) => {
-                let value: Value = serde_json::from_str(&payload).unwrap();
-                assert!(value["code"].as_str().is_some());
-            }
-        }
+        )
+        .expect_err("an undeclared variable is a descriptor error");
+        let payload: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(payload["code"], "DESCRIPTOR.INVALID");
+        assert_eq!(payload["effect"], "not_applied");
+        let issue = &payload["issues"][0];
+        assert_eq!(issue["path"], "$.steps[0].assign.vars.greeting");
+        let message = issue["message"].as_str().unwrap();
+        assert!(message.contains("missing"));
+        assert!(message.contains("assign"));
     }
 
     #[test]

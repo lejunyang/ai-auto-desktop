@@ -2629,6 +2629,19 @@ impl Backend for BrowserBackend {
         action: &Action,
         action_context: &crate::Context,
     ) -> Result<Value> {
+        self.act_with_source(snapshot, node, action, action_context, None)
+    }
+}
+
+impl BrowserBackend {
+    pub(crate) fn act_with_source(
+        &self,
+        snapshot: &Value,
+        node: &Value,
+        action: &Action,
+        action_context: &crate::Context,
+        download_source: Option<&mut Option<export::DownloadSource>>,
+    ) -> Result<Value> {
         let resolved_click;
         let object_guard;
         let (action, guard) = if let Action::ClickObject { query, options } = action {
@@ -2690,7 +2703,14 @@ impl Backend for BrowserBackend {
             context.input=Some(InputAccess::new(self.access.clone(),&frame_map(state)?,frame_id)?);
             context.action=Some(action_context);
             let mut inspect=json!({"document_token":snapshot["document_token"],"observation":snapshot["snapshot_id"],"node_id":node["node_id"]});
-            refresh_closed_roots(&mut state.client,&context,Some(&inspect),true)?;
+            // Link attribution needs the closed roots of the whole document.
+            // If that inspection is incomplete, keep the scoped safety check
+            // for the click and leave the download without URL evidence.
+            let capture = download_source.is_some() && !trusted && node["tag"] == "a"
+                && refresh_closed_roots(&mut state.client,&context,None,true).is_ok();
+            if !capture {
+                refresh_closed_roots(&mut state.client,&context,Some(&inspect),true)?;
+            }
             if let Action::Drag{to,..}=action {
                 if to.node_id!=node["node_id"] {
                     inspect["node_id"]=json!(to.node_id);
@@ -2750,8 +2770,13 @@ impl Backend for BrowserBackend {
                 // the observed isolated world, preventing a navigation redirect.
                 context.check_input(client)?;
                 action_context.commit()?;
-                let result=eval(client,&context,format!("globalThis.__aadControlV1.act({args})")).map_err(|e|e.with_effect("unknown"))?;
-                checked(result)
+                let mut result=checked(eval(client,&context,format!("globalThis.__aadControlV1.act({args},{capture})")).map_err(|e|e.with_effect("unknown"))?)?;
+                if let Some(source) = download_source {
+                    *source = result.as_object_mut()
+                        .and_then(|result| result.remove("download_source"))
+                        .and_then(|source| serde_json::from_value(source).ok());
+                }
+                Ok(result)
             }
         });
         match result {
@@ -2769,9 +2794,7 @@ impl Backend for BrowserBackend {
             other => other,
         }
     }
-}
 
-impl BrowserBackend {
     /// Whether a target that stopped answering is a tab being closed: it
     /// leaves the browser's list within a moment. Looking only once is not
     /// enough; the list can still name it right after its connection ended.
