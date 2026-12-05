@@ -700,6 +700,7 @@ impl LinuxBackend {
         Ok(support.path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_node(
         &self,
         target: NativeRef,
@@ -712,17 +713,26 @@ impl LinuxBackend {
     ) -> Result<(BackendNode, usize), AutomationError> {
         remaining(deadline, false)?;
         let accessible = self.accessible(&target)?;
-        let native_role = zbus::block_on(accessible.get_role())
-            .map_err(|error| native_failure("Accessible.GetRole", &target, error))?;
-        let role_name = zbus::block_on(accessible.get_role_name()).unwrap_or_default();
+        // These independent identity/protection queries do not read node text.
+        // Pipeline them without caching before deciding whether names are safe.
+        let ((native_role, role_name), (reported, (states, attributes))) =
+            zbus::block_on(futures_lite::future::zip(
+                futures_lite::future::zip(accessible.get_role(), accessible.get_role_name()),
+                futures_lite::future::zip(
+                    accessible.get_interfaces(),
+                    futures_lite::future::zip(accessible.get_state(), accessible.get_attributes()),
+                ),
+            ));
+        let native_role =
+            native_role.map_err(|error| native_failure("Accessible.GetRole", &target, error))?;
+        let role_name = role_name.unwrap_or_default();
         let role = canonical_role(native_role, &role_name);
-        let reported = zbus::block_on(accessible.get_interfaces()).ok();
+        let reported = reported.ok();
         let can_query_actions = reported
             .as_ref()
             .is_none_or(|set| set.contains(Interface::Action));
         let interfaces = reported.unwrap_or_default();
-        let states = zbus::block_on(accessible.get_state()).ok();
-        let attributes = zbus::block_on(accessible.get_attributes());
+        let states = states.ok();
         let grid_object = matches!(
             native_role,
             atspi::Role::Table
@@ -737,15 +747,49 @@ impl LinuxBackend {
                     .as_ref()
                     .map_or(true, table::protected_attributes));
         let protected = redact_grid || matches!(role.as_str(), "password_text" | "password");
-        let name = (!redact_grid)
-            .then(|| zbus::block_on(accessible.name()).ok())
-            .flatten();
+        let (name, accessible_id, child_count) =
+            if purpose == CapturePurpose::ScrollProof && !redact_grid {
+                // Accessible properties share one uncached GetAll reply. Text is a
+                // different interface and is never requested by this projection.
+                // Protected grid names must not be included in a bulk reply.
+                let reply = zbus::block_on(self.connection.inner().call_method(
+                    Some(target.bus_name.as_str()),
+                    target.object_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "GetAll",
+                    &("org.a11y.atspi.Accessible",),
+                ))
+                .map_err(|error| native_failure("Accessible.GetAll", &target, error))?;
+                let mut properties: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
+                    reply
+                        .body()
+                        .deserialize()
+                        .map_err(|error| native_failure("Accessible.GetAll", &target, error))?;
+                (
+                    properties
+                        .remove("Name")
+                        .and_then(|value| String::try_from(value).ok()),
+                    properties
+                        .remove("AccessibleId")
+                        .and_then(|value| String::try_from(value).ok()),
+                    properties
+                        .remove("ChildCount")
+                        .and_then(|value| i32::try_from(value).ok())
+                        .unwrap_or(-1),
+                )
+            } else {
+                (
+                    (!redact_grid)
+                        .then(|| zbus::block_on(accessible.name()).ok())
+                        .flatten(),
+                    zbus::block_on(accessible.accessible_id()).ok(),
+                    zbus::block_on(accessible.child_count()).unwrap_or(-1),
+                )
+            };
         let description = (!redact_grid && purpose == CapturePurpose::Observation)
             .then(|| zbus::block_on(accessible.description()).ok())
             .flatten();
         let attributes = attributes.unwrap_or_default();
-        let accessible_id = zbus::block_on(accessible.accessible_id()).ok();
-        let child_count = zbus::block_on(accessible.child_count()).unwrap_or(-1);
         let bounds = if interfaces.contains(Interface::Component) {
             self.component_proxy(&target)
                 .and_then(|proxy| {
@@ -2126,6 +2170,7 @@ impl LinuxBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_tree(
         &self,
         root: NativeRef,
