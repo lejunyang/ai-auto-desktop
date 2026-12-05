@@ -492,8 +492,14 @@ public:
 
 private:
     bool UpdateWindows();
-    bool IsDragIcon(Window window, const XWindowAttributes &attributes) const;
-    std::optional<Window> UnderDragIcons(int x, int y) const;
+    // Count the same-client, post-press DND windows that can still receive the
+    // drop (nonempty input shape). None of them is trusted as feedback when
+    // more than one exists. std::nullopt means a query failed and the caller
+    // must reject rather than guess.
+    std::optional<std::size_t> CountInputCapableDnd() const;
+    bool IsDragIcon(Window window, const XWindowAttributes &attributes,
+                    std::size_t input_capable_dnd) const;
+    std::optional<Window> UnderDragIcons(int x, int y, std::size_t input_capable_dnd) const;
 
     Display *display_;
     Window root_;
@@ -2026,28 +2032,61 @@ bool DragHitTest::UpdateWindows() {
     return true;
 }
 
-bool DragHitTest::IsDragIcon(Window window, const XWindowAttributes &attributes) const {
+std::optional<std::size_t> DragHitTest::CountInputCapableDnd() const {
+    if (!shape_input_) return std::nullopt;
+    std::size_t input_capable = 0;
+    for (const Window window : created_) {
+        if (!mapped_.count(window) || (window & ~resource_mask_) != source_owner_) continue;
+        XWindowAttributes attributes{};
+        g_x_error = false;
+        if (!XGetWindowAttributes(display_, window, &attributes) || g_x_error) return std::nullopt;
+        if (!attributes.override_redirect || attributes.c_class != InputOutput) continue;
+        const auto type = ReadProperty32(display_, window, window_type_, XA_ATOM, 8);
+        if (!type) return std::nullopt;
+        if (type->values.empty() || type->values.front() != dnd_type_) continue;
+        const Window owner = XGetSelectionOwner(display_, dnd_selection_);
+        if (g_x_error) return std::nullopt;
+        if (owner == None || owner == window || (owner & ~resource_mask_) != source_owner_) continue;
+        int rects_count = -1, order = 0;
+        XRectangle *rects = XShapeGetRectangles(display_, window, ShapeInput, &rects_count, &order);
+        if (rects) XFree(rects);
+        if (g_x_error || rects_count < 0) return std::nullopt;
+        // An empty input shape cannot receive the drop, so it never competes
+        // with the real feedback window.
+        if (rects_count == 0) continue;
+        ++input_capable;
+    }
+    return input_capable;
+}
+
+bool DragHitTest::IsDragIcon(Window window, const XWindowAttributes &attributes,
+                             std::size_t input_capable_dnd) const {
     if (!resource_mask_ || (window & ~resource_mask_) != source_owner_ ||
         !attributes.override_redirect || attributes.c_class != InputOutput ||
         !created_.count(window) || !mapped_.count(window)) return false;
-    const auto type = ReadProperty32(display_, window, window_type_, XA_ATOM, 8);
-    if (!type) return false;
-    if (!type->values.empty() && type->values.front() == dnd_type_) {
-        // GTK's visual proxy can have a nonempty input shape. Tie it to
-        // the source X client's live XDND selection as well as its type.
-        const Window owner = XGetSelectionOwner(display_, dnd_selection_);
-        if (!g_x_error && owner != None && owner != window && (owner & ~resource_mask_) == source_owner_) {
-            return true;
-        }
-    }
     if (!shape_input_) return false;
     int count = -1, order = 0;
     XRectangle *rects = XShapeGetRectangles(display_, window, ShapeInput, &count, &order);
     if (rects) XFree(rects);
-    return !g_x_error && count == 0;
+    if (g_x_error || count < 0) return false;
+    // A window with an empty input shape never receives the drop; X and GTK
+    // both look through it, so skipping it cannot change input routing.
+    if (count == 0) return true;
+    const auto type = ReadProperty32(display_, window, window_type_, XA_ATOM, 8);
+    if (!type) return false;
+    if (type->values.empty() || type->values.front() != dnd_type_) return false;
+    // GTK's visual proxy can have a nonempty input shape. Tie it to the
+    // source X client's live XDND selection as well as its type. It is only
+    // trusted as this drag's feedback when no second input-capable DND window
+    // exists; otherwise the drop could route to either and we refuse to guess.
+    const Window owner = XGetSelectionOwner(display_, dnd_selection_);
+    if (g_x_error) return false;
+    if (owner == None || owner == window || (owner & ~resource_mask_) != source_owner_) return false;
+    return input_capable_dnd == 1;
 }
 
-std::optional<Window> DragHitTest::UnderDragIcons(int x, int y) const {
+std::optional<Window> DragHitTest::UnderDragIcons(int x, int y,
+                                                  std::size_t input_capable_dnd) const {
     Window root = None, parent = None, *children = nullptr;
     unsigned count = 0;
     if (!XQueryTree(display_, root_, &root, &parent, &children, &count) || g_x_error ||
@@ -2084,7 +2123,7 @@ std::optional<Window> DragHitTest::UnderDragIcons(int x, int y) const {
             }
             if (!contains) continue;
         }
-        const bool icon = IsDragIcon(window, attributes);
+        const bool icon = IsDragIcon(window, attributes, input_capable_dnd);
         if (g_x_error) {
             hit.reset();
             break;
@@ -2120,9 +2159,14 @@ std::optional<DragHit> DragHitTest::At(int x, int y, const WindowGeometryProof &
     // The hit query drains map notifications for windows already on screen.
     if (!branch || !UpdateWindows()) return std::nullopt;
     if (created_.count(*branch)) {
+        const auto input_capable_dnd = CountInputCapableDnd();
+        if (!input_capable_dnd) return std::nullopt;
         XWindowAttributes attributes{};
+        g_x_error = false;
         if (!XGetWindowAttributes(display_, *branch, &attributes) || g_x_error) return std::nullopt;
-        if (IsDragIcon(*branch, attributes)) branch = UnderDragIcons(x, y);
+        if (IsDragIcon(*branch, attributes, *input_capable_dnd)) {
+            branch = UnderDragIcons(x, y, *input_capable_dnd);
+        }
     }
     if (!branch || g_x_error) return std::nullopt;
     DragHit hit;
