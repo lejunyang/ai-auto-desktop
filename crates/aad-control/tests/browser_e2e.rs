@@ -579,6 +579,7 @@ fn a_recorded_browser_task_replays_as_saved_steps() {
         body_limit: 0,
         max_bytes: 1 << 20,
         follow_popups: false,
+        checkpoints: false,
     })
     .unwrap();
     let finish = Arc::new(AtomicBool::new(false));

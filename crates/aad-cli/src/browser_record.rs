@@ -201,6 +201,7 @@ pub fn run(command: &Command) -> recording::Result<Value> {
                     body_limit: args.body_limit,
                     max_bytes: args.max_bytes,
                     follow_popups: !args.no_follow_popups,
+                    checkpoints: true,
                 },
                 None,
             )?;

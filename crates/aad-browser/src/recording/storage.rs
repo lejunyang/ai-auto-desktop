@@ -66,14 +66,32 @@ impl Storage {
 }
 
 pub fn control(out: &std::path::Path, kind: &str, note: Option<&str>) -> Result<()> {
+    let manifest = active_manifest(out)?;
+    if note.is_some_and(|note| note.len() > 4096) {
+        return Err("note exceeds 4096 bytes".into());
+    }
+    append(out, json!({"session_id":manifest["session_id"],"kind":kind,"note":note}))
+}
+
+/// Append an explicit wait checkpoint command. The recorder reads the
+/// manifest's `checkpoints` capability before honoring it.
+pub fn checkpoint(out: &std::path::Path, checkpoint: &Value) -> Result<()> {
+    let manifest = active_manifest(out)?;
+    append(
+        out,
+        json!({"session_id":manifest["session_id"],"kind":"checkpoint","checkpoint":checkpoint}),
+    )
+}
+
+fn active_manifest(out: &std::path::Path) -> Result<Value> {
     let manifest: Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json"))?)?;
     if manifest["kind"] != "BrowserRecording" || manifest["status"] != "recording" {
         return Err("not an active browser recording".into());
     }
-    if note.is_some_and(|note| note.len() > 4096) {
-        return Err("note exceeds 4096 bytes".into());
-    }
-    let value = json!({"session_id":manifest["session_id"],"kind":kind,"note":note});
+    Ok(manifest)
+}
+
+fn append(out: &std::path::Path, value: Value) -> Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
