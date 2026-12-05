@@ -327,6 +327,7 @@ fn collect_frames(
                 {
                     return Err(protocol("invalid helper stroke measurement"));
                 }
+                validate(&value)?;
             } else {
                 return Err(protocol("unknown helper frame"));
             }
@@ -601,6 +602,22 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             // frame caused the protocol loop to stop.
             output.extend_from_slice(&frames);
             let dispatched = helper_dispatched(&output);
+            if let Some(timed) = &mut timed {
+                for value in frames
+                    .split(|byte| *byte == b'\n')
+                    .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                    .filter(|value| value["event"] == "stroke")
+                {
+                    if let Err(error) = timed.observe(&value) {
+                        return Err(with_helper_receipt(
+                            error
+                                .with_effect("unknown")
+                                .with_detail("dispatch_started", json!(dispatched)),
+                            &output,
+                        ));
+                    }
+                }
+            }
             let error = if matches!(validation, Validation::Inline(_)) {
                 if let Some(code) = helper_error_code(&output) {
                     error.with_detail("helper_code", json!(code))
@@ -677,6 +694,78 @@ printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
         assert!(String::from_utf8(output.stdout)
             .unwrap()
             .contains("\"up_ms\":115"));
+    }
+
+    #[test]
+    fn timed_typing_receipts_read_normal_and_cleanup_stroke_frames() {
+        use aad_platform::input_timing::{plan_typing, TypingRequest};
+        for cancel in [false, true] {
+            let progress = r#"{"event":"input_progress","unit":"codepoint","delivered":1,"total":1,"proven_window":42,"released":true}"#;
+            let stroke = r#"{"event":"stroke","index":0,"down_ms":0,"up_ms":100}"#;
+            let script = Script::new(&format!(
+                r#"
+trap 'printf "%s\n" '\''{stroke}'\'' '\''{progress}'\''; exit 0' TERM
+printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
+IFS= read -r ack || exit 1
+[ "$ack" = "ack {NONCE} 0 250" ] || exit 2
+printf '{{"event":"dispatch_started"}}\n'
+if [ "{cancel}" = "true" ]; then sleep 10; else
+printf '%s\n' '{stroke}' '{progress}'
+printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
+fi
+"#
+            ));
+            let mut timing = TimedTyping::new(
+                plan_typing(TypingRequest {
+                    chars: &['a'],
+                    seed: 42,
+                    speed: 1.0,
+                    typo: false,
+                })
+                .unwrap(),
+                1.0,
+                false,
+                Instant::now() + Duration::from_secs(3),
+            );
+            let token = CancellationToken::new();
+            let cancellation = token.clone();
+            let thread = std::thread::spawn(move || {
+                if cancel {
+                    std::thread::sleep(Duration::from_millis(100));
+                    cancellation.cancel();
+                }
+            });
+            let result = run(Request {
+                path: &script.0,
+                args: &[],
+                nonce: NONCE,
+                payload: None,
+                plan: None,
+                handshakes: 1,
+                poll: Duration::from_millis(1),
+                cleanup_grace: RELEASE_RESERVE,
+                deadline: timing.dispatch_deadline(),
+                token: Some(&token),
+                validation: Validation::Inline(&|_| Ok(())),
+                timing: None,
+                timed: Some(&mut timing),
+            });
+            thread.join().unwrap();
+            if cancel {
+                let error = result.err().unwrap();
+                assert_eq!(error.code, "DRIVER.CANCELLED");
+                timing.progress(&error.details["input_progress"], false);
+                assert_eq!(timing.receipt()["phase"], "dispatch");
+            } else {
+                let output = result.unwrap();
+                assert!(output.status.success());
+                timing
+                    .complete(&helper_progress(&output.stdout).unwrap())
+                    .unwrap();
+            }
+            assert_eq!(timing.receipt()["measured_hold_ms"]["max"], 100);
+            assert_eq!(timing.receipt()["held_released"], true);
+        }
     }
 
     #[test]
