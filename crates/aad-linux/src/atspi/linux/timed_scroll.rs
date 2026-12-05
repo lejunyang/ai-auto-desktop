@@ -1,5 +1,8 @@
 use super::*;
-use crate::atspi::{timed_scroll::CLEANUP, TimedScrollRequest};
+use crate::atspi::{
+    timed_scroll::{CLEANUP, VERIFICATION_GROUP_NOTCHES},
+    TimedScrollRequest,
+};
 use aad_platform::input_timing::{plan_scroll, SCROLL_PLANNER_VERSION};
 use std::fmt::Write as _;
 
@@ -40,6 +43,7 @@ impl LinuxBackend {
             "planner_version": SCROLL_PLANNER_VERSION, "seed": seed, "speed": timing.speed,
             "notches": notches, "intervals_ms": plan.intervals_ms,
             "planned_duration_ms": plan.duration_ms(),
+            "verification_group_notches": VERIFICATION_GROUP_NOTCHES,
         });
         let run = || {
             self.check_cancelled(false)?;

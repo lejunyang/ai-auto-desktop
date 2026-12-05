@@ -193,6 +193,12 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturePurpose {
+    Observation,
+    ScrollProof,
+}
+
 pub trait AtspiBackend: Send + Sync {
     #[doc(hidden)]
     fn observe_x11_windows(
@@ -287,6 +293,19 @@ pub trait AtspiBackend: Send + Sync {
             "DRIVER.ACTION_UNSUPPORTED",
             "scoped capture is unavailable",
         ))
+    }
+    /// A fresh complete tree for scroll identity, protection and hit proof.
+    /// Backends without a proof projection retain the ordinary full capture.
+    fn capture_scroll_proof(
+        &self,
+        application: &Map<String, Value>,
+        _root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        deadline: Instant,
+        _purpose: CapturePurpose,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        self.capture(application, max_depth, max_nodes, deadline)
     }
     fn focus(
         &self,
@@ -1048,7 +1067,7 @@ impl AtspiProvider {
         deadline: Instant,
         pinned: Option<&WindowAnchor>,
     ) -> Result<Record, AutomationError> {
-        let mut raw = match scope.as_ref() {
+        let raw = match scope.as_ref() {
             Some(scope) => {
                 self.backend
                     .capture_scope(selector, &scope.root, max_depth, max_nodes, deadline)?
@@ -1057,6 +1076,19 @@ impl AtspiProvider {
                 .backend
                 .capture(selector, max_depth, max_nodes, deadline)?,
         };
+        self.record_capture(raw, selector, max_depth, max_nodes, scope, deadline, pinned)
+    }
+
+    fn record_capture(
+        &self,
+        mut raw: BackendSnapshot,
+        selector: &Map<String, Value>,
+        max_depth: u32,
+        max_nodes: usize,
+        scope: Option<Scope>,
+        deadline: Instant,
+        pinned: Option<&WindowAnchor>,
+    ) -> Result<Record, AutomationError> {
         if raw.nodes.len() > max_nodes {
             return Err(driver_error(
                 "DRIVER.ACTION_FAILED",
@@ -3943,6 +3975,9 @@ mod tests {
         path_supported: bool,
         scroll_supported: bool,
         scroll_failure: u8,
+        scroll_metadata: Option<(Option<String>, Option<String>)>,
+        scroll_metadata_changed: bool,
+        scroll_proof_purposes: Arc<Mutex<Vec<CapturePurpose>>>,
         path_changed_after: usize,
         path_window_visibility: u8,
         drag_windows: bool,
@@ -4045,6 +4080,17 @@ mod tests {
                     ("coordinate_space".into(), json!("screen")),
                 ]),
             };
+            if object_path == "/org/a11y/save" {
+                if let Some((description, value)) = &self.scroll_metadata {
+                    node.description = description.clone();
+                    node.value = value.clone();
+                }
+                if self.scroll_metadata_changed && self.writes.load(Ordering::SeqCst) > 0 {
+                    node.description = Some("Changed description".into());
+                    node.value = Some("Changed value".into());
+                    node.actions.retain(|action| action != "invoke");
+                }
+            }
             if self.writes.load(Ordering::SeqCst) > 0 && object_path == "/org/a11y/save" {
                 match self.scroll_failure {
                     4 => {
@@ -4427,6 +4473,27 @@ mod tests {
             }
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"point": {"x": point.0, "y": point.1}, "gesture": format!("{gesture:?}")}))
+        }
+        fn capture_scroll_proof(
+            &self,
+            application: &Map<String, Value>,
+            root: &NativeRef,
+            max_depth: u32,
+            max_nodes: usize,
+            deadline: Instant,
+            purpose: CapturePurpose,
+        ) -> Result<BackendSnapshot, AutomationError> {
+            self.scroll_proof_purposes.lock().unwrap().push(purpose);
+            let mut snapshot =
+                self.capture_scope(application, root, max_depth, max_nodes, deadline)?;
+            if purpose == CapturePurpose::ScrollProof {
+                for node in &mut snapshot.nodes {
+                    node.description = None;
+                    node.value = None;
+                    node.actions.retain(|action| action != "invoke");
+                }
+            }
+            Ok(snapshot)
         }
         fn check_timed_scroll_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
             if self.scroll_supported {
@@ -6100,7 +6167,7 @@ mod tests {
     }
 
     #[test]
-    fn timed_scroll_rechecks_the_original_container_before_every_detent() {
+    fn timed_scroll_rechecks_group_starts_and_cancels_between_them() {
         for failure in 0..=6 {
             let backend = Arc::new(FakeBackend {
                 depth: 2,
@@ -6115,7 +6182,7 @@ mod tests {
             let result = provider.invoke_cancellable(
                 "desktop.linux_atspi.pointer_gesture@1",
                 json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
-                    "locator":locator(),"scroll":{"direction":"left","notches":3},
+                    "locator":locator(),"scroll":{"direction":"left","notches":7},
                     "fraction":{"fx":0.25,"fy":0.5},"input_timing":{"seed":42,"speed":2}}),
                 Some(Duration::from_secs(2)), &token,
             );
@@ -6124,16 +6191,135 @@ mod tests {
                 assert_eq!(result["backend_result"]["button"], 6);
                 assert_eq!(result["backend_result"]["point"], json!([20, 30]));
                 assert_eq!(result["backend_result"]["seed"], 42);
-                assert_eq!(backend.writes.load(Ordering::SeqCst), 3);
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 7);
             } else {
                 let error = result.unwrap_err();
                 assert_eq!(error.effect, "unknown", "{error:?}");
-                assert_eq!(error.details["input_progress"]["delivered"], 1, "{error:?}");
+                let delivered = if failure == 3 { 1 } else { 3 };
+                assert_eq!(
+                    error.details["input_progress"]["delivered"], delivered,
+                    "{error:?}"
+                );
                 assert_eq!(error.details["input_progress"]["released"], true);
-                assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+                assert_eq!(backend.writes.load(Ordering::SeqCst), delivered);
             }
             // The action refreshes publicly once; phase reads stay private.
             assert_eq!(provider.state.lock().unwrap().revision, 2);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_collects_only_before_moving_and_at_group_starts() {
+        for notches in [1usize, 2, 3, 4, 7, 30] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            provider.invoke(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":locator(),"scroll":{"direction":"down","notches":notches},
+                    "input_timing":{"seed":42,"speed":1}}),
+                Some(Duration::from_secs(2)),
+            ).unwrap();
+            assert_eq!(backend.writes.load(Ordering::SeqCst), notches);
+            // Public observe + initial action refresh + pre-motion proof + groups.
+            assert_eq!(
+                backend.captures.load(Ordering::SeqCst),
+                3 + notches.div_ceil(3)
+            );
+            assert_eq!(provider.state.lock().unwrap().revision, 2);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_metadata_locators_keep_full_reads_even_for_null() {
+        for condition in [
+            json!({"description":"Save the document"}),
+            json!({"description":null}),
+            json!({"value":"original"}),
+            json!({"value":null}),
+            json!({"actions":["invoke"]}),
+        ] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                scroll_metadata: Some((
+                    (condition.get("description") != Some(&Value::Null))
+                        .then(|| "Save the document".into()),
+                    (condition["value"] == "original").then(|| "original".into()),
+                )),
+                scroll_metadata_changed: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let mut selected = locator();
+            selected
+                .as_object_mut()
+                .unwrap()
+                .extend(condition.as_object().unwrap().clone());
+            let error = provider.invoke(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":selected,"scroll":{"direction":"down","notches":7},
+                    "input_timing":{"seed":42,"speed":1}}),
+                Some(Duration::from_secs(2)),
+            ).unwrap_err();
+            assert_eq!(
+                error.code, "DRIVER.STALE_SNAPSHOT",
+                "{condition}: {error:?}"
+            );
+            assert_eq!(error.details["input_progress"]["delivered"], 3);
+            let purposes = backend.scroll_proof_purposes.lock().unwrap();
+            assert_eq!(*purposes, vec![CapturePurpose::Observation; 3]);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_scoped_proof_keeps_authorization_and_full_window_visibility() {
+        for mode in [1, 2, 3, 6, 7] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: mode,
+                scroll_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let scoped = provider.invoke("desktop.linux_atspi.snapshot_scope@1", json!({
+                "target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                "locator":locator()
+            }), Some(Duration::from_secs(2))).unwrap();
+            let result = provider.invoke("desktop.linux_atspi.pointer_gesture@1", json!({
+                "target":{"snapshot_id":scoped["snapshot_id"],"revision":scoped["revision"],"node_id":"n2"},
+                "locator":locator(),"scroll":{"direction":"down","notches":3},
+                "input_timing":{"seed":42,"speed":1}
+            }), Some(Duration::from_secs(2)));
+            if matches!(mode, 1 | 6) {
+                result.unwrap();
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 3);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.code,
+                    match mode {
+                        2 => "DRIVER.POINT_NOT_PROVEN",
+                        3 => "DRIVER.SNAPSHOT_TRUNCATED",
+                        _ => "DRIVER.STALE_SNAPSHOT",
+                    },
+                    "mode {mode}: {error:?}"
+                );
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+            }
+            let current = provider.state.lock().unwrap().current.clone().unwrap();
+            assert!(current.scope.is_some());
+            assert_eq!(current.members.len(), 1);
         }
     }
 

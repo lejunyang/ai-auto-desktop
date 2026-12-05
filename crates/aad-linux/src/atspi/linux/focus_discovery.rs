@@ -229,6 +229,7 @@ impl LinuxBackend {
         max_depth: u32,
         max_nodes: usize,
         input: Option<&InputSupport>,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<(), AutomationError> {
         let Some((application, process_id)) = application_identity(&snapshot.application) else {
@@ -297,6 +298,7 @@ impl LinuxBackend {
                 &snapshot.application,
                 input,
                 snapshot.qt_x11_windows.as_deref(),
+                purpose,
                 deadline,
             ) else {
                 return Ok(());
@@ -316,6 +318,7 @@ impl LinuxBackend {
             available,
             input,
             snapshot.qt_x11_windows.as_deref(),
+            purpose,
             deadline,
         ) else {
             return Ok(());

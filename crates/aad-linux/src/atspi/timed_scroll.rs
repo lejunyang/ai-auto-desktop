@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const CLEANUP: Duration = Duration::from_millis(250);
+pub(super) const VERIFICATION_GROUP_NOTCHES: usize = 3;
 
 pub(super) fn unsupported() -> AutomationError {
     driver_error(
@@ -68,16 +69,60 @@ impl AtspiProvider {
         original_args.insert("target".into(), super::target(fresh, id));
         let expected_window = window.clone();
         let validator = self.private_validator();
+        // An application observation still re-resolves across that application.
+        // A scoped observation needs the containing window for sibling occlusion.
+        let proof_root = if original.scope.is_some() {
+            expected_window.native.clone()
+        } else {
+            NativeRef {
+                bus_name: original.public["application"]["bus_name"]
+                    .as_str()
+                    .expect("normalized application bus")
+                    .into(),
+                object_path: original.public["application"]["object_path"]
+                    .as_str()
+                    .expect("normalized application path")
+                    .into(),
+            }
+        };
+        let locator = parse_locator(args.get("locator"))?;
+        // Null predicates also need their real fresh values. Preserve every
+        // locator condition when proving uniqueness in the original scope.
+        let purpose = if ["description", "value", "actions"]
+            .iter()
+            .any(|field| locator.contains_key(*field))
+        {
+            CapturePurpose::Observation
+        } else {
+            CapturePurpose::ScrollProof
+        };
         let validation_deadline = deadline - CLEANUP;
-        let validate = Arc::new(move |_| {
+        let validate = Arc::new(move |phase| {
             if let Some(token) = &validator.cancellation {
                 token.check()?;
             }
             remaining(validation_deadline, false)?;
-            let now = validator.capture_scoped_with_window(
+            // Phase 0 proves the target before moving. Phases 1/4/7... prove
+            // each group's first detent; the helper still guards every ACK and
+            // atomic dispatch. A changed sibling can receive up to two detents.
+            if phase > 0 && (phase - 1) % VERIFICATION_GROUP_NOTCHES != 0 {
+                return Ok(());
+            }
+            let raw = validator.backend.capture_scroll_proof(
                 &original.application_selector,
-                original.max_depth,
-                original.max_nodes,
+                &proof_root,
+                MAX_DEPTH,
+                MAX_NODES,
+                validation_deadline,
+                purpose,
+            )?;
+            // Capture the complete tree once, but retain the original scope
+            // membership for locator resolution and observation authorization.
+            let now = validator.record_capture(
+                raw,
+                &original.application_selector,
+                MAX_DEPTH,
+                MAX_NODES,
                 original.scope.clone(),
                 validation_deadline,
                 Some(&expected_window),
@@ -89,23 +134,9 @@ impl AtspiProvider {
             if parse_bounds(node.get("bounds"))? != bounds {
                 return Err(stale("timed scroll container geometry changed"));
             }
-            // Include the whole window so a sibling outside the scoped tree
-            // cannot cover the authorized container unnoticed.
-            let expanded =
-                validator.private_window_record(&now, &id, "timed scroll", validation_deadline)?;
-            let (visibility, id) = expanded
-                .as_ref()
-                .map_or((&now, id.as_str()), |(record, id)| (record, id.as_str()));
-            let visible_node = visibility.public["nodes"]
-                .as_array()
-                .expect("normalized nodes")
-                .iter()
-                .find(|node| node["node_id"] == id)
-                .expect("normalized handle");
-            require_scroll_input(visible_node)?;
             validator.validate_path_point(
-                visibility,
-                id,
+                &now,
+                &id,
                 point,
                 Some(&expected_window.native),
                 validation_deadline,
