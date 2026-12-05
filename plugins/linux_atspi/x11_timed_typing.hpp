@@ -191,17 +191,18 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
         if (const auto problem = ValidateSegment(token, i, deadline, [&] { return live(stroke, false); },
                                                  1, true, i == 0 ? &confirmation : nullptr); !problem.empty())
             return finish(problem);
-        auto down = TypingClock::now();
         const auto problem = AtomicBurst(display, [&] { return live(stroke, false); }, [&] {
             held = stroke.code;
             held_shift = stroke.shift ? shift : 0;
             progress.RecordKey(held, binding, held_shift);
             MarkDispatchStarted(dispatched);
             if (held_shift && !XTestFakeKeyEvent(display, held_shift, True, 0)) return false;
-            down = TypingClock::now();
             return XTestFakeKeyEvent(display, held, True, 0) != 0;
         }, [&] { ReleaseKeystroke(display, held, held_shift); });
         if (!problem.empty()) return finish(problem);
+        // XSync in the down burst has confirmed server processing. Start the
+        // full hold here so scheduling/transport delay cannot shorten it.
+        const auto down = TypingClock::now();
         if (i == 0) start = down;
         ++progress.delivered;
         if (const auto problem = wait(down + TypingMs(plan.strokes[i].hold), stroke, true); !problem.empty())
