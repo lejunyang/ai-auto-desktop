@@ -47,6 +47,8 @@ aad review ./draft-run-001.ndjson
 
 每次运行给日志取一个新名字。比如第 53 步是检查回执：如检查失败，先看业务订单，再决定是否继续。如果进程在提交期间被杀，`review` 给出 `unconfirmed_action` 和 `effect: unknown`。先用订单号查清楚，别直接从头再跑。有 `run.finished` 时查看最终状态；没有时 `no_final_event` 也可能是流程仍在运行。未写完的最后一行会单独标出；中间丢行、混入其他运行的日志会报错。
 
+等待预算用完而条件仍未满足时，`aad run` 和日志里的错误仍是 `STEP.CHECK_FAILED`，消息会写出步骤、页面上的元素文字和预算，例如 `wait_validation 等待「校验完成」出现，2 秒内未满足`；`details.wait` 给出 `reason: timeout`、`budget_ms`、字段、定位器、属性和期望值。`aad review` 从 `action.failed` 回读同一份摘要，并用 `stopped_because: wait_timeout` 说明本次运行停在这里。不带 `within_ms` 的一次性断言、取消、歧义和更早的运行级超时仍按原诊断报告。
+
 想知道长任务慢在哪一步，查看 `aad review` 的 `slowest_steps`。它从这份运行日志挑出耗时最长的五次已结束步骤，给出步骤名、毫秒数、成功或失败状态和日志事件号。同一个步骤在循环里运行多次时，可按事件号找到那一次。
 
 ## 本机实测
