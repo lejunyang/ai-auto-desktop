@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
-import {fixture} from './fixture.mjs';
+import {cli, fixture} from './fixture.mjs';
 
 const exec=promisify(execFile);
 async function waitFor(check) {
@@ -30,7 +30,7 @@ test('a browser-owned GTK4 Save dialog writes the authorized new file on X11', {
   const dialog=await active();
   const dest=join(root,'new 文 件.txt'),existing=join(root,'existing.txt');
   await writeFile(existing,'original');
-  const save=file=>exec(process.env.AAD_TEST_CLI,['--compact','browser','save-as','--cdp-port',String(page.port),
+  const save=file=>exec(cli,['--compact','browser','save-as','--cdp-port',String(page.port),
     '--page',page.target.id,'--allow-input','--allow-save-dir',root,'--file',file],{
     env:{...process.env,AAD_CONTROL_LEASE_DIR:join(root,'leases')}});
   await assert.rejects(save(existing));

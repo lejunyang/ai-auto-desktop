@@ -44,6 +44,13 @@ pub fn error(code: &str, message: impl Into<String>) -> AutomationError {
     AutomationError::new(code, message).with_effect("not_applied")
 }
 
+fn click_timing_unsupported() -> AutomationError {
+    error(
+        "CONTROL.ACTION_UNSUPPORTED",
+        "timed clicks require the Linux AT-SPI X11 backend",
+    )
+}
+
 #[derive(Clone)]
 pub struct BackendResource {
     pub resource: Resource,
@@ -80,11 +87,27 @@ pub trait Backend: Send + Sync {
         ))
     }
     fn capabilities(&self) -> Vec<String>;
-    /// Opt in only when native snapshots can remain valid independently for
-    /// multiple resources and `drag_between` revalidates both endpoints. This
-    /// also enables bounded, per-resource observation retention in the session.
+    /// Report an explicit action's backend prerequisite before the generic
+    /// capability check. Discovery can omit an unavailable action.
+    fn check_action_support(
+        &self,
+        _snapshot: &Value,
+        action: &Action,
+        _cross_resource: bool,
+    ) -> Result<()> {
+        if action.has_click_timing() {
+            return Err(click_timing_unsupported());
+        }
+        Ok(())
+    }
+    /// Whether `drag_between` can execute and revalidate both endpoints.
     fn supports_cross_resource_drag(&self) -> bool {
         false
+    }
+    /// Opt in when the provider can keep independent native snapshots for
+    /// multiple resources, even when it cannot dispatch a cross-resource drag.
+    fn retains_resource_observations(&self) -> bool {
+        self.supports_cross_resource_drag()
     }
     /// A single gesture between two observations of this provider. No default
     /// fallback is safe: the usual `act` method only sees the source snapshot.
@@ -1079,7 +1102,7 @@ impl Session {
         request: &Request,
         cancellation: aad_runtime::CancellationToken,
     ) -> Response {
-        let result = self.run(request, cancellation);
+        let result = self.run(request, cancellation, None);
         let applied = match request.operation {
             Operation::CollectTable { .. } => result
                 .as_ref()
@@ -1117,6 +1140,7 @@ impl Session {
         &self,
         request: &Request,
         cancellation: aad_runtime::CancellationToken,
+        download_source: Option<&mut Option<browser::export::DownloadSource>>,
     ) -> Result<Value> {
         if request.request_id.is_empty()
             || request.request_id.len() > 128
@@ -1228,7 +1252,7 @@ impl Session {
                 if self.closed.load(Ordering::SeqCst) {
                     return Err(error("CONTROL.SESSION_CLOSED", "session is closed"));
                 }
-                self.dispatch(&request.operation, &context)
+                self.dispatch(&request.operation, &context, download_source)
             });
             let tracked = track
                 .filter(|_| context.phase.load(Ordering::SeqCst) == 1)
@@ -1269,7 +1293,12 @@ impl Session {
             .is_none_or(|ids| ids.contains(id))
     }
 
-    fn dispatch(&self, operation: &Operation, context: &Context) -> Result<Value> {
+    fn dispatch(
+        &self,
+        operation: &Operation,
+        context: &Context,
+        download_source: Option<&mut Option<browser::export::DownloadSource>>,
+    ) -> Result<Value> {
         match operation {
             Operation::BrowserNetwork { resource_id, limit } => {
                 if *limit == 0 || *limit > 500 {
@@ -1285,11 +1314,11 @@ impl Session {
                 "expires_in_ms": self.lifetime.saturating_sub(self.created.elapsed()).as_millis(),
                 "session_usable": !self.is_closed() && self.created.elapsed() < self.lifetime
                     && self.state.lock().unwrap().requests.len() < self.max_requests,
-                "allow_input": self.policy.allow_input,"allow_secret_input":self.policy.allow_secret_input,"secret_bindings":if self.policy.allow_secret_input { self.policy.secret_bindings.names() } else { Vec::new() },"upload_dirs": self.policy.upload_roots,"save_dirs":self.policy.save_roots,"cookie_values": self.policy.allow_cookie_values,"observation_retention":if self.backends.values().any(|b| self.allowed_provider(b.name()) && b.supports_cross_resource_drag()) { "provider_declared" } else { "until_next_observation_or_input_attempt" },"observation_ttl_ms":self.observation_ttl.as_millis(),"max_requests":self.max_requests,"input_lease":"exclusive_cooperating_session","input_lease_scope":"os_user","providers": self.backends.values().filter(|b| self.allowed_provider(b.name()))
+                "allow_input": self.policy.allow_input,"allow_secret_input":self.policy.allow_secret_input,"secret_bindings":if self.policy.allow_secret_input { self.policy.secret_bindings.names() } else { Vec::new() },"upload_dirs": self.policy.upload_roots,"save_dirs":self.policy.save_roots,"cookie_values": self.policy.allow_cookie_values,"observation_retention":if self.backends.values().any(|b| self.allowed_provider(b.name()) && b.retains_resource_observations()) { "provider_declared" } else { "until_next_observation_or_input_attempt" },"observation_ttl_ms":self.observation_ttl.as_millis(),"max_requests":self.max_requests,"input_lease":"exclusive_cooperating_session","input_lease_scope":"os_user","providers": self.backends.values().filter(|b| self.allowed_provider(b.name()))
                     .map(|b| json!({"provider": b.name(), "actions": b.capabilities(), "reads": b.reads(),
                         "cross_resource_drag": b.supports_cross_resource_drag(),
-                        "observation_retention": if b.supports_cross_resource_drag() { "latest_per_resource_until_input_attempt" } else { "until_next_observation_or_input_attempt" },
-                        "max_retained_observations": if b.supports_cross_resource_drag() { MAX_RESOURCE_OBSERVATIONS } else { 1 }
+                        "observation_retention": if b.retains_resource_observations() { "latest_per_resource_until_input_attempt" } else { "until_next_observation_or_input_attempt" },
+                        "max_retained_observations": if b.retains_resource_observations() { MAX_RESOURCE_OBSERVATIONS } else { 1 }
                     })).collect::<Vec<_>>(),
                 "unavailable": self.failures}),
             )),
@@ -1494,7 +1523,8 @@ impl Session {
                         .unwrap()
                         .iter()
                         .find(|n| n["node_id"] == id)
-                        .ok_or_else(|| error("CONTROL.STALE_TARGET", "node was not observed"))
+                        .filter(|n| n["provenance"]["scope_context"] != true)
+                        .ok_or_else(|| error("CONTROL.STALE_TARGET", "node was not observed inside the action scope"))
                 };
                 let mut node = observed(&target.node_id)?;
                 let mut folder_node;
@@ -1555,7 +1585,7 @@ impl Session {
                 let backend = &self.backends[&observation.provider];
                 let mut drag_destination = None;
                 if let Action::Drag { to, path, .. } = action {
-                    if !backend.supports_cross_resource_drag()
+                    if !backend.retains_resource_observations()
                         && (to.session_id != target.session_id
                             || to.resource_id != target.resource_id
                             || to.observation_id != target.observation_id)
@@ -1591,18 +1621,10 @@ impl Session {
                                 "truncated destination observation cannot authorize input",
                             ));
                         }
-                        if node["provenance"]["scope_context"] == true
-                            || destination_node["provenance"]["scope_context"] == true
-                        {
+                        if destination_node["provenance"]["scope_context"] == true {
                             return Err(error(
                                 "CONTROL.STALE_TARGET",
                                 "drag endpoints must be inside their observed scopes",
-                            ));
-                        }
-                        if !backend.node_capabilities(&destination_node).iter().any(|name| name == "drag") {
-                            return Err(error(
-                                "CONTROL.ACTION_UNSUPPORTED",
-                                "observed destination does not expose drag",
                             ));
                         }
                         drag_destination = Some((destination, destination_node));
@@ -1627,6 +1649,15 @@ impl Session {
                         for anchor in path {
                             observed(&anchor.target.node_id)?;
                         }
+                    }
+                }
+                backend.check_action_support(&observation.raw, action, drag_destination.is_some())?;
+                if let Some((_, destination_node)) = &drag_destination {
+                    if !backend.supports_cross_resource_drag() {
+                        return Err(error("CONTROL.ACTION_UNSUPPORTED", "this provider cannot drag between resources"));
+                    }
+                    if !backend.node_capabilities(destination_node).iter().any(|name| name == "drag") {
+                        return Err(error("CONTROL.ACTION_UNSUPPORTED", "observed destination does not expose drag"));
                     }
                 }
                 if !backend
@@ -1674,7 +1705,13 @@ impl Session {
                             action,
                             context,
                         ),
-                        None => backend.act(&observation.raw, node, action, context),
+                        None => match download_source {
+                            Some(source) => self.browser.as_ref()
+                                .filter(|_| observation.provider == browser::PROVIDER)
+                                .ok_or_else(|| error("CONTROL.ACTION_UNSUPPORTED", "download export requires Chromium"))?
+                                .act_with_source(&observation.raw, node, action, context, Some(source)),
+                            None => backend.act(&observation.raw, node, action, context),
+                        },
                     },
                 };
                 self.state
@@ -2070,7 +2107,7 @@ impl Session {
                 Ok((observed.raw, node))
             })
             .transpose()?;
-        let retain_resources = backend.supports_cross_resource_drag();
+        let retain_resources = backend.retains_resource_observations();
         self.state.lock().unwrap().observations.retain(|_, old| {
             old.created.elapsed() < self.observation_ttl
                 && (old.provider != item.resource.provider
@@ -2629,6 +2666,28 @@ fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> R
         }
         if matches!(action, Action::Click { count: Some(2), .. }) {
             return invalid("a held click must have count 1");
+        }
+    }
+    if let Action::Click {
+        input_timing: Some(timing),
+        button,
+        count,
+        modifiers,
+        ..
+    } = action
+    {
+        use aad_platform::input_timing::{MAX_CLICK_SPEED, MIN_CLICK_SPEED};
+        if timing
+            .speed
+            .is_some_and(|speed| !(MIN_CLICK_SPEED..=MAX_CLICK_SPEED).contains(&speed))
+        {
+            return invalid("input_timing.speed must be in 0.5..2");
+        }
+        if !matches!(button, None | Some(Button::Left))
+            || !matches!(count, None | Some(1))
+            || !modifiers.is_empty()
+        {
+            return invalid("input_timing requires a single unmodified left click");
         }
     }
     if let Action::Click { modifiers, .. } | Action::Drag { modifiers, .. } = action {

@@ -676,10 +676,13 @@ impl X11 {
         self.flush()
     }
 
-    pub fn text(&mut self, text: &str) -> Result<()> {
+    pub fn text(&mut self, text: &str, committed: bool) -> Result<()> {
         let shift = self.keycode(0xFFE1).map(|(code, _)| code);
         for ch in text.chars() {
+            // A committed "n" is U+006E, not the N key starting another
+            // phonetic composition. X11 Unicode keysyms carry that distinction.
             let keysym = match ch {
+                c if committed && !c.is_control() => 0x0100_0000 + c as u32,
                 '\n' | '\r' => 0xFF0D,
                 '\t' => 0xFF09,
                 c if (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c) => c as u32,

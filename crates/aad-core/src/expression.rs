@@ -1313,7 +1313,7 @@ impl CompiledExpression {
     /// output it reads; dynamic keys cannot be proven here and are checked at
     /// run time instead.
     pub fn step_references(&self) -> Vec<String> {
-        self.references_to("steps")
+        self.references_to("steps", false)
     }
 
     /// Statically visible `inputs.<name>` and `inputs["name"]` references.
@@ -1322,35 +1322,82 @@ impl CompiledExpression {
     /// name that was never declared can be seen here rather than at run time,
     /// where the step reading it has usually already changed the interface.
     pub fn input_references(&self) -> Vec<String> {
-        self.references_to("inputs")
+        self.references_to("inputs", false)
     }
 
-    /// The attribute and constant-subscript names read off one scope root.
+    /// The workflow input supplied unchanged by this expression, if any.
+    pub fn direct_input_reference(&self) -> Option<&str> {
+        match &self.tree {
+            Node::Attribute(target, key, _) if matches!(target.as_ref(), Node::Name(name, _) if name == "inputs") => {
+                Some(key)
+            }
+            Node::Subscript(target, index, _) if matches!(target.as_ref(), Node::Name(name, _) if name == "inputs") => {
+                match index.as_ref() {
+                    Node::Constant(Value::String(key)) => Some(key),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this expression supplies the entire workflow inputs object unchanged.
+    pub fn is_input_scope(&self) -> bool {
+        matches!(&self.tree, Node::Name(name, _) if name == "inputs")
+    }
+
+    /// Statically named `vars` keys in positions that do not short-circuit.
     ///
-    /// Only `steps` and `inputs` are worth asking about. The other roots the
-    /// engine puts in scope cannot be checked statically: `vars` is spelled
-    /// differently from its `$.variables` declaration, `observation` exists only
-    /// inside a postcondition, `failure` only inside `on_error`, and a `foreach`
-    /// binding is named by that step's own `as` and `index_as`, so the set of
-    /// legal names depends on where the expression sits. Reporting those would
-    /// refuse workflows that run correctly, which is worse than the run-time
-    /// error this check replaces.
-    fn references_to(&self, scope: &str) -> Vec<String> {
+    /// The caller determines whether the name `vars` is shadowed by a binding.
+    pub(crate) fn required_variable_references(&self) -> Vec<String> {
+        self.references_to("vars", true)
+    }
+
+    /// Recognize a false literal or missing-variable membership test, including
+    /// in the known prefix of an `and`. The caller must resolve `vars` to the workflow map.
+    pub(crate) fn is_statically_false(&self, is_missing_var: impl Fn(&str) -> bool) -> bool {
+        static_guard_boolean(&self.tree, &is_missing_var) == Some(false)
+    }
+
+    fn references_to(&self, scope: &str, required_only: bool) -> Vec<String> {
         let mut found = Vec::new();
-        collect_references(&self.tree, scope, &mut found);
+        collect_references(&self.tree, scope, required_only, &mut found);
         found.sort();
         found.dedup();
         found
     }
 }
 
-fn collect_references(node: &Node, scope: &str, found: &mut Vec<String>) {
+fn static_guard_boolean(node: &Node, is_missing_var: &impl Fn(&str) -> bool) -> Option<bool> {
+    match node {
+        Node::Constant(Value::Bool(value)) => Some(*value),
+        Node::Compare(key, comparators, _) => match (key.as_ref(), comparators.as_slice()) {
+            (Node::Constant(Value::String(key)), [(CompareOp::In, Node::Name(name, _))])
+                if name == "vars" && is_missing_var(key) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        Node::And(values, _) => {
+            for value in values {
+                if !static_guard_boolean(value, is_missing_var)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn collect_references(node: &Node, scope: &str, required_only: bool, found: &mut Vec<String>) {
     match node {
         Node::Attribute(target, attribute, _) => {
             if matches!(target.as_ref(), Node::Name(name, _) if name == scope) {
                 found.push(attribute.clone());
             }
-            collect_references(target, scope, found);
+            collect_references(target, scope, required_only, found);
         }
         Node::Subscript(target, index, _) => {
             if matches!(target.as_ref(), Node::Name(name, _) if name == scope) {
@@ -1358,39 +1405,58 @@ fn collect_references(node: &Node, scope: &str, found: &mut Vec<String>) {
                     found.push(key.clone());
                 }
             }
-            collect_references(target, scope, found);
-            collect_references(index, scope, found);
+            collect_references(target, scope, required_only, found);
+            collect_references(index, scope, required_only, found);
         }
         Node::Slice(lower, upper, step, _) => {
             for part in [lower, upper, step].into_iter().flatten() {
-                collect_references(part, scope, found);
+                collect_references(part, scope, required_only, found);
             }
         }
-        Node::List(elements) => elements
-            .iter()
-            .for_each(|element| collect_references(element, scope, found)),
         Node::Dict(entries, _) => entries.iter().for_each(|(key, value)| {
-            collect_references(key, scope, found);
-            collect_references(value, scope, found);
+            collect_references(key, scope, required_only, found);
+            collect_references(value, scope, required_only, found);
         }),
-        Node::And(values, _) | Node::Or(values, _) => values
+        Node::And(values, _) | Node::Or(values, _) if required_only => {
+            let continue_on = matches!(node, Node::And(..));
+            for value in values {
+                collect_references(value, scope, required_only, found);
+                if !matches!(value, Node::Constant(Value::Bool(flag)) if *flag == continue_on) {
+                    break;
+                }
+            }
+        }
+        Node::List(values) | Node::And(values, _) | Node::Or(values, _) => values
             .iter()
-            .for_each(|value| collect_references(value, scope, found)),
-        Node::Not(inner, _) | Node::Unary(_, inner, _) => collect_references(inner, scope, found),
+            .for_each(|value| collect_references(value, scope, required_only, found)),
+        Node::Not(inner, _) | Node::Unary(_, inner, _) => {
+            collect_references(inner, scope, required_only, found);
+        }
         Node::Binary(_, left, right, _) => {
-            collect_references(left, scope, found);
-            collect_references(right, scope, found);
+            collect_references(left, scope, required_only, found);
+            collect_references(right, scope, required_only, found);
         }
         Node::Compare(left, comparators, _) => {
-            collect_references(left, scope, found);
+            collect_references(left, scope, required_only, found);
+            let count = if required_only { 1 } else { comparators.len() };
             comparators
                 .iter()
-                .for_each(|(_, node)| collect_references(node, scope, found));
+                .take(count)
+                .for_each(|(_, node)| collect_references(node, scope, required_only, found));
         }
         Node::IfExp(test, body, orelse, _) => {
-            collect_references(test, scope, found);
-            collect_references(body, scope, found);
-            collect_references(orelse, scope, found);
+            collect_references(test, scope, required_only, found);
+            match (required_only, test.as_ref()) {
+                (true, Node::Constant(Value::Bool(flag))) => {
+                    let branch = if *flag { body } else { orelse };
+                    collect_references(branch, scope, required_only, found);
+                }
+                (true, _) => {}
+                (false, _) => {
+                    collect_references(body, scope, required_only, found);
+                    collect_references(orelse, scope, required_only, found);
+                }
+            }
         }
         Node::Constant(_) | Node::Name(_, _) => {}
     }
