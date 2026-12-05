@@ -525,6 +525,10 @@ fn perform_step(
     }
     if let Some(fields) = &step.read {
         let within = step.within_ms.map(Duration::from_millis);
+        // The wait budget is the deadline only while the run's own deadline is
+        // not earlier; when it is, running out is the run's failure, not the
+        // wait's, and keeps its existing diagnosis.
+        let budget_limited = within.is_some_and(|within| within <= timeout);
         let deadline = start + within.unwrap_or(timeout).min(timeout);
         let resource_id = resource(session, &step.app, deadline)?.ok_or_else(|| {
             error(
@@ -533,6 +537,7 @@ fn perform_step(
             )
         })?;
         let mut last_observation_error = None;
+        let mut last_mismatch = None;
         loop {
             let attempt = request(
                 session,
@@ -545,9 +550,8 @@ fn perform_step(
             let remaining = deadline.saturating_duration_since(Instant::now());
             // Requests round down to whole milliseconds, so a read can time
             // out just before the expectation deadline.
-            let check_expired = within.is_some_and(|within| within <= timeout)
-                && remaining <= Duration::from_millis(1);
-            let failure = match attempt {
+            let check_expired = budget_limited && remaining <= Duration::from_millis(1);
+            let (failure, mismatch) = match attempt {
                 Ok(result) => match step
                     .expect
                     .iter()
@@ -555,9 +559,12 @@ fn perform_step(
                     .find(|(alias, expected)| result["values"].get(*alias) != Some(*expected))
                 {
                     None => return Ok(result),
-                    Some((alias, _)) => error(
-                        "STEP.CHECK_FAILED",
-                        format!("field {alias} did not match the expected value"),
+                    Some((alias, expected)) => (
+                        error(
+                            "STEP.CHECK_FAILED",
+                            format!("field {alias} did not match the expected value"),
+                        ),
+                        Some((alias.clone(), expected.clone())),
                     ),
                 },
                 Err(failure)
@@ -566,24 +573,39 @@ fn perform_step(
                         "CONTROL.NOT_FOUND" | "DRIVER.NOT_FOUND"
                     ) =>
                 {
-                    failure
+                    (failure, None)
                 }
                 Err(failure)
                     if check_expired
                         && matches!(failure.code.as_str(), "CONTROL.TIMEOUT" | "STEP.TIMEOUT") =>
                 {
-                    return Err(last_observation_error.unwrap_or(failure));
+                    let last = last_observation_error.unwrap_or(failure);
+                    return Err(if last.code == "STEP.CHECK_FAILED" && budget_limited {
+                        expired_wait(step, within.unwrap_or_default(), &last_mismatch)
+                            .unwrap_or(last)
+                    } else {
+                        last
+                    });
                 }
                 Err(failure) => return Err(failure),
             };
             if within.is_none() || remaining <= Duration::from_millis(1) {
-                return Err(failure);
+                return Err(if budget_limited {
+                    expired_wait(step, within.unwrap_or_default(), &mismatch).unwrap_or(failure)
+                } else {
+                    failure
+                });
             }
             std::thread::sleep(remaining.min(Duration::from_millis(100)));
             if Instant::now() >= deadline {
-                return Err(failure);
+                return Err(if budget_limited {
+                    expired_wait(step, within.unwrap_or_default(), &mismatch).unwrap_or(failure)
+                } else {
+                    failure
+                });
             }
             last_observation_error = Some(failure);
+            last_mismatch = mismatch;
         }
     }
     let value = match &step.input {
@@ -672,6 +694,88 @@ fn perform_step(
         );
     }
     Ok(json!({"step": step.id, "element": public(&found["node"]), "result": result}))
+}
+
+/// A wait that ran out with its expectation still unmet says what the page
+/// had to show and how long it was allowed to, rather than only which field
+/// differed. Single checks, cancellation, ambiguity and an earlier run-level
+/// deadline keep their own diagnoses.
+fn expired_wait(
+    step: &Step,
+    within: Duration,
+    mismatch: &Option<(String, Value)>,
+) -> Option<AutomationError> {
+    let (alias, expected) = mismatch.as_ref()?;
+    let field = step
+        .read
+        .as_ref()?
+        .iter()
+        .find(|field| &field.alias == alias)?;
+    let target = field
+        .locator
+        .name
+        .as_ref()
+        .map(|name| format!("「{name}」"))
+        .unwrap_or_else(|| "元素".to_string());
+    let condition = match (field.property, expected) {
+        (crate::fields::Property::Present, Value::Bool(true)) => format!("等待{target}出现"),
+        (crate::fields::Property::Present, Value::Bool(false)) => format!("等待{target}消失"),
+        (property, expected) => format!(
+            "等待{target}的{}为 {}",
+            property_label(property),
+            plain(expected)
+        ),
+    };
+    Some(
+        error(
+            "STEP.CHECK_FAILED",
+            format!("{} {condition}，{}内未满足", step.id, budget(within)),
+        )
+        .with_detail(
+            "wait",
+            json!({
+                "reason": "timeout",
+                "budget_ms": within.as_millis() as u64,
+                "field": alias,
+                "locator": field.locator,
+                "property": serde_json::to_value(field.property).unwrap_or(Value::Null),
+                "expected": expected,
+            }),
+        ),
+    )
+}
+
+fn property_label(property: crate::fields::Property) -> &'static str {
+    match property {
+        crate::fields::Property::Name => "名称",
+        crate::fields::Property::Value => "值",
+        crate::fields::Property::Present => "存在",
+        crate::fields::Property::Checked => "勾选状态",
+        crate::fields::Property::Enabled => "可用状态",
+        crate::fields::Property::Selected => "选中状态",
+    }
+}
+
+fn plain(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    }
+}
+
+fn budget(within: Duration) -> String {
+    let ms = within.as_millis() as u64;
+    if ms % 1000 == 0 {
+        format!("{} 秒", ms / 1000)
+    } else if ms < 1000 {
+        format!("{ms} 毫秒")
+    } else {
+        let mut fraction = format!("{:03}", ms % 1000);
+        while fraction.ends_with('0') {
+            fraction.pop();
+        }
+        format!("{}.{} 秒", ms / 1000, fraction)
+    }
 }
 
 /// Wait as the session's own wait does: several matches are a passing state
@@ -1053,5 +1157,18 @@ impl Provider for StepProvider {
             &inputs,
             timeout.unwrap_or(Duration::from_secs(30)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_budget_reads_as_seconds_or_milliseconds() {
+        assert_eq!(budget(Duration::from_millis(2000)), "2 秒");
+        assert_eq!(budget(Duration::from_millis(500)), "500 毫秒");
+        assert_eq!(budget(Duration::from_millis(1500)), "1.5 秒");
+        assert_eq!(budget(Duration::from_millis(1250)), "1.25 秒");
     }
 }
