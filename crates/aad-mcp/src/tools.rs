@@ -2198,6 +2198,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn invalid_typo_modes_are_refused_before_saving_or_running_steps() {
+        let store = ScratchStore::new("invalid-typing-save");
+        for (mode, text) in [("unicode", "abc"), ("keys", "你好"), ("keys", "a\nb")] {
+            let step = json!({
+                "app":{"provider":"desktop.linux_atspi","title":"typing fixture"},
+                "locator":{"role":"entry","name":"Editor"},
+                "action":{"type":"type_text","text":text,"mode":mode,"input_timing":{"typo_correction":true}}
+            });
+            let args = json!({"name":"invalid", "steps":[step]});
+            let error = call_without_driver("save_workflow", &args).unwrap_err();
+            let error: Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(error["code"], "STEP.INVALID");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("typo_correction"));
+            let error = run_inline(
+                &stub_session(),
+                &json!({"steps":[step]}),
+                &aad_runtime::CancellationToken::new(),
+            )
+            .unwrap_err();
+            let error: Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(error["code"], "STEP.INVALID");
+            assert_eq!(std::fs::read_dir(&store.directory).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn structured_actions_survive_the_mcp_save_and_describe_round_trip() {
         let store = ScratchStore::new("structured-save");
         let app = json!({"provider": "desktop.windows_uia", "process": "fixture.exe"});
