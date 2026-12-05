@@ -276,7 +276,7 @@ pub fn run(command: &Command) -> recording::Result<Value> {
             if let Some(name) = save {
                 crate::desk::may_save(name, *overwrite)?;
             }
-            let batch = aad_control::recording::from_browser_steps(&recorded, &mut 1);
+            let batch = aad_control::recording::from_browser_steps(&recorded, &mut 1)?;
             let mut answer = json!({
                 "count": batch.steps.len(),
                 "steps": batch.steps,

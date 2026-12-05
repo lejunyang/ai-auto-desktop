@@ -651,7 +651,7 @@ fn only_confirmed_save_as_triggers_compile_and_destinations_are_runtime_only() {
     ]
     .map(|r| r.to_string())
     .join("\n");
-    let batch = aad_control::recording::from_browser_steps(&rows, &mut 1);
+    let batch = aad_control::recording::from_browser_steps(&rows, &mut 1).unwrap();
     assert_eq!(batch.steps.len(), 1);
     assert_eq!(batch.skipped.len(), 3);
     assert_eq!(batch.source_rows["rec1"], 2);

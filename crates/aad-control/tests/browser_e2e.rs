@@ -595,7 +595,7 @@ fn a_recorded_browser_task_replays_as_saved_steps() {
     recording.join().unwrap().unwrap();
 
     let recorded = std::fs::read_to_string(out.join("steps.jsonl")).unwrap();
-    let batch = recording::from_browser_steps(&recorded, &mut 1);
+    let batch = recording::from_browser_steps(&recorded, &mut 1).unwrap();
     let summary: Vec<(String, Value)> = batch
         .steps
         .iter()

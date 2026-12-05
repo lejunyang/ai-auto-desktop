@@ -279,7 +279,7 @@ impl Timeline {
                         rows.push('\n');
                         previous = Some(action);
                     }
-                    (from_browser_steps(&rows, &mut next), ReplaySource::Browser)
+                    (from_browser_steps(&rows, &mut next)?, ReplaySource::Browser)
                 }
             };
             for skipped in batch.skipped {
