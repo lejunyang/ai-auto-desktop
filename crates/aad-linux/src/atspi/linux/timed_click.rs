@@ -185,6 +185,7 @@ impl LinuxBackend {
             args: &args,
             nonce: &nonce,
             payload: Some(payload.as_bytes()),
+            plan: None,
             handshakes,
             poll: Duration::from_millis(1),
             cleanup_grace: CLEANUP,
