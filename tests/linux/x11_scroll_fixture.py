@@ -1,4 +1,5 @@
 """Original 2026-11-27 GTK wheel fixture, with interruption and replay controls."""
+import gc
 import json
 from pathlib import Path
 import sys
@@ -19,6 +20,13 @@ def fixture(event_path):
 
     event_log = event_path.open("w", buffering=1)
     mutations = event_path.with_name("gtk-mutations.ndjson").open("w", buffering=1)
+    collections = event_path.with_name("fixture-gc.ndjson").open("w", buffering=1)
+
+    def record_collection(phase, info):
+        # Separate pauses of this Python fixture from aad pacing.
+        collections.write(json.dumps({"phase": phase, "generation": info["generation"],
+                                      "monotonic_ns": time.monotonic_ns()}) + "\n")
+    gc.callbacks.append(record_collection)
     Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
     window = Gtk.Window(title=TITLE)
     window.set_default_size(740, 325)
@@ -206,6 +214,16 @@ def fixture(event_path):
         Gtk.main_do_event(event)
 
     Gdk.event_handler_set(dispatch, None)
+    stalls = event_path.with_name("fixture-stalls.ndjson").open("w", buffering=1)
+    last_tick = [time.monotonic_ns()]
+
+    def tick():
+        now = time.monotonic_ns()
+        if now - last_tick[0] > 30_000_000:
+            stalls.write(json.dumps({"trial": trial, "start_ns": last_tick[0], "end_ns": now}) + "\n")
+        last_tick[0] = now
+        return GLib.SOURCE_CONTINUE
+    GLib.timeout_add(10, tick)
     GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, on_command)
     GLib.idle_add(reply_ready, reply, Gdk, Gtk)
     Gtk.main()
