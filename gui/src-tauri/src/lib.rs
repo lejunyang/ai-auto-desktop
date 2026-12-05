@@ -424,7 +424,7 @@ async fn import_browser_steps(rows: String) -> Reply {
     if rows.len() > 16 * 1024 * 1024 {
         return Err(invalid("录制步骤超过 16 MiB"));
     }
-    let batch = recording::from_browser_steps(&rows, &mut 1);
+    let batch = recording::from_browser_steps(&rows, &mut 1).map_err(|e| failure(&e))?;
     Ok(json!({"steps":batch.steps, "source_rows":batch.source_rows, "skipped":batch.skipped}))
 }
 

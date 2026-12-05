@@ -15,6 +15,7 @@
 //!
 //! `node` describes the element the way that provider's snapshot does, so a
 //! locator built from it finds the same element on replay.
+use crate::fields::{Property, ReadField};
 use crate::steps::{self, App, Input, Step};
 use crate::{error, Expect, Locator, Operation, Request, Session, View};
 use aad_core::AutomationError;
@@ -520,10 +521,12 @@ fn execute(session: &Session, operation: Operation, deadline: Instant) -> Result
 /// control session finds it by; actions recorded without one (older
 /// recordings) are skipped. A form submission is skipped as well: the click
 /// or Enter that caused it is already a step.
-pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Batch {
+pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> {
     let mut batch = Batch::default();
     // Consecutive actions on one page replay against that page.
     let mut runs: Vec<(App, Vec<Value>)> = Vec::new();
+    // Checkpoint problems that make the whole conversion fail.
+    let mut problems: Vec<Value> = Vec::new();
     for line in steps_jsonl.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(step) = serde_json::from_str::<Value>(line) else {
             batch.skipped.push(json!({"reason": "无法读取的记录行"}));
@@ -547,6 +550,27 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Batch {
             batch
                 .skipped
                 .push(json!({"reason":"save_picker_trigger_unobserved"}));
+        }
+        if step["kind"] == "checkpoint" {
+            // A checkpoint ends the current action run: replay must not merge
+            // actions across a wait it never saw.
+            flush_runs(&mut runs, &mut batch, next);
+            match checkpoint_wait(&step) {
+                Ok(CheckpointOutcome::Bound { source_row, step }) => {
+                    batch.source_rows.insert(step.id.clone(), source_row);
+                    batch.steps.push(step);
+                }
+                Ok(CheckpointOutcome::Unbound {
+                    source_row,
+                    failure,
+                }) => {
+                    problems.push(json!({
+                        "source_row": source_row, "reason": "checkpoint_unbound", "failure": failure
+                    }));
+                }
+                Err(reason) => problems.push(json!({"source_row": step["id"], "reason": reason})),
+            }
+            continue;
         }
         if step["kind"] != "action" {
             continue;
@@ -690,13 +714,120 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Batch {
             _ => runs.push((app, vec![event])),
         }
     }
-    for (app, events) in runs {
+    flush_runs(&mut runs, &mut batch, next);
+    if !problems.is_empty() {
+        let mut failure = error(
+            "RECORDING.CHECKPOINT_INVALID",
+            "the recording has a wait checkpoint that cannot become a replay step",
+        );
+        failure
+            .details
+            .insert("checkpoints".into(), Value::Array(problems));
+        return Err(failure);
+    }
+    Ok(batch)
+}
+
+/// Turn the accumulated action events into steps and append them, advancing
+/// `next` past every action id used.
+fn flush_runs(runs: &mut Vec<(App, Vec<Value>)>, batch: &mut Batch, next: &mut usize) {
+    for (app, events) in runs.drain(..) {
         let part = from_events(&app, &events, next);
         batch.steps.extend(part.steps);
         batch.source_rows.extend(part.source_rows);
         batch.skipped.extend(part.skipped);
     }
-    batch
+}
+
+enum CheckpointOutcome {
+    Bound { source_row: u64, step: Step },
+    Unbound { source_row: u64, failure: Value },
+}
+
+/// Validate one recorded checkpoint row and, if it is bound, build the
+/// read+expect+within_ms step that replays it. Unbound rows are reported so
+/// the caller can decide whether a later mark supersedes them.
+fn checkpoint_wait(step: &Value) -> std::result::Result<CheckpointOutcome, String> {
+    let action = &step["action"];
+    let source_row = step["id"].as_u64().unwrap_or(0);
+    if action["schema"].as_u64() != Some(1) {
+        return Err("unsupported checkpoint schema".into());
+    }
+    let name = action["locator"]["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or("checkpoint has no element name")?;
+    if name.len() > 1024 {
+        return Err("checkpoint element name exceeds 1024 bytes".into());
+    }
+    if name.contains("${{") {
+        return Err("checkpoint element name contains template markers".into());
+    }
+    let role = match action["locator"]["role"].as_str() {
+        Some(role) if role.trim().is_empty() => {
+            return Err("checkpoint element role is blank".into())
+        }
+        Some(role) if role.contains("${{") => {
+            return Err("checkpoint element role contains template markers".into())
+        }
+        role => role.map(str::to_string),
+    };
+    let within = action["within_ms"]
+        .as_u64()
+        .filter(|ms| (1..=30_000).contains(ms))
+        .ok_or("checkpoint wait budget must be 1..30000 ms")?;
+    match action["state"].as_str() {
+        Some("bound") => {
+            let url = action["url"].as_str().unwrap_or_default();
+            let page = page_of(url)
+                .filter(|page| !page.contains("${{"))
+                .ok_or("checkpoint page address cannot be replayed")?;
+            let alias = format!("wait{source_row}_present");
+            let mut expect = BTreeMap::new();
+            expect.insert(alias.clone(), Value::Bool(true));
+            let step = Step {
+                id: format!("wait{source_row}"),
+                app: App {
+                    provider: Some(BROWSER.into()),
+                    url: Some(page),
+                    ..Default::default()
+                },
+                locator: Locator::default(),
+                read: Some(vec![ReadField {
+                    alias,
+                    locator: Locator {
+                        role,
+                        name: Some(name.to_string()),
+                        ..Default::default()
+                    },
+                    property: Property::Present,
+                }]),
+                expect: Some(expect),
+                within_ms: Some(within),
+                action: None,
+                to: None,
+                check: None,
+                input: None,
+                note: action["note"]
+                    .as_str()
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_string),
+            };
+            Ok(CheckpointOutcome::Bound { source_row, step })
+        }
+        Some("unbound") => {
+            let code = action["failure"]["code"]
+                .as_str()
+                .filter(|code| !code.trim().is_empty())
+                .ok_or("unbound checkpoint has no failure code")?;
+            let message = action["failure"]["message"].as_str().unwrap_or_default();
+            Ok(CheckpointOutcome::Unbound {
+                source_row,
+                failure: json!({"code": code, "message": message}),
+            })
+        }
+        _ => Err("checkpoint state must be bound or unbound".into()),
+    }
 }
 
 /// A recording in progress on one window or application.
@@ -961,7 +1092,7 @@ mod tests {
             row(18, "enter", ""),
         ]
         .join("\n");
-        let batch = from_browser_steps(&rows, &mut 1);
+        let batch = from_browser_steps(&rows, &mut 1).unwrap();
         assert_eq!(batch.steps.len(), 2);
         assert_eq!(batch.source_rows["rec1"], 9);
         assert_eq!(batch.source_rows["rec2"], 18);
@@ -975,6 +1106,7 @@ mod tests {
                 &json!({"kind":"action","action":action}).to_string(),
                 &mut 3,
             )
+            .unwrap()
         };
         let valid = import(&action);
         assert!(valid.skipped.is_empty());
@@ -1181,5 +1313,105 @@ mod tests {
             .unwrap()
             .contains("hunter2"));
         assert_eq!(batch.skipped.len(), 2);
+    }
+
+    fn click_row(id: u64, at_ms: u64, name: &str) -> Value {
+        json!({"id":id,"kind":"action","action":{"kind":"click","control":{"role":"button","name":name},"url":"https://example.test/page","at_ms":at_ms}})
+    }
+
+    fn bound_checkpoint(id: u64, note: Value) -> Value {
+        json!({"id":id,"kind":"checkpoint","action":{"schema":1,"mark_id":format!("m{id}"),"note":note,
+            "locator":{"role":"status","name":"校验完成"},"within_ms":8000,"state":"bound",
+            "url":"https://example.test/page"}})
+    }
+
+    fn unbound_checkpoint(id: u64) -> Value {
+        json!({"id":id,"kind":"checkpoint","action":{"schema":1,"mark_id":format!("m{id}"),"note":null,
+            "locator":{"name":"校验完成"},"within_ms":5000,"state":"unbound",
+            "failure":{"code":"CONTROL.NOT_FOUND","message":"no element matched"}}})
+    }
+
+    fn rows(rows: &[Value]) -> String {
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_bound_checkpoint_between_two_clicks_becomes_one_wait_step() {
+        let recorded = rows(&[
+            click_row(1, 100, "开始校验"),
+            bound_checkpoint(2, json!("等到校验完成才继续")),
+            click_row(3, 400, "继续"),
+        ]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let ids: Vec<&str> = batch.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["rec1", "wait2", "rec2"]);
+        let wait = serde_json::to_value(&batch.steps[1]).unwrap();
+        assert_eq!(
+            wait["app"],
+            json!({"provider":"browser.cdp","url":"https://example.test/page"})
+        );
+        assert_eq!(
+            wait["read"],
+            json!([{"as":"wait2_present","locator":{"role":"status","name":"校验完成"},"property":"present"}])
+        );
+        assert_eq!(wait["expect"], json!({"wait2_present":true}));
+        assert_eq!(wait["within_ms"], 8000);
+        assert_eq!(wait["note"], "等到校验完成才继续");
+        assert_eq!(batch.source_rows["wait2"], 2);
+        assert!(batch.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_two_clicks_from_merging_into_a_double_click() {
+        let recorded = rows(&[
+            click_row(1, 100, "继续"),
+            bound_checkpoint(2, Value::Null),
+            click_row(3, 150, "继续"),
+        ]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let actions: Vec<_> = batch
+            .steps
+            .iter()
+            .filter(|s| s.action.is_some())
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(actions, ["rec1", "rec2"]);
+        let wait = serde_json::to_value(&batch.steps[1]).unwrap();
+        assert!(wait.get("note").is_none(), "an empty note is omitted");
+    }
+
+    #[test]
+    fn a_bound_checkpoint_before_the_first_action_is_kept() {
+        let recorded = rows(&[bound_checkpoint(1, Value::Null), click_row(2, 100, "继续")]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let ids: Vec<&str> = batch.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["wait1", "rec1"]);
+    }
+
+    #[test]
+    fn an_unbound_checkpoint_at_the_end_blocks_conversion() {
+        let recorded = rows(&[click_row(1, 100, "开始校验"), unbound_checkpoint(2)]);
+        let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+        let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["source_row"], 2);
+        assert_eq!(checkpoints[0]["reason"], "checkpoint_unbound");
+        assert_eq!(checkpoints[0]["failure"]["code"], "CONTROL.NOT_FOUND");
+    }
+
+    #[test]
+    fn a_corrupt_checkpoint_names_its_source_row() {
+        let mut broken = bound_checkpoint(2, Value::Null);
+        broken["action"]["schema"] = json!(2);
+        let recorded = rows(&[click_row(1, 100, "开始校验"), broken]);
+        let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+        let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints[0]["source_row"], 2);
+        assert_eq!(checkpoints[0]["reason"], "unsupported checkpoint schema");
     }
 }
