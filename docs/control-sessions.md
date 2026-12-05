@@ -66,6 +66,43 @@ AT-SPI 中心点命中校验无法确认落在新鲜目标子树时返回 `DRIVE
 动作中止时，查看 `details.input_progress` 里的移动数、是否尝试按下和按钮释放状态。
 发生过派发而效果未能确认时返回 `effect: unknown`。先重新观察及核对应用状态，再决定后续操作。
 
+### X11 分步滚轮
+
+对已观察、可见且可用的滚动容器，`aad do scroll --human` 显式启用分步滚轮。
+`--speed` 默认为 1，范围 0.5–2；`--seed` 接受可选的 u32 种子。control NDJSON、
+MCP `control_act`、`run_steps` 和 `save_workflow` 使用同一动作对象：
+
+```json
+{"type":"scroll","direction":"down","notches":3,"fraction":{"fx":0.5,"fy":0.5},"input_timing":{"speed":1,"seed":42}}
+```
+
+保留四个方向、1–30 档（默认 3 档）及元素内 `fraction`。`input_timing` 对象存在即启用，
+省略时走原有滚轮入口。X11 helper 必须同时提供 `timed-scroll-v1`、窗口几何证明及合作取消能力。
+旧 helper 给出升级原因；Windows、macOS、Wayland、Chromium 与 Firefox 在派发前拒绝此显式模式。
+
+第一档不增加计划等待。规划器版本 1 用固定种子生成后续档间的 25–45 ms 延迟，再除以速度并取整。
+回包 `backend_result.input_timing` 给出实际种子、规划器版本、速度、档数、`intervals_ms` 和
+`planned_duration_ms`。种子省略时生成一次并回报。同版本、种子、速度和档数得到相同计划。
+每档在上一档确认释放后等待，再复核容器身份、几何、输入状态、窗口、实际指针和命中。
+复核耗时加入实际档间时长，后续档不会集中补发。窗口无需获得键盘焦点。
+
+有效时限取请求、步骤、工作流截止和动作开始后 7 秒的最早值，预留 250 ms 清理。
+容器移动、遮挡、保护状态变化、取消或时间不足时停止后续档，只清理本动作拥有的按钮。
+`backend_result.input.input_progress` 或失败时的 `details.input_progress` 使用 `unit: wheel_detent`：
+`delivered` 是已确认完整派发的档数，`attempted` 包含提交状态未确认的那一档，`total` 是请求档数。
+`pointer_moved` 区分移动后的零档；`released` 表示本动作释放是否确认。
+`dispatch_ms` 记录从 helper 开始到各完整档派发确认的单调毫秒数，`check_ms` 单独记录各档复核耗时。
+这些时间描述派发；GTK 收到事件的时间与最终列表位置需独立回读。`effect: unknown` 时先观察实际效果，
+不自动补发剩余档。
+
+保存步骤只保留应用选择器、locator、比例和时序选项，回放从新观察重新定位。
+`run_steps`、`run_workflow` 在对应步骤返回时序和进度；`aad run` 使用 `step_input_timing`。
+原生工作流 `desktop.linux_atspi.pointer_gesture@1` 的 `with` 同样接受 `input_timing`，
+方向和档数仍放在 `scroll` 中。混合录制编译保留 `fraction` 与 `input_timing`，并在回放时先重新观察和查找。
+
+[待验证] 本功能已完成离线契约检查，GTK 双列表的实际档间、两列表最终位置、取消和移位回放，
+须在获准的独立 Xvfb/D-Bus 会话中串行验证。GUI 验证须持有 `/tmp/aad-study-gui.lock`，避开 `DISPLAY=:10`。
+
 Chromium/CDP 键盘：先聚焦被观察元素并确认焦点（含开放 shadow root 内的深层焦点）和文档焦点都在它上面，再发键。
 `type_text` 只在可编辑节点上提供，逐字符发送，每个字符前重新确认焦点，焦点移走即以 `CONTROL.FOCUS_LOST`
 （`details.typed` 为已发字符数）停止：`mode: unicode`（默认）每字符一次 `Input.insertText`（有 input 事件，
