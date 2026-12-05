@@ -429,6 +429,8 @@ struct TimedScrollProgress {
     bool release_confirmed = true;
     std::vector<std::uint64_t> dispatch_ms;
     std::vector<std::uint64_t> check_ms;
+    // One entry per delivered detent; zero when no group barrier was needed.
+    std::vector<std::uint64_t> barrier_wait_ms;
 };
 
 struct InputProgress {
@@ -490,6 +492,11 @@ struct InputProgress {
             for (std::size_t i = 0; i < scroll->check_ms.size(); ++i) {
                 if (i) std::cout << ',';
                 std::cout << scroll->check_ms[i];
+            }
+            std::cout << "],\"barrier_wait_ms\":[";
+            for (std::size_t i = 0; i < scroll->barrier_wait_ms.size(); ++i) {
+                if (i) std::cout << ',';
+                std::cout << scroll->barrier_wait_ms[i];
             }
             std::cout << ']';
         }
