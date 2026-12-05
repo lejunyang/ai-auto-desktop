@@ -658,11 +658,7 @@ fn perform_step(
         .transpose()?;
     let target = serde_json::from_value(found["target"].clone())
         .map_err(|e| error("STEP.BAD_TARGET", e.to_string()))?;
-    let timed = action.has_click_timing()
-        || matches!(
-            action.input_timing(),
-            Some(crate::InputTiming::Timed { .. })
-        );
+    let timed = action.has_click_timing() || action.input_timing().is_some();
     let result = request(
         session,
         Operation::Act {
@@ -1076,22 +1072,11 @@ impl Provider for StepProvider {
             return Err(invalid(format!("{action} does not run this step")));
         }
         let inputs = args["inputs"].as_object().cloned().unwrap_or_default();
-        let output = perform_step(
+        perform_step(
             &run,
             &step,
             &inputs,
             timeout.unwrap_or(Duration::from_secs(30)),
-        )?;
-        if let (Some(timings), Some(receipt)) = (
-            run.timings,
-            output.pointer("/result/backend_result/input_timing"),
-        ) {
-            timings.record_input_timing(
-                &step.id,
-                receipt,
-                &output["result"]["backend_result"]["input"]["input_progress"],
-            );
-        }
-        Ok(output)
+        )
     }
 }

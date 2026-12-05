@@ -907,17 +907,8 @@ impl Backend for NativeBackend {
             _ => {}
         }
         let mut result = self.invoke_controlled(native, args, context)?;
-        if action.has_click_timing() {
+        if action.has_click_timing() || action.input_timing().is_some() {
             return Ok(result["backend_result"].take());
-        }
-        if matches!(
-            action.input_timing(),
-            Some(crate::InputTiming::Timed { .. })
-        ) {
-            let timing = result["input_timing"].take();
-            let mut backend = result["backend_result"].take();
-            backend["input_timing"] = timing;
-            return Ok(backend);
         }
         Ok(result)
     }

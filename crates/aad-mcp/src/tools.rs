@@ -1294,7 +1294,7 @@ pub(crate) fn session_providers(
 pub(crate) fn run_workflow(
     session: &Arc<aad_control::Session>,
     arguments: &Value,
-    cancel: &aad_runtime::CancellationToken,
+    cancel: Option<&aad_runtime::CancellationToken>,
 ) -> Result<Value, String> {
     check_run_arguments(arguments, false)?;
     let (name, descriptor) = compiled_workflow(arguments)?;
@@ -1304,7 +1304,9 @@ pub(crate) fn run_workflow(
         descriptor,
         arguments,
         aad_runtime::RunOptions {
-            cancel: cancel.shared_flag(),
+            cancel: cancel
+                .map(aad_runtime::CancellationToken::shared_flag)
+                .unwrap_or_default(),
             ..Default::default()
         },
     )
@@ -1477,7 +1479,6 @@ pub(crate) fn brief(error: &AutomationError) -> Value {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use aad_runtime::CancellationToken;
 
     #[test]
     fn writing_to_a_file_is_not_offered_over_mcp() {
@@ -1905,46 +1906,17 @@ pub(crate) mod tests {
                 raw_coordinate_property(entry, &format!("{path}[{index}]"))
             });
         }
-        for keyword in [
-            "properties",
-            "patternProperties",
-            "$defs",
-            "definitions",
-            "dependentSchemas",
-        ] {
-            if let Some(children) = schema[keyword].as_object() {
-                for (name, child) in children {
-                    let child_path = format!("{path}.{keyword}.{name}");
-                    if keyword == "properties"
-                        && ["x", "y", "point", "coordinates", "position"].contains(&name.as_str())
-                    {
-                        return Some(child_path);
-                    }
-                    if let Some(found) = raw_coordinate_property(child, &child_path) {
-                        return Some(found);
-                    }
+        if let Some(properties) = schema["properties"].as_object() {
+            for name in properties.keys() {
+                if ["x", "y", "point", "coordinates", "position"].contains(&name.as_str()) {
+                    return Some(format!("{path}.properties.{name}"));
                 }
             }
         }
-        [
-            "additionalProperties",
-            "items",
-            "prefixItems",
-            "oneOf",
-            "anyOf",
-            "allOf",
-            "not",
-            "if",
-            "then",
-            "else",
-            "contains",
-        ]
-        .into_iter()
-        .find_map(|keyword| {
-            schema
-                .get(keyword)
-                .and_then(|child| raw_coordinate_property(child, &format!("{path}.{keyword}")))
-        })
+        schema
+            .as_object()?
+            .iter()
+            .find_map(|(name, child)| raw_coordinate_property(child, &format!("{path}.{name}")))
     }
 
     #[test]
@@ -1953,6 +1925,22 @@ pub(crate) mod tests {
             let found =
                 raw_coordinate_property(&tool["inputSchema"], tool["name"].as_str().unwrap());
             assert!(found.is_none(), "raw screen coordinate at {found:?}");
+        }
+    }
+
+    #[test]
+    fn no_tool_accepts_raw_screen_coordinates() {
+        // Clicking a coordinate an agent invented is precisely the failure mode
+        // the snapshot discipline exists to prevent.
+        for tool in catalogue() {
+            let properties = tool.schema["properties"].as_object().unwrap();
+            for forbidden in ["x", "y", "point", "coordinates", "position"] {
+                assert!(
+                    !properties.contains_key(forbidden),
+                    "{} must not accept {forbidden}",
+                    tool.name
+                );
+            }
         }
     }
 
@@ -2485,7 +2473,7 @@ pub(crate) mod tests {
             let result = run_workflow(
                 &session,
                 &json!({"name":"attachment","inputs":supplied}),
-                &CancellationToken::new(),
+                None,
             )
             .unwrap();
             let error = &result["error"];
@@ -2552,7 +2540,7 @@ pub(crate) mod tests {
         let result = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": {"who": "agent"}}),
-            &CancellationToken::new(),
+            None,
         )
         .expect("run");
 
@@ -2583,12 +2571,8 @@ pub(crate) mod tests {
         workflow["outputs"] = json!({});
         store.save("recorded", workflow);
 
-        let result = run_workflow(
-            &stub_session(),
-            &json!({"name": "recorded"}),
-            &CancellationToken::new(),
-        )
-        .expect("the run completes");
+        let result = run_workflow(&stub_session(), &json!({"name": "recorded"}), None)
+            .expect("the run completes");
 
         assert_eq!(
             result["status"],
@@ -2641,7 +2625,7 @@ pub(crate) mod tests {
         let ran = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": {"who": "a"}}),
-            &CancellationToken::new(),
+            None,
         )
         .expect("run");
 
@@ -2667,12 +2651,8 @@ pub(crate) mod tests {
         workflow["outputs"] = json!({});
         store.save("dangerous", workflow);
 
-        let error = run_workflow(
-            &stub_session(),
-            &json!({"name": "dangerous"}),
-            &CancellationToken::new(),
-        )
-        .expect_err("must be refused");
+        let error = run_workflow(&stub_session(), &json!({"name": "dangerous"}), None)
+            .expect_err("must be refused");
         let payload: Value = serde_json::from_str(&error).expect("structured error");
 
         assert_eq!(payload["code"], json!("MCP.SCRIPTS_REFUSED"));
@@ -2718,12 +2698,8 @@ pub(crate) mod tests {
         }]);
         store.save("broken", workflow);
 
-        let result = run_workflow(
-            &stub_session(),
-            &json!({"name": "broken"}),
-            &CancellationToken::new(),
-        )
-        .expect("a dynamic key is resolved during execution");
+        let result = run_workflow(&stub_session(), &json!({"name": "broken"}), None)
+            .expect("a dynamic key is resolved during execution");
         assert_eq!(result["status"], "failed");
         assert_eq!(result["error"]["code"], "EXPRESSION.EVALUATION_FAILED");
         assert_eq!(result["error"]["effect"], "not_applied");
@@ -2740,12 +2716,8 @@ pub(crate) mod tests {
         }]);
         store.save("broken", workflow);
 
-        let error = run_workflow(
-            &stub_session(),
-            &json!({"name": "broken"}),
-            &CancellationToken::new(),
-        )
-        .expect_err("an undeclared variable is a descriptor error");
+        let error = run_workflow(&stub_session(), &json!({"name": "broken"}), None)
+            .expect_err("an undeclared variable is a descriptor error");
         let payload: Value = serde_json::from_str(&error).unwrap();
         assert_eq!(payload["code"], "DESCRIPTOR.INVALID");
         assert_eq!(payload["effect"], "not_applied");
@@ -2764,7 +2736,7 @@ pub(crate) mod tests {
         let error = run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "inputs": "who=agent"}),
-            &CancellationToken::new(),
+            None,
         )
         .expect_err("must be refused");
         let payload: Value = serde_json::from_str(&error).unwrap();

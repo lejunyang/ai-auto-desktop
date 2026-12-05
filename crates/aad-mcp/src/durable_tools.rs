@@ -1593,7 +1593,7 @@ mod tests {
         let stray = tools::run_workflow(
             &stub_session(),
             &json!({"name": "greeter", "wait_ms": 10}),
-            &aad_runtime::CancellationToken::new(),
+            None,
         )
         .expect_err("wait_ms without durable");
         assert_eq!(parse(&stray)["code"], json!("MCP.INVALID_ARGUMENT"));

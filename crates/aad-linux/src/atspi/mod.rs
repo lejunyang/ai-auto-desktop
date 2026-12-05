@@ -1494,14 +1494,24 @@ impl AtspiProvider {
             _ => {}
         }
         only_keys(args, &allowed)?;
-        let type_timing = args
-            .get("input_timing")
-            .filter(|_| action == "type_text")
-            .map(|value| {
-                serde_json::from_value::<InputTiming>(value.clone())
-                    .map_err(|error| invalid(error.to_string()))
-            })
-            .transpose()?;
+        let (type_timing, timing) = match action {
+            "type_text" => (
+                args.get("input_timing")
+                    .map(|value| {
+                        serde_json::from_value::<InputTiming>(value.clone())
+                            .map_err(|error| invalid(error.to_string()))
+                    })
+                    .transpose()?,
+                None,
+            ),
+            "pointer_gesture" => (
+                None,
+                args.get("input_timing")
+                    .map(TimedClickOptions::parse)
+                    .transpose()?,
+            ),
+            _ => (None, None),
+        };
         let type_keys = if action == "type_text" {
             match args.get("mode") {
                 None | Some(Value::Null) => false,
@@ -1541,11 +1551,6 @@ impl AtspiProvider {
         };
         let modifiers = parse_modifiers(args.get("modifiers"))?;
         let hold_ms = parse_hold_ms(args.get("hold_ms"))?;
-        let timing = args
-            .get("input_timing")
-            .filter(|_| action == "pointer_gesture")
-            .map(TimedClickOptions::parse)
-            .transpose()?;
         if timing.is_some() {
             if gesture
                 != Some(Gesture::Click {
@@ -2040,21 +2045,16 @@ impl AtspiProvider {
             }
         })();
         match result {
-            Ok(mut backend_result) => {
+            Ok(backend_result) => {
                 if let Ok(mut state) = self.state.lock() {
                     if let Some(record) = state.current.as_mut() {
                         record.valid = false;
                     }
                 }
                 remaining(deadline, true)?;
-                let input_timing = backend_result
-                    .as_object_mut()
-                    .and_then(|result| result.remove("input_timing"));
-                let mut result = json!({"ok": true, "action": action, "resolved": target(&fresh, &fresh_id), "backend_result": backend_result});
-                if let Some(timing) = input_timing {
-                    result["input_timing"] = timing;
-                }
-                Ok(result)
+                Ok(
+                    json!({"ok": true, "action": action, "resolved": target(&fresh, &fresh_id), "backend_result": backend_result}),
+                )
             }
             Err(error) if error.effect == "unknown" => {
                 if let Ok(mut state) = self.state.lock() {
@@ -3767,8 +3767,6 @@ fn manifest_document() -> Value {
             actions[name]["input_schema"]["properties"]["mode"] =
                 json!({"type": ["string", "null"], "enum": ["unicode", "keys", null]});
             actions[name]["input_schema"]["properties"]["input_timing"] = typing_options_schema();
-            actions[name]["output_schema"]["properties"]["input_timing"] =
-                json!({"type": "object"});
             actions[name]["description"] = json!(
                 "重新验证并聚焦目标后输入；unicode 为默认普通文本路径，keys 使用现有布局键位参与输入法组合，不保证提交文本等于键串。"
             );
@@ -4385,10 +4383,10 @@ mod tests {
             _text: &str,
             _process_id: u32,
             _deadline: Instant,
-            _interval: Option<Duration>,
+            interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"mode": "unicode"}))
+            Ok(json!({"mode": "unicode", "interval_ms":interval.map(|value| value.as_millis())}))
         }
         fn type_text_keys(
             &self,
@@ -4397,10 +4395,10 @@ mod tests {
             _text: &str,
             _process_id: u32,
             _deadline: Instant,
-            _interval: Option<Duration>,
+            interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"mode": "keys"}))
+            Ok(json!({"mode": "keys", "interval_ms":interval.map(|value| value.as_millis())}))
         }
         fn named_action(
             &self,
@@ -4861,6 +4859,66 @@ mod tests {
         }
         assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
         assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn input_timing_options_are_parsed_by_their_action() {
+        for mode in ["unicode", "keys"] {
+            for interval in [None, Some(50)] {
+                let backend = Arc::new(FakeBackend::default());
+                let provider = AtspiProvider::new(backend.clone()).unwrap();
+                let observed = take_snapshot(&provider);
+                let mut args = json!({"target":{"snapshot_id":observed["snapshot_id"],
+                    "revision":observed["revision"],"node_id":"n0"},
+                    "locator":locator(),"text":"abc","mode":mode});
+                if let Some(interval) = interval {
+                    args["input_timing"] = json!({"interval_ms":interval});
+                }
+                let result = provider
+                    .invoke(
+                        "desktop.linux_atspi.type_text@1",
+                        args,
+                        Some(Duration::from_secs(1)),
+                    )
+                    .unwrap();
+                assert_eq!(result["backend_result"]["mode"], mode);
+                assert_eq!(result["backend_result"]["interval_ms"], json!(interval));
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+            }
+        }
+        for (action, timing, code) in [
+            (
+                "pointer_gesture",
+                json!({"seed":42,"speed":1.0}),
+                "DRIVER.ACTION_UNSUPPORTED",
+            ),
+            (
+                "pointer_gesture",
+                json!({"interval_ms":50}),
+                "DRIVER.INVALID_REQUEST",
+            ),
+            ("type_text", json!({"seed":42}), "DRIVER.ACTION_UNSUPPORTED"),
+        ] {
+            let backend = Arc::new(FakeBackend::default());
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let observed = take_snapshot(&provider);
+            let mut args = json!({"target":{"snapshot_id":observed["snapshot_id"],
+                "revision":observed["revision"],"node_id":"n0"},
+                "locator":locator(),"input_timing":timing});
+            if action == "type_text" {
+                args["text"] = json!("abc");
+            }
+            let error = provider
+                .invoke(
+                    &format!("desktop.linux_atspi.{action}@1"),
+                    args,
+                    Some(Duration::from_secs(1)),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
