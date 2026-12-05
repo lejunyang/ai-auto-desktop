@@ -1016,6 +1016,13 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
         return !requires_focus || FocusMatchesWindow(display, expected_pid, pid_atom, binding);
     };
     const auto &end_binding = destination_binding ? destination_binding : binding;
+    // An explicit path carries one observed surface and its geometry proof. Use
+    // that binding as both ends of the drag hit test so a GTK drag-feedback
+    // window is skipped only when the chain underneath still reaches the
+    // bound client. Native protocol callers without a proof keep the strict
+    // top-level hit test.
+    const bool proven_path = command == "drag" && !request.path.empty() &&
+        binding && !binding->proof.empty();
     DragHitTest drag_hit(display);
     auto point_matches = [&](int x, int y, const std::optional<WindowBinding> &window) {
         return WindowAtPointBelongsToPid(display, x, y, expected_pid, pid_atom) &&
@@ -1110,7 +1117,11 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
         if (DeadlineExpired(deadline_ns)) return "deadline_exceeded";
         if (!PidBelongsToCurrentUser(static_cast<unsigned long>(expected_pid))) return "untrusted_process";
         if (!modifiers.empty() && !FocusMatchesWindow(display, expected_pid, pid_atom, binding)) return "focus_owner_changed";
-        if (!PointMatchesWindow(display, path_x, path_y, expected_pid, pid_atom, binding)) return "target_point_mismatch";
+        const bool matched = proven_path
+            ? StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                       drag_hit, path_x, path_y, DragPhase::Transit)
+            : PointMatchesWindow(display, path_x, path_y, expected_pid, pid_atom, binding);
+        if (!matched) return "target_point_mismatch";
         if (button_pressed && !pointer_at(path_x, path_y)) return "pointer_position_changed";
         if (g_x_error) return "x11_error";
         return {};
@@ -1160,6 +1171,17 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
             if (destination_binding) {
                 const auto problem = straight_drag_problem(request.x, request.y, DragPhase::Source);
                 if (!problem.empty()) return problem;
+            } else if (proven_path) {
+                // A hold parks the pointer on the source, where the toolkit's
+                // drag feedback window can appear. Both ends still have to
+                // resolve to the bound client underneath it.
+                if (!StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                              drag_hit, request.x, request.y, DragPhase::Source) ||
+                    !StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                              drag_hit, request.to_x, request.to_y,
+                                              DragPhase::Destination)) {
+                    return "target_point_mismatch";
+                }
             } else if (!endpoints_match()) {
                 return "target_point_mismatch";
             }
@@ -1237,7 +1259,7 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
             if (DeadlineExpired(deadline_ns)) {
                 return finish_failure("deadline_exceeded", "input_dispatch", kExitUnknownEffect);
             }
-            if (destination_binding && !drag_hit.Watch(binding->id)) {
+            if ((destination_binding || proven_path) && !drag_hit.Watch(binding->id)) {
                 return finish_failure("x11_error", "button_dispatch", kExitTargetMismatch);
             }
             if (binding && (!endpoints_match() || !pointer_at(request.x, request.y))) {
@@ -1246,7 +1268,7 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
             if (!focus_matches()) {
                 return finish_failure("focus_owner_changed", "button_dispatch", kExitTargetMismatch);
             }
-            if (destination_binding) drag_hit.MarkPress();
+            if (destination_binding || proven_path) drag_hit.MarkPress();
             button_pressed = true;
             press_button();
             if (const auto problem = hold(); !problem.empty()) {
@@ -1260,7 +1282,11 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
                         return finish_failure(problem, "path_validation", kExitUnknownEffect);
                     }
                     const auto next = route[index];
-                    if (!PointMatchesWindow(display, next.first, next.second, expected_pid, pid_atom, binding)) {
+                    const bool next_matched = proven_path
+                        ? StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                                   drag_hit, next.first, next.second, DragPhase::Transit)
+                        : PointMatchesWindow(display, next.first, next.second, expected_pid, pid_atom, binding);
+                    if (!next_matched) {
                         return finish_failure("target_point_mismatch", "path_dispatch", kExitUnknownEffect);
                     }
                     if (DeadlineExpired(deadline_ns)) return finish_failure("deadline_exceeded", "path_dispatch", kExitUnknownEffect);

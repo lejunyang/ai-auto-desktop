@@ -164,7 +164,7 @@ def drag_fixture(icon, role="both", obstructed=False):
 
     def begin(_item, context):
         nonlocal cover
-        if icon != "default" and not cross:
+        if icon not in ("default", "curve-default") and not cross:
             hotspot = -35 if separate or icon == "curve" else 0
             Gtk.drag_set_icon_widget(context, Gtk.Label(label="Moving trial row"), hotspot, hotspot)
         if obstructed:
@@ -240,6 +240,7 @@ def drags(aad, recorder):
             assert "data" in call("capabilities")
             for icon, cross, obstructed in (("default", False, False), ("custom", False, False),
                                             ("curve", False, False),
+                                            ("curve-default", False, False),
                                             ("two-windows", False, False), ("default", False, True),
                                             ("default", True, False), ("default", True, True)):
                 case = "cross-process default" if cross else icon
@@ -285,7 +286,7 @@ def drags(aad, recorder):
                               "fraction": fraction(surface, start),
                               "to_fraction": fraction(destination, end)}
                     curve = []
-                    if icon == "curve":
+                    if icon in ("curve", "curve-default"):
                         frame = nodes["AAD GTK drag source"]["bounds"]
                         assert frame["y"] < surface["bounds"]["y"], (frame, surface["bounds"])
                         for index in range(1, 12):
