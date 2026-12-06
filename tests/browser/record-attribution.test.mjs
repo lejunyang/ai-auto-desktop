@@ -1,0 +1,99 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {chmod,mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
+import {join,resolve} from 'node:path';
+import {tmpdir} from 'node:os';
+import {setTimeout as delay} from 'node:timers/promises';
+import {fixture} from './fixture.mjs';
+
+const aad=process.env.AAD_TEST_CLI || resolve('target/debug/aad');
+
+function command(args,env) {
+  return new Promise(resolve=>{
+    const child=execFile(aad,args,{env,timeout:60_000,maxBuffer:16*1024*1024},(error,stdout,stderr)=>{
+      resolve({code:error?error.code??null:0,stdout,stderr,args});
+    });
+    void child;
+  });
+}
+async function ok(args,env) {
+  const result=await command(args,env);
+  if(result.code!==0) throw new Error(JSON.stringify(result));
+  return JSON.parse(result.stdout);
+}
+async function until(description,fn,ms=20000) {
+  const end=Date.now()+ms;
+  while(Date.now()<end){const value=await fn();if(value)return value;await delay(50);}
+  throw new Error('Timed out: '+description);
+}
+const jsonl=async path=>(await readFile(path,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+
+test('a request stays attributed to its action after the document navigates', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const requests=[];
+  const page=`<!doctype html><meta charset="UTF-8"><title>归属试验</title>
+<button id="send" type="button">发送订单</button>
+<button id="next" type="button">继续</button>
+<p id="status">未提交</p>
+<script>
+  document.getElementById('send').addEventListener('click',()=>{
+    fetch('/api/order',{method:'POST',headers:{'content-type':'application/json'},body:'{"sku":"A1"}'})
+      .then(r=>r.json()).then(b=>{document.getElementById('status').textContent='已提交 '+b.order_id;});
+  });
+  document.getElementById('next').addEventListener('click',()=>{location.href='/next';});
+</script>`;
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/order'&&req.method==='POST'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"order_id":"A1"}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/next'?'<title>Done</title><h1>next</h1>':page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'navigation');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const apps=await ok(['apps','--title','归属试验'],env);
+    const match=apps.apps.find(a=>a.provider==='browser.cdp'&&a.metadata.url===f.url);
+    assert.ok(match,JSON.stringify(apps));
+    const id=match.resource_id;
+    await ok(['find',id,'--role','button','--name','发送订单'],env);
+    await ok(['do','click',id,'--role','button','--name','发送订单','--fx','0.5','--fy','0.5'],env);
+    await until('order response',()=>f.cdp.eval("document.getElementById('status').textContent.startsWith('已提交')"));
+    await delay(300);
+    await ok(['find',id,'--role','button','--name','继续'],env);
+    await ok(['do','click',id,'--role','button','--name','继续','--fx','0.5','--fy','0.5'],env);
+    await until('navigated',()=>f.cdp.eval("location.pathname === '/next'"));
+    await delay(800);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8'));
+    assert.equal(manifest.status,'complete');
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const order=network.find(r=>r.request?.url?.endsWith('/api/order'));
+    assert.ok(order,'the POST must be recorded');
+    assert.equal(order.attribution?.state,'assigned',JSON.stringify(order.attribution));
+    assert.ok(order.attribution?.step_id!=null,JSON.stringify(order.attribution));
+    assert.ok(!order.attribution?.reasons?.includes('clock_missing'),'navigation must not erase the request clock');
+    const walkthrough=await readFile(join(out,'walkthrough.md'),'utf8');
+    assert.ok(walkthrough.includes('/api/order'),'the walkthrough lists the attributed request');
+    assert.equal(requests.filter(r=>r.url==='/api/order').length,1);
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
