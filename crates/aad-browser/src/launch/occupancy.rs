@@ -595,19 +595,18 @@ pub(super) fn ensure_available_guarded(
     // No browser holds the directory, so a leftover lock is recovered the way
     // Chromium itself would, with or without --kill-browser: nothing is killed.
     #[cfg(target_os = "linux")]
-    let held = match judge_singleton(&path) {
-        Singleton::Absent => None,
+    let reason = match judge_singleton(&path) {
+        Singleton::Absent => String::new(),
         Singleton::Stale(target) => {
             authority.effect(&mut || remove_singleton(&path, &target))?;
-            None
+            "the lock reappeared".into()
         }
-        Singleton::Held(reason) => Some(reason),
+        Singleton::Held(reason) => reason,
     };
     #[cfg(all(unix, not(target_os = "linux")))]
-    let held = Some(String::from("leftover locks are only recovered on Linux"));
+    let reason = "leftover locks are only recovered on Linux";
     #[cfg(unix)]
     if std::fs::symlink_metadata(path.join("SingletonLock")).is_ok() {
-        let reason = held.unwrap_or_else(|| "the lock reappeared".into());
         return Err(format!("profile has a browser lock but its owner cannot be verified ({reason}); close it manually. --kill-browser never kills an unverified process").into());
     }
     Ok(())
@@ -769,15 +768,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lock_naming_a_running_browser_or_another_host_is_kept() {
+        use std::os::unix::process::CommandExt;
         let host = System::host_name().unwrap();
         // A running process whose executable is named like a browser.
         let bin = std::env::temp_dir().join(format!("aad-fake-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&bin).unwrap();
         std::fs::copy("/bin/sleep", bin.join("chrome")).unwrap();
+        // argv[0] stays "sleep": a multi-call coreutils binary picks its
+        // applet from it, and would exit at once as "chrome".
         let mut browser = std::process::Command::new(bin.join("chrome"))
+            .arg0("sleep")
             .arg("30")
             .spawn()
             .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(browser.try_wait().unwrap().is_none(), "fake browser exited");
         let cases = [
             (format!("{host}-{}", browser.id()), "running chrome browser"),
             (
