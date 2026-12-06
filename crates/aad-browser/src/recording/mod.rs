@@ -2293,10 +2293,10 @@ impl Recorder {
             )
         });
         // A timer callback is not assigned on its own stack. Once every request
-        // has its own decision, a timer request that a verified polling root
-        // explains inherits that root's step; this keeps the polling of an
-        // action together without borrowing the root's evidence.
-        network::link_polling_roots(&mut records);
+        // has its own decision, an assigned request that shares a business key
+        // is recorded as a candidate root for review, but never promoted: the
+        // shared object does not show that this action started the timer.
+        network::mark_polling_root_candidates(&mut records);
         let journal: Vec<Value> = records
             .iter()
             .map(|record| record["attribution"].clone())
