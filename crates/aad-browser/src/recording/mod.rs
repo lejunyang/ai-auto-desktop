@@ -983,9 +983,11 @@ impl Recorder {
         let Some(mut current) = initiator.get("stack").filter(|s| !s.is_null()).cloned() else {
             return Some(base(if ready { "missing" } else { "unsupported" }));
         };
-        if self.stacks >= 128 {
-            return Some(base("truncated"));
-        }
+        // `self.stacks` is a cumulative statistic, not a parsing budget. Every
+        // request is parsed within the per-request depth/frame/query bounds
+        // below; the resident template cache and the storage byte budget are
+        // what bound memory, so a long run of background traffic cannot starve
+        // a later action's stack.
         self.stacks += 1;
         let mut status = if ready { "complete" } else { "unsupported" };
         let mut segments = 0usize;
