@@ -991,6 +991,165 @@ test('every intent and request names the clock sample and version behind it', as
   }
 });
 
+test('a request whose document has no clock sample stays unmapped with its own clock evidence', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const page=`<!doctype html><meta charset="UTF-8"><title>时钟缺失</title>
+<button id="go" type="button">下单</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    fetch('/api/unmapped',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let served=false;
+  const server=(req,res)=>{
+    if(req.url==='/api/unmapped'){req.resume();req.on('end',()=>{served=true;res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'clock-missing');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const clockRows=async()=>{
+      const rows=await jsonl(join(out,'evidence','clocks.jsonl')).catch(()=>[]);
+      return rows.length;
+    };
+    // Start just after a periodic sample, then navigate: the recorder drops the
+    // session's samples on the context clear, so the next sample is up to ten
+    // seconds away. Acting now leaves the request's own clock unmapped.
+    const before=await clockRows();
+    await until('a clock sample',async()=>await clockRows()>before,20000);
+    await f.cdp.call('Page.reload',{});
+    await until('reloaded',()=>f.cdp.eval("document.readyState==='complete'"));
+    await delay(1500);
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('request served',()=>served,10000);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const group=network.find(r=>r.request?.url?.endsWith('/api/unmapped'));
+    assert.ok(group,'the POST must be recorded');
+    const starts=(await jsonl(join(out,'evidence','network-requests.jsonl'))).filter(r=>r.phase==='start');
+    const start=starts.find(r=>r.ref===group.id);
+    assert.ok(start,`no start row for ${group.id}`);
+    // The request start row keeps the source identity, status, version and
+    // sample ref even though the interval could not be built.
+    assert.equal(start.clock_status,'missing',JSON.stringify(start));
+    assert.equal(start.clock_source,'cdp',JSON.stringify(start));
+    assert.match(start.clock_source_identity,/^cdp:/,JSON.stringify(start));
+    assert.equal(typeof start.clock_version,'number',JSON.stringify(start));
+    assert.ok(start.clock_sample_ref,JSON.stringify(start));
+    // The failure decision is unassigned but keeps the same clock evidence.
+    const decision=group.attribution;
+    assert.equal(decision.state,'unassigned',JSON.stringify(decision));
+    assert.ok(decision.reasons.includes('clock_missing'),JSON.stringify(decision));
+    const clock=decision.request_clock;
+    assert.equal(clock.status,'missing',JSON.stringify(clock));
+    assert.equal(clock.source,'cdp',JSON.stringify(clock));
+    assert.match(clock.source_identity,/^cdp:/,JSON.stringify(clock));
+    assert.equal(typeof clock.source_ms,'number',JSON.stringify(clock));
+    assert.equal(typeof clock.version,'number',JSON.stringify(clock));
+    assert.ok(clock.sample_ref,JSON.stringify(clock));
+    assert.equal(clock.interval,null,JSON.stringify(clock));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('a clock sample that cannot be written leaves the request unmapped and reports the gap', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const page=`<!doctype html><meta charset="UTF-8"><title>时钟写失败</title>
+<button id="go" type="button">下单</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    fetch('/api/unwritable',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let served=false;
+  const server=(req,res)=>{
+    if(req.url==='/api/unwritable'){req.resume();req.on('end',()=>{served=true;res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'clock-unwritable');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const clockRows=async()=>{
+      const rows=await jsonl(join(out,'evidence','clocks.jsonl')).catch(()=>[]);
+      return rows.length;
+    };
+    const before=await clockRows();
+    await until('a clock sample',async()=>await clockRows()>before,20000);
+    // Drop the session's samples, then make the journal unwritable so the next
+    // periodic sample cannot be stored or cited by a later mapping.
+    await f.cdp.call('Page.reload',{});
+    await until('reloaded',()=>f.cdp.eval("document.readyState==='complete'"));
+    await chmod(join(out,'evidence','clocks.jsonl'),0o444);
+    const health=async()=>{
+      const rows=await jsonl(join(out,'evidence','health.jsonl')).catch(()=>[]);
+      return rows.some(row=>row.kind==='clock_sample_write_failed');
+    };
+    await until('clock write failure',health,20000);
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('request served',()=>served,10000);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+
+    const gaps=await jsonl(join(out,'evidence','health.jsonl'));
+    assert.ok(gaps.some(row=>row.kind==='clock_sample_write_failed'),'the failed sample must be reported');
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const group=network.find(r=>r.request?.url?.endsWith('/api/unwritable'));
+    assert.ok(group,'the POST must be recorded');
+    assert.equal(group.attribution.state,'unassigned',JSON.stringify(group.attribution));
+    assert.ok(group.attribution.reasons.includes('clock_missing'),JSON.stringify(group.attribution));
+    const clock=group.attribution.request_clock;
+    assert.equal(clock.status,'missing',JSON.stringify(clock));
+    assert.equal(typeof clock.source_ms,'number',JSON.stringify(clock));
+    assert.equal(typeof clock.version,'number',JSON.stringify(clock));
+    assert.equal(clock.interval,null,JSON.stringify(clock));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('more than 128 identical requests keep their total and each final revision', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
