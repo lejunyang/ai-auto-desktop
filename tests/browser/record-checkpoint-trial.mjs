@@ -9,14 +9,17 @@
 //
 // It records the same business flow the discovery used (click 开始校验, wait for
 // 校验完成, mark with --wait-name, click 继续), then replays the saved workflow
-// on pages that become ready at 0, 2 and 4 seconds and on pages that never
-// become ready or become ready after the budget. Page-side events, the
-// recording JSONL, the walkthrough, the saved recording, the workflow and the
-// journal are all written to $OMEM_ARTIFACTS for independent comparison.
+// on pages that become ready at 0, 2 and 4 seconds, on two pages that never
+// become ready and on one that becomes ready after the budget. The same
+// recording with the generated wait dropped is the "before" control: on the
+// slow pages it clicks 继续 before the status appears, like the discovery.
+// Page-side events, the recording JSONL, the walkthrough, the saved recording,
+// the workflow, the journal and `aad review` are all written to
+// $OMEM_ARTIFACTS for independent comparison.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {appendFile, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
+import {appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -42,6 +45,9 @@ await mkdir(store);
 // Each recorder wants a new directory whose parent already exists.
 await mkdir(join(temp, 'recordings'), {recursive: true});
 await mkdir(join(temp, 'leases'), {recursive: true});
+// The control lease directory must be private to this user (0700); mkdir's
+// mode is filtered by the umask, so set it explicitly.
+await chmod(join(temp, 'leases'), 0o700);
 const cliEnv = {
   ...process.env,
   AAD_RECORDINGS_DIR: store,
@@ -211,6 +217,8 @@ function countEvents(state, name) {
   return state.events.filter(event => event.event === name).length;
 }
 
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
 async function appId() {
   const apps = await ok(['apps', '--title', 'AAD 校验回放试验']);
   const matches = apps.apps.filter(app => app.provider === 'browser.cdp' && app.metadata.url === browser.url);
@@ -298,9 +306,12 @@ async function replay(label, workflow, pageConfig, extraMs) {
   const run = await command(aad, ['run', workflow, '--permission', 'desktop.input',
     '--permission', 'desktop.observe', '--journal', journal]);
   await writeFile(join(artifacts, `${label}.aad.json`), run.stdout || '{}\n');
+  const result = runResult(run);
+  const review = await reviewJournal(label, journal, result.status);
+  const events = await jsonl(journal);
   if (extraMs > 0) await delay(extraMs);
   const state = await savePageLog(label);
-  return {run, state, journal, instance: fresh.instance};
+  return {run, state, journal, review, events, instance: fresh.instance};
 }
 
 function runResult(run) {
@@ -315,6 +326,27 @@ async function journalFailure(journal) {
   const events = await jsonl(journal);
   const failed = events.find(event => event.type === 'action.failed');
   return {events, failed: failed?.payload};
+}
+
+function stepEvents(events, id) {
+  const of = (type) => events.filter(event => event.type === type && event.payload?.id === id);
+  return {
+    started: of('action.started').length,
+    finished: of('action.finished').length,
+    failed: of('action.failed').length,
+    step_finished: of('step.finished').filter(event => event.payload?.status === 'succeeded').length,
+  };
+}
+
+// `aad review` reads the journal back through the public entry point. It must
+// agree with the run result: the same terminal status, the same failed step and
+// no unconfirmed action.
+async function reviewJournal(label, journal, expectedStatus) {
+  const reviewed = await ok(['review', journal]);
+  await writeJson(`${label}.review.json`, reviewed);
+  assert.equal(reviewed.status, expectedStatus, `${label}: ${JSON.stringify(reviewed)}`);
+  assert.equal(reviewed.unconfirmed_action, null, `${label}: ${JSON.stringify(reviewed)}`);
+  return reviewed;
 }
 
 try {
@@ -410,6 +442,7 @@ try {
   assert.equal(validated.status, 'valid');
   assert.equal(validated.steps, 3);
   await copyFile(mainWorkflow, join(artifacts, 'validation-checkpoint.workflow.json'));
+  await copyFile(saved.saved.recording_path, join(artifacts, 'validation-checkpoint.recording.json'));
   const mainWorkflowBytes = await readFile(mainWorkflow);
   const mainWorkflowHash = createHash('sha256').update(mainWorkflowBytes).digest('hex');
 
@@ -425,6 +458,8 @@ try {
   assert.equal(timeoutSaved.steps[1].within_ms, 2000);
   const timeoutWorkflow = timeoutSaved.saved.workflow_path;
   assert.equal((await ok(['validate', timeoutWorkflow])).status, 'valid');
+  await copyFile(timeoutWorkflow, join(artifacts, 'validation-timeout.workflow.json'));
+  await copyFile(timeoutSaved.saved.recording_path, join(artifacts, 'validation-timeout.recording.json'));
 
   // 3. A plain note must keep the old two-click output.
   const note = await recordFlow('plain-note', {scenario: 'record-note', delay_ms: 1000, duplicate: false}, {
@@ -434,6 +469,7 @@ try {
   });
   assert.equal(note.marks[0].result.exit_code, 0);
   const noteSteps = await ok(['browser', 'record', 'steps', '--out', note.out]);
+  await writeJson('plain-note.export.json', noteSteps);
   assert.equal(noteSteps.count, 2);
   assert(noteSteps.steps.every(step => !step.read), JSON.stringify(noteSteps));
 
@@ -454,6 +490,7 @@ try {
   const rebindRows = await jsonl(join(rebind.out, 'steps.jsonl'));
   assert.equal(rebindRows.filter(row => row.kind === 'checkpoint').length, 2);
   const rebindSteps = await ok(['browser', 'record', 'steps', '--out', rebind.out]);
+  await writeJson('checkpoint-rebind.export.json', rebindSteps);
   assert.equal(rebindSteps.count, 3);
   assert(rebindSteps.skipped.some(item => item.reason === 'checkpoint_superseded'
     && item.source_row === rebind.marks[0].json.error.source_row), JSON.stringify(rebindSteps.skipped));
@@ -470,12 +507,25 @@ try {
   assert.equal(unbound.marks[0].json.error.code, 'RECORDING.CHECKPOINT_UNBOUND');
   const beforeWorkflow = await readFile(mainWorkflow);
   const beforeRecording = await readFile(join(store, 'validation-checkpoint.recording.json'));
+  const zeroOverwrite = {
+    workflow_sha256_before: sha256(beforeWorkflow),
+    recording_sha256_before: sha256(beforeRecording),
+  };
   const blocked = await failed(['browser', 'record', 'steps', '--out', unbound.out,
     '--save', 'validation-checkpoint', '--overwrite']);
   assert.equal(blocked.json.error.code, 'RECORDING.CHECKPOINT_INVALID');
   assert.equal(blocked.json.error.checkpoints[0].source_row, unbound.marks[0].json.error.source_row);
-  assert.deepEqual(await readFile(mainWorkflow), beforeWorkflow);
-  assert.deepEqual(await readFile(join(store, 'validation-checkpoint.recording.json')), beforeRecording);
+  const afterWorkflow = await readFile(mainWorkflow);
+  const afterRecording = await readFile(join(store, 'validation-checkpoint.recording.json'));
+  assert.deepEqual(afterWorkflow, beforeWorkflow);
+  assert.deepEqual(afterRecording, beforeRecording);
+  Object.assign(zeroOverwrite, {
+    workflow_sha256_after: sha256(afterWorkflow),
+    recording_sha256_after: sha256(afterRecording),
+    unchanged: sha256(afterWorkflow) === zeroOverwrite.workflow_sha256_before
+      && sha256(afterRecording) === zeroOverwrite.recording_sha256_before,
+  });
+  assert.equal(zeroOverwrite.unchanged, true);
   assert.equal(await exists(join(store, 'checkpoint-unbound.recording.json')), false);
   assert.equal(await exists(join(store, 'checkpoint-unbound.workflow.json')), false);
 
@@ -494,6 +544,7 @@ try {
   assert.equal(ambiguous.marks[0].json.error.reason.code, 'CONTROL.AMBIGUOUS');
   assert.equal(ambiguous.marks[1].result.exit_code, 0, JSON.stringify(ambiguous.marks[1].result));
   const ambiguousSteps = await ok(['browser', 'record', 'steps', '--out', ambiguous.out]);
+  await writeJson('checkpoint-ambiguous.export.json', ambiguousSteps);
   assert.equal(ambiguousSteps.count, 3);
   assert(ambiguousSteps.skipped.some(item => item.reason === 'checkpoint_superseded'
     && item.source_row === ambiguous.marks[0].json.error.source_row), JSON.stringify(ambiguousSteps.skipped));
@@ -550,33 +601,109 @@ try {
     assert.equal(countEvents(state, 'ready_visible'), 1, label);
     assert.equal(countEvents(state, 'continue_clicked'), 1, label);
     assert.equal(countEvents(state, 'receipt_rendered'), 1, label);
+    const started = state.events.find(event => event.event === 'start_clicked');
     const ready = state.events.find(event => event.event === 'ready_visible');
     const continued = state.events.find(event => event.event === 'continue_clicked');
     assert.equal(continued.early, false, label);
     assert(continued.ms >= ready.ms, label);
+    // The page itself was slow: the status appeared about `delayMs` after the
+    // 开始校验 click, and the click only landed after that.
+    assert(Math.abs((ready.ms - started.ms) - delayMs) < 500, `${label}: ready after ${ready.ms - started.ms}ms`);
+    // The checkpoint is one read step with one assertion: it is dispatched and
+    // finishes exactly once, and each recorded click is dispatched once.
+    assert.deepEqual(stepEvents(outcome.events, waitStep.id),
+      {started: 1, finished: 1, failed: 0, step_finished: 1}, label);
+    for (const click of ['rec1', 'rec2']) {
+      assert.deepEqual(stepEvents(outcome.events, click),
+        {started: 1, finished: 1, failed: 0, step_finished: 1}, `${label}:${click}`);
+    }
+    assert.equal(outcome.review.status, 'succeeded', label);
+    assert.equal(outcome.review.last_action_error, null, label);
     replays.push({
       label, instance: outcome.instance, aad_exit: outcome.run.exit_code, aad_status: result.status,
+      review_status: outcome.review.status,
+      ready_after_start_ms: Number((ready.ms - started.ms).toFixed(1)),
       ready_ms: Number(ready.ms.toFixed(1)), continue_ms: Number(continued.ms.toFixed(1)),
       starts: countEvents(state, 'start_clicked'), continues: countEvents(state, 'continue_clicked'),
       receipts: countEvents(state, 'receipt_rendered'), early_clicks: 0,
+      wait_step_events: stepEvents(outcome.events, waitStep.id),
     });
   }
 
-  // 10. Timeout: the page never becomes ready inside the budget, so the wait
-  //     fails with STEP.CHECK_FAILED and 继续 never happens.
-  const never = await replay('timeout-never', timeoutWorkflow,
-    {scenario: 'timeout-never', delay_ms: 60_000, duplicate: false}, 0);
-  const neverResult = runResult(never.run);
-  assert.notEqual(never.run.exit_code, 0);
-  assert.equal(neverResult.status, 'failed');
-  assert.equal(neverResult.error.code, 'STEP.CHECK_FAILED');
-  assert.equal(countEvents(never.state, 'start_clicked'), 1);
-  assert.equal(countEvents(never.state, 'continue_clicked'), 0);
-  assert.equal(countEvents(never.state, 'receipt_rendered'), 0);
-  assert.equal(never.state.ready_visible, false);
-  const neverJournal = await journalFailure(never.journal);
-  assert.equal(neverJournal.failed.error.code, 'STEP.CHECK_FAILED');
-  assert.equal(neverJournal.failed.id, waitStep.id);
+  // 9b. Control for the "before" result: the same real recording with only the
+  //     generated wait step dropped, which is what the old converter produced.
+  //     On a slow page it clicks 继续 before the status appears and renders no
+  //     receipt, reproducing the discovery on the same fixture.
+  const controlWorkflow = JSON.parse(await readFile(mainWorkflow, 'utf8'));
+  controlWorkflow.steps = controlWorkflow.steps.filter(step => step.uses !== 'control.session.read@1');
+  delete controlWorkflow.outputs[`${waitStep.id}_present`];
+  const beforePath = join(temp, 'before-checkpoint.workflow.json');
+  await writeFile(beforePath, JSON.stringify(controlWorkflow, null, 2) + '\n');
+  await copyFile(beforePath, join(artifacts, 'before-checkpoint.workflow.json'));
+  assert.equal((await ok(['validate', beforePath])).status, 'valid');
+  const beforeReplays = [];
+  for (const [label, delayMs] of [['before-2s', 2000], ['before-4s', 4000]]) {
+    const outcome = await replay(label, beforePath,
+      {scenario: label, delay_ms: delayMs, duplicate: false}, delayMs + 300);
+    const result = runResult(outcome.run);
+    assert.equal(outcome.run.exit_code, 0, label);
+    assert.equal(result.status, 'succeeded', label);
+    assert.equal(countEvents(outcome.state, 'start_clicked'), 1, label);
+    assert.equal(countEvents(outcome.state, 'ready_visible'), 1, label);
+    assert.equal(countEvents(outcome.state, 'continue_clicked'), 1, label);
+    assert.equal(countEvents(outcome.state, 'receipt_rendered'), 0, label);
+    const started = outcome.state.events.find(event => event.event === 'start_clicked');
+    const continued = outcome.state.events.find(event => event.event === 'continue_clicked');
+    assert.equal(continued.early, true, label);
+    beforeReplays.push({
+      label, aad_exit: outcome.run.exit_code, aad_status: result.status,
+      continue_after_start_ms: Number((continued.ms - started.ms).toFixed(1)),
+      starts: countEvents(outcome.state, 'start_clicked'),
+      continues: countEvents(outcome.state, 'continue_clicked'),
+      receipts: countEvents(outcome.state, 'receipt_rendered'),
+      early: continued.early,
+    });
+  }
+
+  // 10. Timeout, twice: the page never becomes ready inside the two-second
+  //     budget, so the wait fails with STEP.CHECK_FAILED and 继续 never happens.
+  const timeouts = [];
+  for (const [label, delayMs] of [['timeout-never', 60_000], ['timeout-never-2', 90_000]]) {
+    const outcome = await replay(label, timeoutWorkflow,
+      {scenario: label, delay_ms: delayMs, duplicate: false}, 0);
+    const result = runResult(outcome.run);
+    assert.notEqual(outcome.run.exit_code, 0, label);
+    assert.equal(result.status, 'failed', label);
+    assert.equal(result.error.code, 'STEP.CHECK_FAILED', label);
+    assert.equal(countEvents(outcome.state, 'start_clicked'), 1, label);
+    assert.equal(countEvents(outcome.state, 'ready_visible'), 0, label);
+    assert.equal(countEvents(outcome.state, 'continue_clicked'), 0, label);
+    assert.equal(countEvents(outcome.state, 'receipt_rendered'), 0, label);
+    assert.equal(outcome.state.ready_visible, false, label);
+    const journal = await journalFailure(outcome.journal);
+    assert.equal(journal.failed.error.code, 'STEP.CHECK_FAILED', label);
+    assert.equal(journal.failed.id, waitStep.id, label);
+    // The read assertion ran once and failed; 继续 (rec2) never started.
+    assert.deepEqual(stepEvents(outcome.events, waitStep.id),
+      {started: 1, finished: 0, failed: 1, step_finished: 0}, label);
+    assert.deepEqual(stepEvents(outcome.events, 'rec1'),
+      {started: 1, finished: 1, failed: 0, step_finished: 1}, label);
+    assert.deepEqual(stepEvents(outcome.events, 'rec2'),
+      {started: 0, finished: 0, failed: 0, step_finished: 0}, label);
+    assert.equal(outcome.review.status, 'failed', label);
+    assert.equal(outcome.review.last_action_error.step, waitStep.id, label);
+    assert.equal(outcome.review.last_action_error.code, 'STEP.CHECK_FAILED', label);
+    timeouts.push({
+      label, aad_exit: outcome.run.exit_code, aad_status: result.status,
+      error: result.error.code, review_status: outcome.review.status,
+      review_last_error: outcome.review.last_action_error,
+      starts: countEvents(outcome.state, 'start_clicked'),
+      ready: countEvents(outcome.state, 'ready_visible'),
+      continues: countEvents(outcome.state, 'continue_clicked'),
+      receipts: countEvents(outcome.state, 'receipt_rendered'),
+      wait_step_events: stepEvents(outcome.events, waitStep.id),
+    });
+  }
 
   // 11. Late: the status arrives six seconds after the two-second budget, so
   //     the run has already failed and 继续 stays at zero.
@@ -593,6 +720,16 @@ try {
   const lateJournal = await journalFailure(late.journal);
   assert.equal(lateJournal.failed.error.code, 'STEP.CHECK_FAILED');
   assert.equal(lateJournal.failed.id, waitStep.id);
+  assert.deepEqual(stepEvents(late.events, waitStep.id),
+    {started: 1, finished: 0, failed: 1, step_finished: 0});
+  assert.deepEqual(stepEvents(late.events, 'rec2'),
+    {started: 0, finished: 0, failed: 0, step_finished: 0});
+  assert.equal(late.review.status, 'failed');
+  assert.equal(late.review.last_action_error.code, 'STEP.CHECK_FAILED');
+  const lateReady = late.state.events.find(event => event.event === 'ready_visible');
+  const lateStart = late.state.events.find(event => event.event === 'start_clicked');
+  assert(Math.abs((lateReady.ms - lateStart.ms) - 6000) < 1000,
+    `late ready after ${lateReady.ms - lateStart.ms}ms`);
 
   const report = {
     workflow: mainWorkflow,
@@ -601,19 +738,20 @@ try {
     checkpoint_source_row: checkpoint.id,
     wait_step: waitStep.id,
     replays,
-    timeout: {
-      never: {
-        aad_exit: never.run.exit_code, aad_status: neverResult.status,
-        error: neverResult.error.code, starts: countEvents(never.state, 'start_clicked'),
-        continues: countEvents(never.state, 'continue_clicked'), receipts: countEvents(never.state, 'receipt_rendered'),
-      },
-      late_6s: {
-        aad_exit: late.run.exit_code, aad_status: lateResult.status,
-        error: lateResult.error.code, starts: countEvents(late.state, 'start_clicked'),
-        ready: countEvents(late.state, 'ready_visible'),
-        continues: countEvents(late.state, 'continue_clicked'), receipts: countEvents(late.state, 'receipt_rendered'),
-      },
+    before_replays: beforeReplays,
+    timeouts,
+    timeout_late_6s: {
+      aad_exit: late.run.exit_code, aad_status: lateResult.status,
+      error: lateResult.error.code, review_status: late.review.status,
+      review_last_error: late.review.last_action_error,
+      starts: countEvents(late.state, 'start_clicked'),
+      ready: countEvents(late.state, 'ready_visible'),
+      ready_after_start_ms: Number((lateReady.ms - lateStart.ms).toFixed(1)),
+      continues: countEvents(late.state, 'continue_clicked'),
+      receipts: countEvents(late.state, 'receipt_rendered'),
+      wait_step_events: stepEvents(late.events, waitStep.id),
     },
+    zero_overwrite: zeroOverwrite,
     unbound: {
       wrong_name: rebind.marks[0].json.error,
       superseded: rebindSteps.skipped,
