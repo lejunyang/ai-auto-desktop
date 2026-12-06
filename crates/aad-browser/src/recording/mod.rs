@@ -717,7 +717,7 @@ impl Recorder {
             }
             let sequence = action["sequence"].as_u64().unwrap_or(0);
             self.intent_count += 1;
-            let record = json!({
+            let mut record = json!({
                 "ref":format!("intent-{}",self.intent_count),
                 "page_id":page,"session":session,"frame_id":frame,
                 "document_id":document,"sequence":sequence,
@@ -726,6 +726,16 @@ impl Recorder {
                 "time_origin_ms":action["time_origin_ms"],"trusted":true,
                 "step_id":null,"completion_sequence":null
             });
+            if let Some(origin) = record["time_origin_ms"].as_f64() {
+                let clock_ms = origin + record["monotonic_ms"].as_f64().unwrap_or(0.0);
+                if let Ok(mapped) = self
+                    .clocks
+                    .map_perf(session, &document, clock_ms, now() as f64)
+                {
+                    record["mapped_lo_ms"] = json!(mapped.lo_ms);
+                    record["mapped_hi_ms"] = json!(mapped.hi_ms);
+                }
+            }
             self.storage.append("evidence/intent.jsonl", &record)?;
             self.intent_index.insert(
                 intent_key(page, session, &document, sequence),
@@ -794,7 +804,7 @@ impl Recorder {
             return Ok(());
         }
         self.messages += 1;
-        let record = json!({
+        let mut record = json!({
             "ref":format!("message-{}",self.messages),
             "page_id":page,"session":session,"frame_id":frame,
             "document_id":action["document_id"],"sequence":action["sequence"],
@@ -802,6 +812,17 @@ impl Recorder {
             "at_ms":action["at_ms"],"monotonic_ms":action["monotonic_ms"],
             "time_origin_ms":action["time_origin_ms"]
         });
+        let document = record["document_id"].as_str().unwrap_or("").to_string();
+        if let Some(origin) = record["time_origin_ms"].as_f64() {
+            let clock_ms = origin + record["monotonic_ms"].as_f64().unwrap_or(0.0);
+            if let Ok(mapped) = self
+                .clocks
+                .map_perf(session, &document, clock_ms, now() as f64)
+            {
+                record["mapped_lo_ms"] = json!(mapped.lo_ms);
+                record["mapped_hi_ms"] = json!(mapped.hi_ms);
+            }
+        }
         self.storage.append("evidence/messages.jsonl", &record)?;
         if self.message_receipts.len() < 256 {
             self.message_receipts.push(record);
@@ -1539,6 +1560,15 @@ impl Recorder {
                 // Attribution is decided from evidence, not from the nearest
                 // UI step; leave it unassigned until the decision is made.
                 let mut record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":null,"association":"pending","request":req,"initiator":p["initiator"],"has_user_gesture":p["hasUserGesture"],"started_ms":now(),"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
+                // Record the mapped host interval at arrival. The clock map may
+                // be dropped by a later navigation or detach, but this request's
+                // original uncertainty must stay with its own evidence.
+                if let Some(seconds) = p["timestamp"].as_f64() {
+                    if let Ok(mapped) = self.clocks.map_cdp(&page, session, seconds, now() as f64) {
+                        record["mapped_lo_ms"] = json!(mapped.lo_ms);
+                        record["mapped_hi_ms"] = json!(mapped.hi_ms);
+                    }
+                }
                 // Keep bounded stack evidence beside the request; attribution
                 // reads it later instead of guessing from the nearest step.
                 if let Some(stack) =
@@ -1572,7 +1602,9 @@ impl Recorder {
                 self.storage.append(
                     "evidence/network-requests.jsonl",
                     &json!({"ref":record["id"],"wire_key":&key,"hop":0,"phase":"start",
-                        "started_ms":record["started_ms"],"source_timestamp":record["source_timestamp"]}),
+                        "started_ms":record["started_ms"],"source_timestamp":record["source_timestamp"],
+                        "mapped_lo_ms":record.get("mapped_lo_ms").cloned().unwrap_or(Value::Null),
+                        "mapped_hi_ms":record.get("mapped_hi_ms").cloned().unwrap_or(Value::Null)}),
                 )?;
                 self.pending.insert(
                     key,
@@ -1720,6 +1752,14 @@ impl Recorder {
     /// share the performance clock; a missing mapping falls back to the
     /// observer's wall-clock stamp as a zero-width point.
     fn intent_interval(&self, intent: &Value, host_now: f64) -> (f64, f64) {
+        // Reuse the interval captured when the intent arrived, so navigation or
+        // detach that drops the live clock map does not change old evidence.
+        if let Some((lo, hi)) = intent["mapped_lo_ms"]
+            .as_f64()
+            .zip(intent["mapped_hi_ms"].as_f64())
+        {
+            return (lo, hi);
+        }
         let session = intent["session"].as_str().unwrap_or("");
         let document = intent["document_id"].as_str().unwrap_or("");
         if let Some(origin) = intent["time_origin_ms"].as_f64() {
@@ -1768,20 +1808,28 @@ impl Recorder {
             if message["frame_id"].as_str() == Some(frame) {
                 return false;
             }
-            let session = message["session"].as_str().unwrap_or("");
-            let document = message["document_id"].as_str().unwrap_or("");
-            let clock_ms = message["time_origin_ms"]
+            // Prefer the interval captured at receipt; a later navigation drops
+            // the live perf map but this receipt's evidence stays valid.
+            let (mlo, mhi) = match message["mapped_lo_ms"]
                 .as_f64()
-                .map(|origin| origin + message["monotonic_ms"].as_f64().unwrap_or(0.0))
-                .or_else(|| message["at_ms"].as_f64());
-            let Some(clock_ms) = clock_ms else {
-                return false;
+                .zip(message["mapped_hi_ms"].as_f64())
+            {
+                Some((lo, hi)) => (lo, hi),
+                None => {
+                    let session = message["session"].as_str().unwrap_or("");
+                    let document = message["document_id"].as_str().unwrap_or("");
+                    let Some(clock_ms) = message["time_origin_ms"]
+                        .as_f64()
+                        .map(|origin| origin + message["monotonic_ms"].as_f64().unwrap_or(0.0))
+                    else {
+                        return false;
+                    };
+                    match self.clocks.map_perf(session, document, clock_ms, host_now) {
+                        Ok(mapped) => (mapped.lo_ms, mapped.hi_ms),
+                        Err(_) => return false,
+                    }
+                }
             };
-            let (mlo, mhi) = self
-                .clocks
-                .map_perf(session, document, clock_ms, host_now)
-                .map(|mapped| (mapped.lo_ms, mapped.hi_ms))
-                .unwrap_or((clock_ms, clock_ms));
             mhi >= lo_ms - attribution::ASYNC_WINDOW_MS && mlo <= hi_ms
         })
     }
@@ -1790,27 +1838,43 @@ impl Recorder {
     /// assigned when a same-document intent and a script initiator agree inside
     /// a bounded, clock-mapped window; anything weaker stays visible.
     fn attribute(&self, record: &mut Value) {
-        let page = record["page_id"].as_str().unwrap_or("");
-        let session = record["session"].as_str().unwrap_or("");
-        let frame = record["frame_id"].as_str().unwrap_or("");
-        let request_ref = record["id"].as_str().unwrap_or("");
+        let page = record["page_id"].as_str().unwrap_or("").to_string();
+        let session = record["session"].as_str().unwrap_or("").to_string();
+        let frame = record["frame_id"].as_str().unwrap_or("").to_string();
+        let request_ref = record["id"].as_str().unwrap_or("").to_string();
         let evidence: Vec<String> = record["stack_ref"]
             .as_str()
             .map(str::to_string)
             .into_iter()
             .collect();
         let host_now = now() as f64;
-        let request_time = record["source_timestamp"]
+        // Prefer the interval captured when the request arrived: a later
+        // navigation or detach drops the live clock map, but this request's
+        // original mapping is still the evidence it was recorded under.
+        let stored = record["mapped_lo_ms"]
             .as_f64()
-            .map(|seconds| self.clocks.map_cdp(page, session, seconds, host_now));
+            .zip(record["mapped_hi_ms"].as_f64());
+        let request_time = match stored {
+            Some((lo, hi)) => Some(Ok(clock::MappedTime {
+                lo_ms: lo,
+                hi_ms: hi,
+            })),
+            None => record["source_timestamp"]
+                .as_f64()
+                .map(|seconds| self.clocks.map_cdp(&page, &session, seconds, host_now)),
+        };
         let (lo_ms, hi_ms) = match request_time {
-            Some(Ok(mapped)) => (mapped.lo_ms, mapped.hi_ms),
+            Some(Ok(mapped)) => {
+                record["mapped_lo_ms"] = json!(mapped.lo_ms);
+                record["mapped_hi_ms"] = json!(mapped.hi_ms);
+                (mapped.lo_ms, mapped.hi_ms)
+            }
             other => {
                 let status = match other {
                     Some(Err(status)) => status,
                     _ => clock::ClockStatus::Missing,
                 };
-                let candidates = self.intent_candidates(page, host_now);
+                let candidates = self.intent_candidates(&page, host_now);
                 let (list, total) = candidate_json(&candidates);
                 record["attribution"] = json!({
                     "schema":1,"request_ref":request_ref,"state":"unassigned",
@@ -1826,7 +1890,7 @@ impl Recorder {
                 return;
             }
         };
-        let candidates = self.intent_candidates(page, host_now);
+        let candidates = self.intent_candidates(&page, host_now);
         // A call site that already fired before the earliest action on this
         // page and keeps firing is a background template, not this action's
         // work. Counting only repeats after the action would mislabel the
@@ -1843,8 +1907,8 @@ impl Recorder {
                 times.len() >= 2 && times.iter().any(|time| (*time as f64) < first_intent_ms)
             });
         let facts = attribution::Facts {
-            request_ref,
-            frame_id: frame,
+            request_ref: &request_ref,
+            frame_id: &frame,
             lo_ms,
             hi_ms,
             script: record["stack_status"] == "complete",
@@ -1852,7 +1916,7 @@ impl Recorder {
             stack_frame: record["stack_frame"].as_str().map(str::to_string),
             gesture: record["has_user_gesture"] == true,
             background,
-            message: self.nearby_message(page, frame, lo_ms, hi_ms, host_now),
+            message: self.nearby_message(&page, &frame, lo_ms, hi_ms, host_now),
             evidence,
         };
         let decided = match record.get("redirect_root").filter(|root| !root.is_null()) {
