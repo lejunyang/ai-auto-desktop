@@ -167,6 +167,9 @@ impl LinuxBackend {
                 error
                     .details
                     .insert("correction_pending".into(), json!(pending));
+                if let Some(kind) = timed.mutation_kind() {
+                    error.details.insert("mutation_kind".into(), json!(kind));
+                }
             }
             error.with_detail("input_timing", timed.receipt())
         })

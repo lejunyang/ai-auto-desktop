@@ -27,11 +27,38 @@ pub(super) enum Validation<'a> {
     },
 }
 
-#[derive(Clone, Copy)]
+/// Which part of the proven text state stopped a correction. The ACK byte is
+/// still `x`; this only keeps the reason the backend already read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProofMismatch {
+    Caret,
+    Selection,
+    Text,
+}
+
+impl ProofMismatch {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Caret => "caret",
+            Self::Selection => "selection",
+            Self::Text => "text",
+        }
+    }
+
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Caret => "caret_changed",
+            Self::Selection => "selection_changed",
+            Self::Text => "text_changed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum KeyboardDecision {
     Continue,
     Go,
-    Stop,
+    Stop(ProofMismatch),
 }
 
 pub(super) struct Request<'a> {
@@ -572,7 +599,12 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             match decision {
                 KeyboardDecision::Continue => {}
                 KeyboardDecision::Go => ack.push_str(" g"),
-                KeyboardDecision::Stop => ack.push_str(" x"),
+                KeyboardDecision::Stop(_) => ack.push_str(" x"),
+            }
+            if let KeyboardDecision::Stop(mismatch) = decision {
+                if let Some(timed) = timed.as_deref_mut() {
+                    timed.stopped(mismatch);
+                }
             }
             if let Some(timing) = timing.as_deref_mut().filter(|_| next == 0) {
                 // Startup, keyboard mapping and the first element proof
@@ -862,7 +894,7 @@ done
         let decision = |index: usize, _| {
             Ok(match proof_plan.strokes[index].role {
                 StrokeRole::Typo => KeyboardDecision::Go,
-                StrokeRole::Backspace => KeyboardDecision::Stop,
+                StrokeRole::Backspace => KeyboardDecision::Stop(ProofMismatch::Caret),
                 _ => KeyboardDecision::Continue,
             })
         };
@@ -898,7 +930,7 @@ done
         assert_eq!(timing.receipt()["typo_correction"]["applied"], false);
         assert_eq!(
             timing.receipt()["typo_correction"]["reason"],
-            "caret_proof_failed"
+            "caret_changed"
         );
     }
 

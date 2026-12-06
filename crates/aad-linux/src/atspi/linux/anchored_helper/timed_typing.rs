@@ -13,6 +13,7 @@ pub(in crate::atspi::linux) struct TimedTyping {
     released: Value,
     phase: &'static str,
     reason: Option<&'static str>,
+    mutation: Option<ProofMismatch>,
 }
 
 impl TimedTyping {
@@ -34,6 +35,7 @@ impl TimedTyping {
             released: json!(true),
             phase: "planning",
             reason: None,
+            mutation: None,
         }
     }
 
@@ -224,10 +226,34 @@ impl TimedTyping {
         }
     }
 
+    pub(in crate::atspi::linux) fn stopped(&mut self, mismatch: ProofMismatch) {
+        self.reason = Some(mismatch.reason());
+        self.mutation = Some(mismatch);
+    }
+
+    pub(in crate::atspi::linux) fn mutation_kind(&self) -> Option<&'static str> {
+        self.mutation.map(ProofMismatch::as_str)
+    }
+
     pub(in crate::atspi::linux) fn failed(&mut self, error: &AutomationError) {
         let helper = error.details.get("helper_code").and_then(Value::as_str);
+        if helper == Some("keyboard_restore_failed") {
+            self.phase = "cleanup";
+        }
+        // A stop decision already recorded which proof failed. The helper's
+        // generic caret_proof_failed code must not overwrite that evidence.
+        if self.reason.is_some() {
+            return;
+        }
         self.reason = Some(
-            if helper == Some("caret_proof_failed")
+            if let Some(kind) = error.details.get("mutation_kind").and_then(Value::as_str) {
+                match kind {
+                    "caret" => "caret_changed",
+                    "selection" => "selection_changed",
+                    "text" => "text_changed",
+                    _ => "stopped",
+                }
+            } else if helper == Some("caret_proof_failed")
                 || error.code == "DRIVER.CORRECTION_PROOF_FAILED"
             {
                 "caret_proof_failed"
@@ -241,9 +267,6 @@ impl TimedTyping {
                 "stopped"
             },
         );
-        if helper == Some("keyboard_restore_failed") {
-            self.phase = "cleanup";
-        }
     }
 
     pub(in crate::atspi::linux) fn complete(
@@ -368,5 +391,32 @@ mod tests {
         for forbidden in ["AaLL", "keycode", "coordinates", "text"] {
             assert!(!encoded.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn timed_typing_keeps_the_stop_kind_when_the_helper_reports_a_generic_failure() {
+        let now = Instant::now();
+        let mut schedule = TimedTyping::new(
+            plan_typing(TypingRequest {
+                chars: &"AaLLoo!!, .? Zz".chars().collect::<Vec<_>>(),
+                seed: 18,
+                speed: 1.0,
+                typo: true,
+            })
+            .unwrap(),
+            1.0,
+            true,
+            now + Duration::from_secs(30),
+        );
+        schedule.stopped(ProofMismatch::Selection);
+        schedule.failed(
+            &driver_error("DRIVER.UNKNOWN_EFFECT", "helper stopped")
+                .with_detail("helper_code", json!("caret_proof_failed")),
+        );
+        assert_eq!(
+            schedule.receipt()["typo_correction"]["reason"],
+            "selection_changed"
+        );
+        assert_eq!(schedule.mutation_kind(), Some("selection"));
     }
 }
