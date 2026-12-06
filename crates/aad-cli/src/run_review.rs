@@ -23,7 +23,6 @@ fn inspect(mut input: impl BufRead) -> Result<Value, String> {
     let mut last = Value::Null;
     let mut action = Value::Null;
     let mut failed = Value::Null;
-    let mut failed_absorbed = false;
     let mut terminal = None;
     let mut terminal_error = Value::Null;
     let mut torn = false;
@@ -107,15 +106,6 @@ fn inspect(mut input: impl BufRead) -> Result<Value, String> {
                     entry["wait"] = wait.clone();
                 }
                 failed = entry;
-                // The failure is unhandled until a matching handler absorbs it.
-                failed_absorbed = false;
-            }
-            // A handler that absorbs the failure lets the workflow continue or
-            // return, so the error stays as history but no longer stops the run.
-            Some("handler.finished") => {
-                if payload["absorbed"] == true && payload["id"] == failed["step"] {
-                    failed_absorbed = true;
-                }
             }
             Some("step.finished") if payload["status"] == "succeeded" => {
                 last = payload["id"].clone()
@@ -135,16 +125,15 @@ fn inspect(mut input: impl BufRead) -> Result<Value, String> {
         return Err("no complete journal header".into());
     }
     let slowest_steps: Vec<_> = slowest.into_iter().map(|(_, step)| step).collect();
-    // Only the final, unabsorbed terminal error can say why the run stopped.
-    // A wait timeout that a handler absorbed and the workflow continued past
-    // stays in `last_action_error` as history but does not become the stop
-    // reason; neither does a later error of another kind.
+    // Only the terminal error can say why the run stopped. A wait timeout that
+    // a handler absorbed and the workflow continued past stays in
+    // `last_action_error` as history but does not become the stop reason;
+    // neither does a later error of another kind.
     let stopped_on_wait_timeout = terminal
         .as_ref()
         .and_then(Value::as_str)
         .is_some_and(|status| status != "succeeded")
-        && terminal_error["details"]["wait"]["reason"] == "timeout"
-        && !failed_absorbed;
+        && terminal_error["details"]["wait"]["reason"] == "timeout";
     let mut result = json!({"run_id":run,"plan_digest":digest,"status":terminal.unwrap_or(json!("no_final_event")),
         "last_completed_step":last,"unconfirmed_action":action,"last_action_error":failed,
         "last_complete_event":sequence,"partial_final_line":torn,"slowest_steps":slowest_steps});
