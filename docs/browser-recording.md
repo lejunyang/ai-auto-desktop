@@ -37,6 +37,8 @@ aad browser record start --browser edge --existing-profile 'Profile 1' --kill-br
 
 `--profile-dir` 是完整的工作 **user-data-dir**（包含 `Local State`、`Default` 等），不是其中的 `Default` 子目录，也不应直接指向日常默认数据目录。源目录或工作目录被占用时，提示占用进程和 `--kill-browser`，默认不会关闭任何已有浏览器。显式加 `--kill-browser` 后，按当前用户、浏览器可执行文件、资料目录及进程身份确认归属后结束该浏览器进程树；其他资料目录的浏览器保持运行。**同一 user-data-dir 中多个 profile 可能共用浏览器进程，这些窗口会一起关闭**。无法验证归属时，即使指定该参数也要求手动处理，不按进程名称批量结束。
 
+Linux 上没有任何进程持有资料目录、只剩上次留下的 `SingletonLock` 时，按 Chromium 自己的规则判断它是不是残留，是就删掉 `SingletonLock`、`SingletonSocket`、`SingletonCookie` 再启动，不需要 `--kill-browser`（不结束任何进程）。判为残留要同时满足：aad 在初始 PID 命名空间里（看得到所有进程）；锁里的主机名是本机；锁里的 PID 已经不存在、是内核线程，或是可执行文件不属于 Chrome / Edge / Brave 的进程（沙箱里的浏览器随沙箱结束后，锁里记的是沙箱内部的 PID，在宿主上可能正好是别的进程）；`SingletonSocket` 不存在、指向已经不存在的文件，或者文件还在但连不上（浏览器被强杀后 socket 文件会留在 `/tmp`）。socket 有进程在听、PID 是正在运行的浏览器、读不到 PID 的信息、锁属于别的主机时照旧拒绝，错误信息的括号里写明是哪一条。Windows 的 `lockfile` 只在浏览器仍持有时拒绝，残留文件本来就不挡启动。
+
 正在使用的 CDP profile 也可以直接用下面的附加模式。异常强杀录制器可能留下进程、临时目录或 `.aad-recording.lock`；确认对应进程已退出后再清理，正常 Ctrl+C/stop 会自动收尾。
 
 已有 profile 通过登录资料副本参与录制：复制公共 `Local State` 和**选中的** profile 的 Cookies、Preferences、Login Data、Web Data 等，不混入其他 profile 的登录文件，也不包含 localStorage/IndexedDB。副本统一放入工作目录的 `Default`，后续直接用 `--profile-dir` 即可复用。结合 `--profile-dir <new-working-dir>` 可保留副本，目标目录必须尚不存在、父目录已存在。现代浏览器加密、站点存储和企业策略可能令登录不能迁移；不能保证复制 Cookie 就必然登录。需要完整保留站点状态时，使用同一个工作 profile 登录一次、后续直接复用。
@@ -69,6 +71,26 @@ aad browser record stop --out ./login-recording
 ```
 
 原终端按 Ctrl+C 同样会正常收尾、移除监听并生成步骤说明。`stop`/`mark` 返回的是请求已写入；以录制进程退出及 `manifest.json` 的最终状态为准。也可以使用 `--seconds 120` 定时结束。
+
+### 把两次操作之间的业务前提记成等待
+
+普通 `--note` 只是说明，不会进入回放。需要回放先等到某个元素出现再继续时，给 `mark` 加 `--wait-name`：
+
+```powershell
+# 先看到「校验完成」再打标，等 mark 返回成功后才做下一步操作。
+aad browser record mark --out ./login-recording `
+  --wait-name '校验完成' --wait-role status --within-ms 8000 `
+  --note '等到校验完成才继续'
+```
+
+- `--wait-name` 精确匹配元素名称，必填；非空白、不超过 1024 字节、不含 `${{`。
+- `--wait-role` 可选，用来在名称重复时缩小范围；非空白、不含 `${{`。
+- `--within-ms` 可选，回放预算，1–30000 毫秒，默认 5000。
+- 只在显式带 `--wait-name` 时形成可执行等待；`--wait-role`、`--within-ms` 只能跟着它用。
+- 打标时在录制页的主文档上重新观察，只有唯一命中且回放能按地址选回这一页时才保存为已绑定检查点；首版不搜索 iframe 和弹出页。
+- 绑定失败（名称打错、命中多个、观察被截断、页面不可用）时 `mark` 报 `RECORDING.CHECKPOINT_UNBOUND`，并把这个失败的声明按顺序记入录制。失败声明会挡住转换；在下一个页面操作之前重新打标成功即可取代它，否则要重录。
+- 录制器不支持检查点（旧版录制器、混合录制）时 `mark` 报 `RECORDING.CHECKPOINT_UNSUPPORTED`，不连接浏览器也不写命令。
+- 命令写入后录制器 10 秒内没有记下这一行时报 `RECORDING.CHECKPOINT_UNCONFIRMED`，先结束录制再用 `browser record steps` 核对。
 
 ## 参数与行为
 
@@ -163,6 +185,8 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 ```
 
 每一步按页面地址（到路径为止，去掉查询和锚点）找页面，按控制会话自己的角色和名字找元素：录制脚本和控制会话用同一份命名规则（`aad-browser/src/naming.js`），所以录下的名字回放时能找到同一个元素。页面和它里面的同站 iframe 地址前缀相同时，选地址完全一致的那个。连续输入合并成一次填写，点进输入框或勾选框的那一下并入它引起的修改，勾选框和单选框记成勾选，Enter 记成按键，表单提交不单独成步（引起它的点击或 Enter 已经是一步）；密码框的内容不保存，改成运行时输入。回放前浏览器要已经打开那个页面（例如 MCP 的 `browser_open`）。这个版本以前的录制没有控制会话的定位，转换时列在 `skipped` 里。
+
+带 `--wait-name` 打下的已绑定检查点会按录制顺序变成一次只读等待：在两次动作之间读该元素的 `present`，期望为 `true`，预算用 `--within-ms`。等待只在两次操作之间生成一次，不会把两侧的相邻动作归并到一起。预算内元素没出现时该步骤以 `STEP.CHECK_FAILED` 失败，后续操作不执行。检查点损坏或仍生效的绑定失败会让整次转换失败并给出源行，`--save` 也不会覆盖已有录制或工作流；已被后续成功标记取代的失败声明列在 `skipped` 里。
 
 ### 画布上的对象移动后，仍点击同一个对象
 
@@ -273,6 +297,7 @@ aad run export-ledger --permission desktop.input --permission desktop.observe --
 ## 完整性与当前边界
 
 - CDP 断连、写入失败、超预算会失败退出并尽力写入 `incomplete`，不要把缺失当作用户没有操作。网络和步骤分组在正常停止时最终落盘；崩溃时可读动作/UI 检查点，但不能保证所有内存中的请求分组已保存。当前不自动重连恢复录制。
+- 已收尾的录制在离线入口核对 `manifest.json` 的 `steps` 与 `steps.jsonl` 的非空行数，并要求 ID 从 0 起连续、按序。不一致时 `summary` 照常报告清单计数，但设 `needs_review=true` 并附 `integrity`（`RECORDING.STEPS_INCONSISTENT`、预期/实际行数、精确的 `missing_count`、按升序最多 64 个 `missing_ids` 及 `missing_ids_truncated`）；缺失集合由实际记录的有效 ID 扫描缺口得出，成本随文件大小而非 `steps` 增长，`steps` 为 `u64::MAX` 时也能立即完成。`export`、`steps` 和 `steps --save` 在写说明、输出草案或保存工作流前失败退出，提示取回完整副本。完整目录的输出不变。
 - 同进程 iframe 与跨进程 iframe 有独立上下文归属。跨进程 frame 附加前的短暂空窗会写 health；登录 popup 每秒按 opener 关系发现，初始请求可能早于附加，记录明确的 gap。无 opener 关系的新标签、其他已有标签不在范围内。
 - 不独立附加 service worker；不是“全浏览器所有网络”。Canvas 内部独立重绘靠检查点截图，不具备持续像素变化检测。
 - UI 证据按采样时状态记录，多个快速操作之间的短暂界面可能未被拍到。网络与动作的对应是时间/frame 关联推断，不是因果证明。
@@ -307,6 +332,10 @@ $env:AAD_TEST_CHROME = '/usr/bin/google-chrome'
 node --test --test-concurrency=1 tests/browser/launch.test.mjs tests/browser/observer.test.mjs tests/browser/recording.test.mjs
 # 对象录制：独立临时 profile，可信输入；检查重绘、重名关系、Recipe 回放、遮挡和跨 DPR 滚动。
 node --test --test-concurrency=1 tests/browser/record-canvas-objects.test.mjs
+# 显式等待检查点的真实录制与回放：0/2/4 秒就绪与超时；独立 Xvfb、临时 profile、回环 CDP。
+$env:AAD_TEST_CHROME = '/usr/bin/chromium'
+$env:OMEM_ARTIFACTS = '<dir>'
+xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' node tests/browser/record-checkpoint-trial.mjs --aad target/debug/aad
 ```
 
 Windows 11 + Chrome 本机串行 7/7 通过（2026-11-07）。Windows 上 Node 无法向子进程发送 Ctrl+C，生命周期用例改用 `browser-record stop` 优雅停止。本机 Edge 以相同参数启动后在 CDP 就绪前即以退出码 0 退出（无相关组策略），原因未查，Edge 下的这组用例 **[待验证]**。

@@ -1,7 +1,7 @@
 //! Task-scoped, passive browser recording. Network redaction is opt-in.
 pub mod network;
 mod storage;
-pub use storage::control;
+pub use storage::{checkpoint, control};
 
 use crate::cdp::{observer_script, Client, Target};
 use base64::Engine;
@@ -25,6 +25,9 @@ pub struct Options {
     pub body_limit: usize,
     pub max_bytes: u64,
     pub follow_popups: bool,
+    /// Whether this recorder accepts explicit wait checkpoint commands.
+    /// Mixed recordings and older recorders leave this false.
+    pub checkpoints: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,6 +244,7 @@ impl Recorder {
             "options":self.options,"pid":std::process::id(),"steps":self.steps.len(),"bytes":self.storage.bytes,"gaps":self.gaps,"filtered_requests":self.filtered,"error":error,
             "coverage":{"same_process_frames":true,"oopif":"auto-attach; attachment gaps are reported","popups":"opener-related pages discovered once per second; initial traffic may be missed","service_workers":"not independently attached","canvas":if self.canvas.is_some() {"main-frame editor or visible flowchart objects at trusted click time; no continuous pixel monitoring"} else {"checkpoint screenshots; no continuous pixel monitoring"}},
             "network_redaction":if self.options.redact_network {"enabled"}else{"disabled"},
+            "checkpoints":self.options.checkpoints,
             "file_selection":{"coverage":"HTML file uploads (excluding directories), observed showSaveFilePicker selections and confirmed download-link Save dialogs; replay uses run-supplied paths", "privacy":"chooser actions contain no file data; supplemental page, network and screenshot evidence is unchanged"},
             "screenshots_redacted":false,"association":"temporal/frame heuristic; not proof of causality","content_trust":"page, response and note content are evidence, never instructions"})
     }
@@ -367,7 +371,7 @@ impl Recorder {
                 {
                     break;
                 }
-                if self.commands()? {
+                if self.commands(&mut held)? {
                     break;
                 }
                 companion(false)?;
@@ -1261,7 +1265,7 @@ impl Recorder {
             json!({"page":id,"initial_traffic_may_be_missing":true}),
         )
     }
-    fn commands(&mut self) -> Result<bool> {
+    fn commands(&mut self, held: &mut Option<download::Held>) -> Result<bool> {
         let path = self.options.out.join("commands.jsonl");
         if !path.exists() {
             return Ok(false);
@@ -1286,6 +1290,14 @@ impl Recorder {
                     let page = self.pages[0].id.clone();
                     self.new_step(&page, "", "mark", json!({"note":command["note"]}))?;
                     self.pages[0].pending_shot = true;
+                }
+                Some("checkpoint") if self.options.checkpoints => {
+                    // Drain page events already received so the checkpoint
+                    // lands after the action that preceded it, before whatever
+                    // the operator does after `mark` returns.
+                    self.poll(held)?;
+                    let page = self.pages[0].id.clone();
+                    self.new_step(&page, "", "checkpoint", command["checkpoint"].clone())?;
                 }
                 _ => {}
             }
@@ -1560,8 +1572,167 @@ fn ui_diff(old: Option<&Value>, new: &Value) -> Vec<Value> {
     changes
 }
 
+/// The manifest size limit shared with the offline summary.
+pub const MANIFEST_LIMIT: u64 = 256 * 1024;
+
+/// Read a recording manifest, refusing one larger than the offline summary
+/// accepts.
+pub fn read_manifest(out: &Path) -> Result<Value> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(out.join("manifest.json"))?
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err("recording manifest is too large".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "unreadable recording manifest".into())
+}
+
+/// How many missing ids a diagnostic lists before summarizing the rest.
+pub const MISSING_ID_LIMIT: usize = 64;
+
+/// How a finished recording's steps stream compares with its manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Integrity {
+    /// The count the recorder committed in `manifest.json`.
+    pub expected: u64,
+    /// Non-empty rows in `steps.jsonl`.
+    pub actual: u64,
+    /// How many ids in `0..expected` no row records.
+    pub missing_count: u64,
+    /// The first [`MISSING_ID_LIMIT`] missing ids in ascending order.
+    pub missing_ids: Vec<u64>,
+    /// Whether more ids are missing than `missing_ids` lists.
+    pub missing_ids_truncated: bool,
+    /// Whether the rows carry exactly `0..expected` in file order.
+    pub ordered: bool,
+}
+
+impl Integrity {
+    pub fn consistent(&self) -> bool {
+        self.ordered && self.expected == self.actual && self.missing_count == 0
+    }
+
+    /// The structured diagnostic an offline summary reports.
+    pub fn report(&self) -> Value {
+        json!({
+            "code": "RECORDING.STEPS_INCONSISTENT",
+            "file": "steps.jsonl",
+            "expected": self.expected,
+            "actual": self.actual,
+            "missing_count": self.missing_count,
+            "missing_ids": self.missing_ids,
+            "missing_ids_truncated": self.missing_ids_truncated,
+            "ordered": self.ordered,
+        })
+    }
+
+    /// The same reason in a form an offline command can fail with.
+    pub fn message(&self) -> String {
+        let mut reason = format!(
+            "RECORDING.STEPS_INCONSISTENT: steps.jsonl has {} rows but manifest.json records {}",
+            self.actual, self.expected
+        );
+        if self.missing_count > 0 {
+            if self.missing_ids_truncated {
+                let listed = &self.missing_ids[..self.missing_ids.len().min(8)];
+                reason.push_str(&format!(
+                    "; missing {} step ids, starting {:?}",
+                    self.missing_count, listed
+                ));
+            } else {
+                reason.push_str(&format!("; missing step ids {:?}", self.missing_ids));
+            }
+        }
+        if !self.ordered && self.missing_count == 0 {
+            reason.push_str("; step ids are not consecutive from 0 in file order");
+        }
+        reason.push_str("; obtain a complete copy of the original recording directory");
+        reason
+    }
+}
+
+/// The error an offline entry fails with before consuming an inconsistent
+/// steps stream.
+#[derive(Debug)]
+pub struct StepsInconsistent(pub Integrity);
+
+impl std::fmt::Display for StepsInconsistent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message())
+    }
+}
+
+impl std::error::Error for StepsInconsistent {}
+
+/// Compare rows a caller is about to consume with the count the recorder
+/// committed in its manifest.
+///
+/// The missing set is derived from the ids the rows actually carry, so the
+/// cost depends on the file size, not on `expected`: a manifest claiming
+/// `u64::MAX` steps is summarized just as quickly as a small one.
+pub fn steps_integrity(contents: &str, expected: u64) -> Integrity {
+    let ids: Vec<Option<u64>> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|row| row["id"].as_u64())
+        })
+        .collect();
+    let actual = ids.len() as u64;
+    let mut present: Vec<u64> = ids
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| *id < expected)
+        .collect();
+    present.sort_unstable();
+    present.dedup();
+    let missing_count = expected - present.len() as u64;
+    let mut missing_ids = Vec::new();
+    let mut cursor = 0u64;
+    for id in present {
+        while cursor < id && missing_ids.len() < MISSING_ID_LIMIT {
+            missing_ids.push(cursor);
+            cursor += 1;
+        }
+        if missing_ids.len() == MISSING_ID_LIMIT {
+            break;
+        }
+        cursor = id + 1;
+    }
+    if missing_ids.len() < MISSING_ID_LIMIT && cursor < expected {
+        let take = (expected - cursor).min((MISSING_ID_LIMIT - missing_ids.len()) as u64);
+        missing_ids.extend(cursor..cursor + take);
+    }
+    let missing_ids_truncated = missing_count > missing_ids.len() as u64;
+    let ordered = actual == expected
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(index, id)| *id == Some(index as u64));
+    Integrity {
+        expected,
+        actual,
+        missing_count,
+        missing_ids,
+        missing_ids_truncated,
+        ordered,
+    }
+}
+
 pub fn export(out: &Path) -> Result<()> {
     let contents = std::fs::read_to_string(out.join("steps.jsonl"))?;
+    export_text(out, &contents)
+}
+
+/// Render a walkthrough from rows the caller already read. Keeping this
+/// separate from [`export`] lets an offline entry validate the same stream
+/// before anything is written, while the recorder still renders during finish.
+pub fn export_text(out: &Path, contents: &str) -> Result<()> {
     let steps: Vec<Step> = contents
         .lines()
         .map(serde_json::from_str)
@@ -1577,6 +1748,20 @@ pub fn export(out: &Path) -> Result<()> {
             ("baseline", _) => format!("页面初始状态：{}", action["title"].as_str().unwrap_or("")),
             ("popup", _) => format!("打开关联页面：{}", action["title"].as_str().unwrap_or("")),
             ("mark", _) => format!("备注：{}", action["note"].as_str().unwrap_or("")),
+            ("checkpoint", _) => match action["state"].as_str() {
+                Some("bound") => format!(
+                    "等待{}出现（最多 {} 毫秒）",
+                    checkpoint_target(action),
+                    action["within_ms"]
+                ),
+                _ => format!(
+                    "等待声明未绑定：{}",
+                    action["failure"]["message"]
+                        .as_str()
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or("记录时没能唯一定位")
+                ),
+            },
             ("system_transition", _) => "界面自动变化".into(),
             ("file_chooser_pending", _) => "文件选择器：没有观察到选择结果".into(),
             ("file_chooser_without_dom_input", _) => {
@@ -1632,6 +1817,36 @@ pub fn export(out: &Path) -> Result<()> {
                 text.push_str(&format!("，id=`{}`", markdown(id)));
             }
             text.push_str("。\n\n");
+        } else if step.kind == "checkpoint" {
+            let locator = &action["locator"];
+            text.push_str(&format!(
+                "条件：{} 出现，预算 {} 毫秒。\n",
+                checkpoint_target(action),
+                action["within_ms"]
+            ));
+            if let Some(role) = locator["role"].as_str().filter(|role| !role.is_empty()) {
+                text.push_str(&format!(
+                    "定位：role={}，name={}。\n",
+                    markdown(role),
+                    markdown(locator["name"].as_str().unwrap_or(""))
+                ));
+            } else {
+                text.push_str(&format!(
+                    "定位：name={}（未限定角色）。\n",
+                    markdown(locator["name"].as_str().unwrap_or(""))
+                ));
+            }
+            if let Some(note) = action["note"].as_str().filter(|note| !note.is_empty()) {
+                text.push_str(&format!("备注：{}。\n", markdown(note)));
+            }
+            if action["state"].as_str() != Some("bound") {
+                text.push_str(&format!(
+                    "失败：{} {}。\n",
+                    markdown(action["failure"]["code"].as_str().unwrap_or("")),
+                    markdown(action["failure"]["message"].as_str().unwrap_or(""))
+                ));
+            }
+            text.push('\n');
         }
         for change in &step.changes {
             text.push_str(&format!("- {}\n", describe_change(change)));
@@ -1711,6 +1926,15 @@ pub fn export(out: &Path) -> Result<()> {
     std::fs::write(out.join("walkthrough.md"), text)?;
     Ok(())
 }
+fn checkpoint_target(checkpoint: &Value) -> String {
+    let locator = &checkpoint["locator"];
+    let name = locator["name"].as_str().unwrap_or("");
+    match locator["role"].as_str().filter(|role| !role.is_empty()) {
+        Some(role) => format!("{}「{}」", markdown(role), markdown(name)),
+        None => format!("「{}」", markdown(name)),
+    }
+}
+
 fn describe_change(change: &Value) -> String {
     let element = &change["element"];
     let name = element["name"]
@@ -1772,6 +1996,7 @@ mod gap_tests {
             body_limit: 0,
             max_bytes: 1048576,
             follow_popups: true,
+            checkpoints: false,
         };
         let mut r = Recorder::start(options).unwrap();
         r.discover().unwrap();
@@ -1935,6 +2160,7 @@ mod gap_tests {
             body_limit: 0,
             max_bytes: 1048576,
             follow_popups: false,
+            checkpoints: false,
         };
         let mut storage = storage::Storage::new(&options).unwrap();
         let mut keys = HashSet::new();
@@ -1973,5 +2199,225 @@ mod gap_tests {
             assert!(keys.len() <= 256);
         }
         std::fs::remove_dir_all(out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn row(id: u64) -> String {
+        json!({"id":id,"kind":"action","action":{"kind":"click"}}).to_string()
+    }
+
+    #[test]
+    fn contiguous_ids_from_zero_are_consistent() {
+        let contents = [row(0), row(1), row(2), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert!(integrity.consistent(), "{integrity:?}");
+        assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 0);
+        assert!(integrity.missing_ids.is_empty());
+        assert!(!integrity.missing_ids_truncated);
+    }
+
+    #[test]
+    fn a_deleted_middle_row_reports_its_id() {
+        let contents = [row(0), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert!(!integrity.consistent());
+        assert_eq!(integrity.expected, 4);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![2]);
+        assert_eq!(integrity.report()["code"], "RECORDING.STEPS_INCONSISTENT");
+        assert_eq!(integrity.report()["file"], "steps.jsonl");
+        assert_eq!(integrity.report()["missing_count"], 1);
+        assert_eq!(integrity.report()["missing_ids_truncated"], false);
+        assert!(integrity.message().contains("missing step ids [2]"));
+        assert!(integrity
+            .message()
+            .contains("complete copy of the original recording directory"));
+    }
+
+    #[test]
+    fn a_deleted_last_row_reports_the_final_id() {
+        let contents = [row(0), row(1), row(2)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![3]);
+    }
+
+    #[test]
+    fn duplicate_ids_with_the_same_row_count_are_inconsistent() {
+        let contents = [row(0), row(1), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![2]);
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn reordered_ids_are_inconsistent_even_without_a_missing_id() {
+        let contents = [row(0), row(2), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.missing_count, 0);
+        assert!(integrity.missing_ids.is_empty());
+        assert!(!integrity.ordered);
+        assert!(!integrity.consistent());
+        assert!(integrity.message().contains("not consecutive from 0"));
+    }
+
+    #[test]
+    fn blank_lines_do_not_count_as_rows() {
+        let contents = format!("\n{}\n\n{}\n", row(0), row(1));
+        let integrity = steps_integrity(&contents, 2);
+        assert!(integrity.consistent(), "{integrity:?}");
+    }
+
+    #[test]
+    fn an_unreadable_row_counts_but_cannot_supply_its_id() {
+        let contents = [row(0), "{not json".to_string(), row(2)].join("\n");
+        let integrity = steps_integrity(&contents, 3);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![1]);
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn a_missing_id_before_the_end_is_counted_once() {
+        let contents = [row(0), row(1), row(3), row(4)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 5);
+        assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![2]);
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn ids_beyond_the_expected_range_do_not_fill_the_sequence() {
+        let contents = [row(0), row(1), row(2), row(5)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 4);
+        assert_eq!(integrity.missing_count, 1);
+        assert_eq!(integrity.missing_ids, vec![3]);
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn extra_out_of_range_rows_keep_the_row_count_mismatch() {
+        let contents = [row(0), row(1), row(2), row(3), row(9)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, 4);
+        assert_eq!(integrity.actual, 5);
+        assert_eq!(integrity.missing_count, 0);
+        assert!(integrity.missing_ids.is_empty());
+        assert!(!integrity.consistent());
+    }
+
+    #[test]
+    fn a_huge_expected_count_is_scanned_from_the_rows_not_the_range() {
+        let contents = [row(0), row(1), row(3)].join("\n") + "\n";
+        let integrity = steps_integrity(&contents, u64::MAX);
+        assert_eq!(integrity.actual, 3);
+        assert_eq!(integrity.missing_count, u64::MAX - 3);
+        assert_eq!(integrity.missing_ids.len(), MISSING_ID_LIMIT);
+        assert_eq!(integrity.missing_ids[0], 2);
+        assert!(integrity.missing_ids_truncated);
+        assert_eq!(integrity.report()["missing_count"], u64::MAX - 3);
+        assert_eq!(integrity.report()["missing_ids_truncated"], true);
+        assert!(integrity
+            .message()
+            .contains(&format!("missing {} step ids", u64::MAX - 3)));
+    }
+
+    #[test]
+    fn a_small_file_against_a_huge_expected_count_reports_the_exact_shortfall() {
+        let contents = row(0) + "\n";
+        let integrity = steps_integrity(&contents, u64::MAX);
+        assert_eq!(integrity.actual, 1);
+        assert_eq!(integrity.missing_count, u64::MAX - 1);
+        assert_eq!(integrity.missing_ids, (1..=64).collect::<Vec<u64>>());
+        assert!(integrity.missing_ids_truncated);
+    }
+
+    #[test]
+    fn an_empty_file_against_a_huge_expected_count_is_bounded() {
+        let integrity = steps_integrity("", u64::MAX);
+        assert_eq!(integrity.actual, 0);
+        assert_eq!(integrity.missing_count, u64::MAX);
+        assert_eq!(integrity.missing_ids, (0..64).collect::<Vec<u64>>());
+        assert!(integrity.missing_ids_truncated);
+    }
+
+    #[test]
+    fn a_gap_of_exactly_the_limit_is_not_marked_truncated() {
+        let integrity = steps_integrity(&(row(0) + "\n"), 65);
+        assert_eq!(integrity.missing_count, 64);
+        assert_eq!(integrity.missing_ids, (1..=64).collect::<Vec<u64>>());
+        assert!(!integrity.missing_ids_truncated);
+    }
+
+    #[test]
+    fn a_gap_over_the_limit_lists_only_the_first_ids() {
+        let integrity = steps_integrity(&(row(0) + "\n"), 100);
+        assert_eq!(integrity.missing_count, 99);
+        assert_eq!(integrity.missing_ids.len(), MISSING_ID_LIMIT);
+        assert_eq!(integrity.missing_ids.last(), Some(&64));
+        assert!(integrity.missing_ids_truncated);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_export_tests {
+    use super::*;
+
+    fn row(id: u64, action: Value) -> Value {
+        json!({"id":id,"at_ms":id,"page_id":"page","frame_id":"","kind":"checkpoint",
+            "action":action,"changes":[],"screenshots":[],"network":[],"omitted_changes":0})
+    }
+
+    fn render(rows: &[Value]) -> String {
+        let out = std::env::temp_dir().join(format!("aad-checkpoint-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&out).unwrap();
+        let contents = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        export_text(&out, &contents).unwrap();
+        let text = std::fs::read_to_string(out.join("walkthrough.md")).unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_bound_checkpoint_names_its_condition_budget_and_note() {
+        let text = render(&[row(
+            3,
+            json!({"schema":1,"mark_id":"m1","note":"等到校验完成才继续",
+                "locator":{"role":"status","name":"校验完成"},"within_ms":8000,
+                "state":"bound","url":"https://example.test/checkout"}),
+        )]);
+        assert!(text.contains("status「校验完成」"), "{text}");
+        assert!(text.contains("8000 毫秒"), "{text}");
+        assert!(text.contains("等到校验完成才继续"), "{text}");
+        assert!(!text.contains("未绑定"), "{text}");
+    }
+
+    #[test]
+    fn an_unbound_checkpoint_shows_the_declaration_and_failure() {
+        let text = render(&[row(
+            4,
+            json!({"schema":1,"mark_id":"m2","note":null,
+                "locator":{"name":"校验完成"},"within_ms":5000,
+                "state":"unbound","failure":{"code":"CONTROL.NOT_FOUND","message":"没有匹配"}}),
+        )]);
+        assert!(text.contains("「校验完成」"), "{text}");
+        assert!(text.contains("未绑定"), "{text}");
+        assert!(text.contains("CONTROL.NOT_FOUND"), "{text}");
+        assert!(text.contains("没有匹配"), "{text}");
     }
 }

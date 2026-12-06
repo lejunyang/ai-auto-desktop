@@ -1,5 +1,9 @@
 //! Transport-independent control contract. Provider-native snapshots stay opaque.
 
+pub use aad_platform::input_timing::{
+    typing_options_schema, InputTiming, MAX_TYPE_INTERVAL_MS, MAX_TYPING_SPEED,
+    MIN_TYPE_INTERVAL_MS, MIN_TYPING_SPEED,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -148,6 +152,12 @@ pub enum TypeMode {
     Keys,
 }
 
+fn deserialize_input_timing<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<InputTiming>, D::Error> {
+    InputTiming::deserialize(value).map(Some)
+}
+
 /// Modifier state held throughout one pointer click or drag.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -179,10 +189,17 @@ pub const MAX_DRAG_ANCHORS: usize = 32;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClickTiming {
+    // Reject unknown fields so a saved or immediate drag cannot silently
+    // ignore a misspelled option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
+}
+
+impl ClickTiming {
+    pub const MIN_SPEED: f64 = aad_platform::input_timing::MIN_CLICK_SPEED;
+    pub const MAX_SPEED: f64 = aad_platform::input_timing::MAX_CLICK_SPEED;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -223,6 +240,12 @@ pub enum Action {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<TypeMode>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_input_timing"
+        )]
+        input_timing: Option<InputTiming>,
     },
     Key {
         keys: Vec<String>,
@@ -236,6 +259,9 @@ pub enum Action {
         notches: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fraction: Option<Fraction>,
+        /// Explicit seeded detent timing on X11, with the same options as a click.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_timing: Option<ClickTiming>,
     },
     Hover {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,6 +288,10 @@ pub enum Action {
         /// Explicit source and destination fractions are required when nonempty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         path: Vec<DragAnchor>,
+        /// Optional human-like physical drag on X11: a generated approach and
+        /// a held curve between two independently observed endpoints.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_timing: Option<ClickTiming>,
     },
     /// Choose one option of a list box by its label or value.
     Select {
@@ -419,6 +449,35 @@ impl Action {
         }
     }
 
+    pub fn input_timing(&self) -> Option<&InputTiming> {
+        match self {
+            Self::TypeText { input_timing, .. } => input_timing.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn validate_input_timing(&self) -> std::result::Result<(), &'static str> {
+        if let Self::TypeText {
+            text,
+            mode,
+            input_timing: Some(timing),
+        } = self
+        {
+            timing.validate_text(*mode == Some(TypeMode::Keys), text)?;
+        }
+        Ok(())
+    }
+
+    /// Optional human-like timing on a physical click or drag.
+    pub fn click_timing(&self) -> Option<&ClickTiming> {
+        match self {
+            Self::Click { input_timing, .. } | Self::Drag { input_timing, .. } => {
+                input_timing.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     /// A plain left click.
     pub fn click() -> Self {
         Self::Click {
@@ -430,10 +489,27 @@ impl Action {
             input_timing: None,
         }
     }
-    pub fn has_click_timing(&self) -> bool {
+    /// Whether the action requests any input timing and so returns a receipt.
+    pub fn has_input_timing(&self) -> bool {
+        self.has_pointer_timing() || self.has_drag_timing() || self.input_timing().is_some()
+    }
+    /// A click or scroll with a seeded pointer plan.
+    pub fn has_pointer_timing(&self) -> bool {
         matches!(
             self,
             Self::Click {
+                input_timing: Some(_),
+                ..
+            } | Self::Scroll {
+                input_timing: Some(_),
+                ..
+            }
+        )
+    }
+    pub fn has_drag_timing(&self) -> bool {
+        matches!(
+            self,
+            Self::Drag {
                 input_timing: Some(_),
                 ..
             }

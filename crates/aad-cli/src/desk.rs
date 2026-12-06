@@ -106,12 +106,14 @@ pub struct LocatorArgs {
     /// Ignore anything further than this many pixels from `--near`.
     #[arg(long, requires = "near")]
     within: Option<i32>,
-    /// Search only inside the container with this name (Windows).
+    /// Search only inside the container with this name (Windows; Linux AT-SPI).
     ///
-    /// Deliberately not `--within`, which is already a distance from `--near`.
+    /// On Linux AT-SPI the name matches exactly and the container must be the
+    /// only one in scope. Deliberately not `--within`, which is already a
+    /// distance from `--near`.
     #[arg(long = "in", value_name = "NAME")]
     inside: Option<String>,
-    /// Narrow `--in` to a container of this role.
+    /// Narrow `--in` to a container of this role (Windows; Linux AT-SPI exact).
     #[arg(long = "in-role", requires = "inside", value_name = "ROLE")]
     inside_role: Option<String>,
     /// The whole locator as JSON, for shapes the flags cannot express.
@@ -197,6 +199,31 @@ pub struct TextArgs {
     /// Input encoding: unicode (default) or layout-aware keys.
     #[arg(long, value_parser = ["unicode", "keys"], default_value = "unicode")]
     mode: String,
+    /// Fixed milliseconds between character keystrokes (Linux X11 only).
+    #[arg(long, conflicts_with = "human", value_parser = clap::value_parser!(u32).range(i64::from(aad_control::MIN_TYPE_INTERVAL_MS)..=i64::from(aad_control::MAX_TYPE_INTERVAL_MS)))]
+    interval_ms: Option<u32>,
+    /// Use seeded typing rhythm and hold each key (Linux X11 only).
+    #[arg(long)]
+    human: bool,
+    /// Typing speed multiplier, 0.5–2 (default 1).
+    #[arg(long, requires = "human", value_parser = typing_speed)]
+    speed: Option<f64>,
+    /// Reproduce the timing schedule with this unsigned 32-bit seed.
+    #[arg(long, requires = "human")]
+    seed: Option<u32>,
+    /// Allow an occasional corrected typo (5%) in a provable single-line field with --mode keys and ASCII text.
+    #[arg(long, requires = "human")]
+    typo_correction: bool,
+}
+
+fn typing_speed(value: &str) -> Result<f64, &'static str> {
+    value
+        .parse()
+        .ok()
+        .filter(|speed| {
+            (aad_control::MIN_TYPING_SPEED..=aad_control::MAX_TYPING_SPEED).contains(speed)
+        })
+        .ok_or("speed must be 0.5..=2")
 }
 
 #[derive(Args)]
@@ -221,6 +248,15 @@ pub struct ScrollArgs {
     notches: Option<u8>,
     #[command(flatten)]
     at: Position,
+    /// Use individually revalidated, timed wheel detents on X11.
+    #[arg(long)]
+    human: bool,
+    /// Scale wheel intervals from 0.5 to 2 (default 1).
+    #[arg(long, requires = "human")]
+    speed: Option<f64>,
+    /// Reproduce the wheel timing plan with a 32-bit seed.
+    #[arg(long, requires = "human")]
+    seed: Option<u32>,
 }
 
 #[derive(Args)]
@@ -258,6 +294,15 @@ pub struct DragArgs {
     /// Vertical release position inside the destination (with --to-fx).
     #[arg(long, requires = "to_fx")]
     to_fy: Option<f64>,
+    /// Use a human-like physical drag on an observed X11 window.
+    #[arg(long)]
+    human: bool,
+    /// Human drag speed from 0.5 to 2 (default 1).
+    #[arg(long, requires = "human")]
+    speed: Option<f64>,
+    /// Reproduce the human drag plan for the same start and endpoint geometry.
+    #[arg(long, requires = "human")]
+    seed: Option<u32>,
 }
 
 #[derive(Subcommand)]
@@ -445,13 +490,37 @@ that tells them apart."
         // CONTROL.AMBIGUOUS is shared by browser and portable native find
         // (including AX). Each CLI command observes anew, so a node_id from
         // this command cannot safely select a candidate in the next command.
-        code if aad_control::is_ambiguous(code) => {
-            "Several elements matched; details.candidates lists them. Use --role and --name \
+        // A Linux AT-SPI reply also names the failing layer, so the hint can
+        // point at a copyable container filter instead.
+        code if aad_control::is_ambiguous(code) => match details["layer"].as_str() {
+            // The leaf repeated inside the container the caller already named.
+            Some("target") if !details["within"].is_null() => {
+                "The named container still holds several matching elements. Tighten --role \
+and --name, or use a persistent `aad control serve` session: observe there, then select \
+a candidate using node_id and observation_id from that same observation."
+            }
+            // The leaf repeated across the scope; each candidate carries its
+            // nearest named ancestor, so the caller can copy that as --in.
+            Some("target") => {
+                "Several elements matched; details.candidates lists them with their nearest \
+named ancestor. Copy that container into --in '<ancestor.name>' (add --in-role \
+<ancestor.role> when container names repeat), or use a persistent `aad control serve` \
+session and select by node_id from the same observation."
+            }
+            // The container filter itself matched several elements.
+            Some("container") => {
+                "The container name matched several elements. Add --in-role <role> to --in, \
+or choose a more specific container name; if containers still repeat, use a persistent \
+`aad control serve` session and select by node_id."
+            }
+            _ => {
+                "Several elements matched; details.candidates lists them. Use --role and --name \
 for an exact match. If those fields cannot distinguish the candidates, use a persistent \
 `aad control serve` or MCP session: observe there, then select a candidate using node_id \
 and observation_id from that same observation. Do not reuse node_id across CLI commands; \
 each command takes a new observation."
-        }
+            }
+        },
         "CONTROL.NOT_FOUND" | "DRIVER.NOT_FOUND" => {
             "Nothing matched. `aad describe` shows what is there; `aad find --optional` asks \
 whether something is gone."
@@ -463,7 +532,8 @@ whether something is gone."
             "The window has more elements than were captured. Raise --max-nodes (up to 2000)."
         }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
-            "This platform matches --role and --name exactly; drop the other flags."
+            "This platform matches --role and --name exactly; Linux AT-SPI also accepts \
+--in and --in-role. Drop the other extended flags."
         }
         "CONTROL.VIEW_UNSUPPORTED" => {
             "Regions are computed for Windows windows only; use `aad describe` without --region."
@@ -732,10 +802,10 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         DoCommand::Focus(pick) => (pick, json!({"type": "focus"}), None),
         DoCommand::Invoke(pick) => (pick, json!({"type": "invoke"}), None),
         DoCommand::Click(args) => {
-            if args
-                .speed
-                .is_some_and(|speed| !(0.5..=2.0).contains(&speed))
-            {
+            if args.speed.is_some_and(|speed| {
+                !(aad_control::ClickTiming::MIN_SPEED..=aad_control::ClickTiming::MAX_SPEED)
+                    .contains(&speed)
+            }) {
                 return Err(usage("speed must be in 0.5..2"));
             }
             let timing = args.human.then_some(aad_control::ClickTiming {
@@ -754,11 +824,26 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
             json!({"type": "fill", "value": args.value}),
             None,
         ),
-        DoCommand::TypeText(args) => (
-            &args.pick,
-            json!({"type": "type_text", "text": args.text, "mode": args.mode}),
-            None,
-        ),
+        DoCommand::TypeText(args) => {
+            let mut action = json!({"type": "type_text", "text": args.text, "mode": args.mode});
+            let timing = if args.human {
+                Some(aad_control::InputTiming::Timed {
+                    speed: args.speed,
+                    seed: args.seed,
+                    typo_correction: args.typo_correction.then_some(true),
+                })
+            } else {
+                args.interval_ms
+                    .map(|interval_ms| aad_control::InputTiming::Fixed { interval_ms })
+            };
+            if let Some(timing) = timing {
+                timing
+                    .validate_text(args.mode == "keys", &args.text)
+                    .map_err(usage)?;
+                action["input_timing"] = json!(timing);
+            }
+            (&args.pick, action, None)
+        }
         DoCommand::Key(args) => {
             // Empty segments are dropped so a stray comma is not a blank key.
             let keys: Vec<&str> = args
@@ -769,17 +854,40 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
                 .collect();
             (&args.pick, json!({"type": "key", "keys": keys}), None)
         }
-        DoCommand::Scroll(args) => (
-            &args.pick,
-            json!({"type": "scroll", "direction": args.direction, "notches": args.notches, "fraction": args.at.fraction()}),
-            None,
-        ),
+        DoCommand::Scroll(args) => {
+            if args.speed.is_some_and(|speed| {
+                !(aad_control::ClickTiming::MIN_SPEED..=aad_control::ClickTiming::MAX_SPEED)
+                    .contains(&speed)
+            }) {
+                return Err(usage("speed must be in 0.5..2"));
+            }
+            let timing = args.human.then_some(aad_control::ClickTiming {
+                seed: args.seed,
+                speed: args.speed,
+            });
+            (
+                &args.pick,
+                json!({"type": "scroll", "direction": args.direction, "notches": args.notches,
+                    "fraction": args.at.fraction(), "input_timing": timing}),
+                None,
+            )
+        }
         DoCommand::Hover(args) => (
             &args.pick,
             json!({"type": "hover", "ms": args.ms, "fraction": args.at.fraction()}),
             None,
         ),
         DoCommand::Drag(args) => {
+            if args
+                .speed
+                .is_some_and(|speed| !(0.5..=2.0).contains(&speed))
+            {
+                return Err(usage("speed must be in 0.5..2"));
+            }
+            let timing = args.human.then_some(aad_control::ClickTiming {
+                seed: args.seed,
+                speed: args.speed,
+            });
             let to = if let Some(raw) = &args.to_locator {
                 serde_json::from_str::<Value>(raw)
                     .map_err(|error| usage(format!("--to-locator is not valid JSON: {error}")))?
@@ -806,7 +914,7 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
             };
             (
                 &args.pick,
-                json!({"type": "drag", "button": args.button, "fraction": args.at.fraction(), "to_fraction": to_fraction}),
+                json!({"type": "drag", "button": args.button, "fraction": args.at.fraction(), "to_fraction": to_fraction, "input_timing": timing}),
                 Some(to),
             )
         }
@@ -1075,6 +1183,119 @@ mod tests {
     }
 
     #[test]
+    fn timed_drag_flags_are_explicit_and_action_local() {
+        let command = parse(&[
+            "drag",
+            "Fixture",
+            "--name",
+            "Row",
+            "--to-name",
+            "Slot",
+            "--human",
+            "--seed",
+            "3",
+            "--speed",
+            "1.5",
+        ])
+        .unwrap();
+        assert_eq!(
+            plan(&command).unwrap().1["input_timing"],
+            json!({"seed":3,"speed":1.5})
+        );
+        let ordinary = parse(&["drag", "Fixture", "--name", "Row", "--to-name", "Slot"]).unwrap();
+        assert!(plan(&ordinary).unwrap().1.get("input_timing").is_none());
+        assert!(parse(&[
+            "drag",
+            "Fixture",
+            "--name",
+            "Row",
+            "--to-name",
+            "Slot",
+            "--seed",
+            "3",
+        ])
+        .is_err());
+        let bad = parse(&[
+            "drag",
+            "Fixture",
+            "--name",
+            "Row",
+            "--to-name",
+            "Slot",
+            "--human",
+            "--speed",
+            "NaN",
+        ])
+        .unwrap();
+        assert!(plan(&bad).is_err());
+    }
+
+    #[test]
+    fn timed_scroll_flags_preserve_semantics_and_reject_bad_speed() {
+        let command = parse(&[
+            "scroll",
+            "Fixture",
+            "--name",
+            "Target",
+            "--direction",
+            "left",
+            "--notches",
+            "5",
+            "--fx",
+            "0.25",
+            "--fy",
+            "0.5",
+            "--human",
+            "--seed",
+            "4294967295",
+            "--speed",
+            "2",
+        ])
+        .unwrap();
+        let action = plan(&command).unwrap().1;
+        assert_eq!(action["input_timing"], json!({"seed":u32::MAX,"speed":2.0}));
+        assert_eq!(action["direction"], "left");
+        assert_eq!(action["notches"], 5);
+        assert_eq!(action["fraction"], json!({"fx":0.25,"fy":0.5}));
+        let ordinary = parse(&[
+            "scroll",
+            "Fixture",
+            "--name",
+            "Target",
+            "--direction",
+            "down",
+        ])
+        .unwrap();
+        assert!(plan(&ordinary).unwrap().1.get("input_timing").is_none());
+        for speed in ["NaN", "inf", "0.49", "2.01"] {
+            let command = parse(&[
+                "scroll",
+                "Fixture",
+                "--name",
+                "Target",
+                "--direction",
+                "down",
+                "--human",
+                "--speed",
+                speed,
+            ])
+            .unwrap();
+            assert!(plan(&command).is_err());
+        }
+        assert!(parse(&["scroll", "Fixture", "--direction", "down", "--seed", "1"]).is_err());
+        assert!(parse(&[
+            "scroll",
+            "Fixture",
+            "--direction",
+            "down",
+            "--human",
+            "--seed",
+            "4294967296"
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn a_recording_a_host_stops_runs_until_then_within_an_hour() {
         assert_eq!(record_limit(None, false), 15);
         assert_eq!(record_limit(Some(9_000), false), 600);
@@ -1175,6 +1396,65 @@ mod tests {
     }
 
     #[test]
+    fn type_text_interval_is_an_explicit_bounded_action_option() {
+        let mut args = vec!["type-text", "window", "--name", "Entry", "--text", "abc"];
+        let command = parse(&args).unwrap();
+        assert!(plan(&command).unwrap().1.get("input_timing").is_none());
+        args.extend(["--interval-ms", "150"]);
+        let command = parse(&args).unwrap();
+        assert_eq!(
+            plan(&command).unwrap().1["input_timing"],
+            json!({"interval_ms":150})
+        );
+        for invalid in ["0", "2001", "1.5"] {
+            args[7] = invalid;
+            assert!(parse(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn type_text_human_flags_follow_the_shared_action_contract() {
+        let base = ["type-text", "window", "--name", "Entry", "--text", "abc"];
+        for (flags, expected) in [
+            (vec!["--human"], json!({})),
+            (
+                vec![
+                    "--human",
+                    "--speed",
+                    "0.5",
+                    "--seed",
+                    "4294967295",
+                    "--mode",
+                    "keys",
+                    "--typo-correction",
+                ],
+                json!({"speed":0.5,"seed":u32::MAX,"typo_correction":true}),
+            ),
+        ] {
+            let command = parse(&[base.as_slice(), &flags].concat()).unwrap();
+            let action = plan(&command).unwrap().1;
+            assert_eq!(action["input_timing"], expected);
+            assert!(serde_json::from_value::<Action>(action).is_ok());
+        }
+        for flags in [
+            vec!["--seed", "42"],
+            vec!["--speed", "2"],
+            vec!["--typo-correction"],
+            vec!["--human", "--interval-ms", "50"],
+            vec!["--human", "--speed", "NaN"],
+            vec!["--human", "--speed", "2.01"],
+        ] {
+            assert!(
+                parse(&[base.as_slice(), &flags].concat()).is_err(),
+                "{flags:?}"
+            );
+        }
+        let command =
+            parse(&[base.as_slice(), &["--human", "--typo-correction"]].concat()).unwrap();
+        assert!(plan(&command).is_err());
+    }
+
+    #[test]
     fn incomplete_or_conflicting_pointer_requests_fail_before_the_desktop() {
         for args in [
             vec!["click", "w", "--name", "x", "--fx", "0.5"],
@@ -1252,6 +1532,34 @@ mod tests {
             .unwrap()
             .contains("aad apps"));
         assert!(hint("CONTROL.SOMETHING_ELSE", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn ambiguous_hint_points_at_a_container_filter_by_layer() {
+        // A leaf repeated across the scope: candidates carry their ancestor,
+        // so the hint names a copyable --in/--in-role filter.
+        let scope = json!({"layer": "target"});
+        let recovery = hint("DRIVER.AMBIGUOUS", &scope).unwrap();
+        assert!(recovery.contains("--in '<ancestor.name>'"), "{recovery}");
+        assert!(recovery.contains("--in-role"), "{recovery}");
+
+        // The leaf still repeated inside a named container: point at role/name
+        // or a persistent session instead of the same --in again.
+        let inside = json!({"layer": "target", "within": {"name": "Stock panel"}});
+        let recovery = hint("DRIVER.AMBIGUOUS", &inside).unwrap();
+        assert!(recovery.contains("--role"), "{recovery}");
+        assert!(recovery.contains("aad control serve"), "{recovery}");
+        assert!(!recovery.contains("--in '<ancestor.name>'"), "{recovery}");
+
+        // The container itself repeated: suggest --in-role.
+        let container = json!({"layer": "container"});
+        let recovery = hint("DRIVER.AMBIGUOUS", &container).unwrap();
+        assert!(recovery.contains("--in-role"), "{recovery}");
+
+        // A reply with no layer keeps the original text.
+        let recovery = hint("DRIVER.AMBIGUOUS", &Value::Null).unwrap();
+        assert!(recovery.contains("Do not reuse node_id across CLI commands"));
+        assert!(!recovery.contains("--in '<ancestor.name>'"));
     }
 
     #[test]

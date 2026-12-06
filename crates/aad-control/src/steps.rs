@@ -317,8 +317,12 @@ impl Step {
                 json!({"session_id": "", "resource_id": "", "observation_id": "", "node_id": ""})
             });
         }
-        serde_json::from_value(action)
-            .map_err(|e| invalid(format!("step {} has an unusable action: {e}", self.id)))
+        let action: Action = serde_json::from_value(action)
+            .map_err(|e| invalid(format!("step {} has an unusable action: {e}", self.id)))?;
+        action
+            .validate_input_timing()
+            .map_err(|message| invalid(format!("step {}: {message}", self.id)))?;
+        Ok(action)
     }
 }
 
@@ -472,7 +476,7 @@ fn resource(session: &StepSession<'_>, app: &App, deadline: Instant) -> Result<O
 /// A page and the frames inside it can all start with a step's address: the
 /// step means the one whose address is exactly that (query and fragment
 /// aside), when only one is.
-fn closest<'a>(app: &App, found: Vec<&'a Value>) -> Vec<&'a Value> {
+pub(crate) fn closest<'a>(app: &App, found: Vec<&'a Value>) -> Vec<&'a Value> {
     let Some(url) = app.url.as_deref().filter(|_| found.len() > 1) else {
         return found;
     };
@@ -580,6 +584,9 @@ fn perform_step(
             },
             || deadline.saturating_duration_since(Instant::now()),
             std::thread::sleep,
+            |failure, mismatch| {
+                expired_wait(step, within.unwrap_or_default(), mismatch).unwrap_or(failure)
+            },
         );
     }
     let value = match &step.input {
@@ -654,7 +661,7 @@ fn perform_step(
         .transpose()?;
     let target = serde_json::from_value(found["target"].clone())
         .map_err(|e| error("STEP.BAD_TARGET", e.to_string()))?;
-    let timed = action.has_click_timing();
+    let timed = action.has_input_timing();
     let result = request(
         session,
         Operation::Act {
@@ -694,6 +701,88 @@ fn perform_step(
         );
     }
     Ok(json!({"step": step.id, "element": public(&found["node"]), "result": result}))
+}
+
+/// A wait that ran out with its expectation still unmet says what the page
+/// had to show and how long it was allowed to, rather than only which field
+/// differed. Single checks, cancellation, ambiguity and an earlier run-level
+/// deadline keep their own diagnoses.
+fn expired_wait(
+    step: &Step,
+    within: Duration,
+    mismatch: &Option<(String, Value)>,
+) -> Option<AutomationError> {
+    let (alias, expected) = mismatch.as_ref()?;
+    let field = step
+        .read
+        .as_ref()?
+        .iter()
+        .find(|field| &field.alias == alias)?;
+    let target = field
+        .locator
+        .name
+        .as_ref()
+        .map(|name| format!("「{name}」"))
+        .unwrap_or_else(|| "元素".to_string());
+    let condition = match (field.property, expected) {
+        (crate::fields::Property::Present, Value::Bool(true)) => format!("等待{target}出现"),
+        (crate::fields::Property::Present, Value::Bool(false)) => format!("等待{target}消失"),
+        (property, expected) => format!(
+            "等待{target}的{}为 {}",
+            property_label(property),
+            plain(expected)
+        ),
+    };
+    Some(
+        error(
+            "STEP.CHECK_FAILED",
+            format!("{} {condition}，{}内未满足", step.id, budget(within)),
+        )
+        .with_detail(
+            "wait",
+            json!({
+                "reason": "timeout",
+                "budget_ms": within.as_millis() as u64,
+                "field": alias,
+                "locator": field.locator,
+                "property": serde_json::to_value(field.property).unwrap_or(Value::Null),
+                "expected": expected,
+            }),
+        ),
+    )
+}
+
+fn property_label(property: crate::fields::Property) -> &'static str {
+    match property {
+        crate::fields::Property::Name => "名称",
+        crate::fields::Property::Value => "值",
+        crate::fields::Property::Present => "存在",
+        crate::fields::Property::Checked => "勾选状态",
+        crate::fields::Property::Enabled => "可用状态",
+        crate::fields::Property::Selected => "选中状态",
+    }
+}
+
+fn plain(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    }
+}
+
+fn budget(within: Duration) -> String {
+    let ms = within.as_millis() as u64;
+    if ms % 1000 == 0 {
+        format!("{} 秒", ms / 1000)
+    } else if ms < 1000 {
+        format!("{ms} 毫秒")
+    } else {
+        let mut fraction = format!("{:03}", ms % 1000);
+        while fraction.ends_with('0') {
+            fraction.pop();
+        }
+        format!("{}.{} 秒", ms / 1000, fraction)
+    }
 }
 
 /// Wait as the session's own wait does: several matches are a passing state
@@ -1074,5 +1163,18 @@ impl Provider for StepProvider {
             &inputs,
             timeout.unwrap_or(Duration::from_secs(30)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_budget_reads_as_seconds_or_milliseconds() {
+        assert_eq!(budget(Duration::from_millis(2000)), "2 秒");
+        assert_eq!(budget(Duration::from_millis(500)), "500 毫秒");
+        assert_eq!(budget(Duration::from_millis(1500)), "1.5 秒");
+        assert_eq!(budget(Duration::from_millis(1250)), "1.25 秒");
     }
 }

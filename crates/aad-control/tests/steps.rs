@@ -13,6 +13,8 @@ struct Fake {
     /// accessibility tree can while it changes.
     twins: Mutex<usize>,
     cancel_on_observe: Mutex<Option<aad_runtime::CancellationToken>>,
+    partial_scroll: Mutex<bool>,
+    fail_timing: Mutex<bool>,
 }
 
 fn resource(id: &str, name: &str, metadata: Value) -> BackendResource {
@@ -22,7 +24,13 @@ fn resource(id: &str, name: &str, metadata: Value) -> BackendResource {
             provider: "fixture".into(),
             kind: "desktop".into(),
             name: name.into(),
-            capabilities: vec!["click".into(), "fill".into(), "drag".into()],
+            capabilities: vec![
+                "click".into(),
+                "fill".into(),
+                "drag".into(),
+                "scroll".into(),
+                "type_text".into(),
+            ],
             metadata,
         },
         selector: json!({"id": id}),
@@ -33,7 +41,16 @@ impl Backend for Fake {
         "fixture"
     }
     fn capabilities(&self) -> Vec<String> {
-        vec!["click".into(), "fill".into(), "drag".into()]
+        vec![
+            "click".into(),
+            "fill".into(),
+            "drag".into(),
+            "scroll".into(),
+            "type_text".into(),
+        ]
+    }
+    fn check_input_timing(&self, _: InputTiming) -> Result<()> {
+        Ok(())
     }
     fn resources(&self, _: Duration) -> Result<Vec<BackendResource>> {
         Ok(vec![
@@ -61,8 +78,8 @@ impl Backend for Fake {
         let clicked = !self.acted.lock().unwrap().is_empty();
         let mut nodes = vec![
             json!({"node_id": "n1", "role": "button", "name": "Save", "actions": ["click", "drag"]}),
-            json!({"node_id": "n2", "role": "edit", "name": "Text", "value": "Sample", "actions": ["fill"]}),
-            json!({"node_id": "n3", "role": "list", "name": "Bin", "actions": ["drag"]}),
+            json!({"node_id": "n2", "role": "edit", "name": "Text", "value": "Sample", "actions": ["fill", "type_text"]}),
+            json!({"node_id": "n3", "role": "list", "name": "Bin", "actions": ["drag", "scroll"]}),
             json!({"node_id": "n6", "role": "edit", "name": "Password", "value": "fixture-secret", "states": {"protected": true, "enabled": false}}),
             json!({"node_id": "n7", "role": "edit", "name": "Truncated", "value": "partial", "value_truncated": true}),
             json!({"node_id": "n8", "role": "edit", "name": "Oversized", "value": "x".repeat(4097)}),
@@ -81,7 +98,43 @@ impl Backend for Fake {
     fn act(&self, _: &Value, _: &Value, action: &Action, context: &Context) -> Result<Value> {
         context.commit()?;
         self.acted.lock().unwrap().push(action.clone());
+        if let Action::Scroll {
+            input_timing: Some(timing),
+            notches,
+            ..
+        } = action
+        {
+            let receipt = json!({"seed":timing.seed.unwrap_or(123),"speed":timing.speed.unwrap_or(1.0),"planner_version":1});
+            if *self.partial_scroll.lock().unwrap() {
+                context.cancel();
+                return Err(context.commit().unwrap_err().with_effect("unknown")
+                    .with_detail("input_timing", receipt)
+                    .with_detail("input_progress",json!({"unit":"wheel_detent","delivered":1,"total":notches.unwrap_or(3),"released":true})));
+            }
+            return Ok(json!({"input_timing":receipt,"input":{"input_progress":{
+                "unit":"wheel_detent","delivered":notches.unwrap_or(3),"total":notches.unwrap_or(3),"released":true}}}));
+        }
+        if let Action::TypeText {
+            input_timing: Some(InputTiming::Timed { seed, .. }),
+            ..
+        } = action
+        {
+            let receipt = json!({"schedule":"timed_typing_v1","planner_version":2,"seed":seed,"strokes":3,"delivered":3,"held_released":true});
+            let progress = json!({"unit":"codepoint","total":3,"delivered":3,"released":true});
+            if *self.fail_timing.lock().unwrap() {
+                return Err(
+                    aad_core::AutomationError::new("DRIVER.CANCELLED", "typing stopped")
+                        .with_effect("applied")
+                        .with_detail("input_timing", receipt)
+                        .with_detail("input_progress", progress),
+                );
+            }
+            return Ok(json!({"input_timing":receipt,"input":{"input_progress":progress}}));
+        }
         Ok(json!({"ok": true}))
+    }
+    fn check_action_support(&self, _: &Value, _: &Action, _: bool) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -90,6 +143,8 @@ fn session() -> (Arc<Session>, Arc<Fake>) {
         acted: Mutex::new(Vec::new()),
         twins: Mutex::new(0),
         cancel_on_observe: Mutex::default(),
+        partial_scroll: Mutex::new(false),
+        fail_timing: Mutex::new(false),
     });
     let session = Session::new(
         vec![backend.clone()],
@@ -142,6 +197,122 @@ fn cancelling_after_observation_stops_a_saved_click_before_dispatch() {
     assert_eq!(totals["targets"]["calls"], 1);
     assert_eq!(totals["observe"]["calls"], 1);
     assert_eq!(totals["act"]["calls"], 0);
+}
+
+#[test]
+fn saved_timed_scroll_relocates_and_preserves_success_and_partial_receipts() {
+    for partial in [false, true] {
+        let (session, backend) = session();
+        *backend.partial_scroll.lock().unwrap() = partial;
+        let timings = Arc::new(steps::StepTimings::default());
+        let provider = steps::StepProvider::new(session).with_timings(timings.clone());
+        let action = json!({"type":"scroll","direction":"left","notches":5,
+            "fraction":{"fx":0.25,"fy":0.75},"input_timing":{"seed":42,"speed":2.0}});
+        let result = provider.invoke("act", json!({"step":{
+            "id":"wheel","app":{"title":"notes.txt"},"locator":{"role":"list","name":"Bin"},"action":action
+        }}), Some(Duration::from_secs(2)));
+        if partial {
+            let error = result.unwrap_err();
+            assert!(error.code.ends_with(".CANCELLED"));
+            assert_eq!(error.effect, "unknown");
+            assert_eq!(error.details["input_progress"]["delivered"], 1);
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        let receipts = timings.input_timing_receipts();
+        assert_eq!(receipts["wheel"]["input_timing"]["seed"], 42);
+        assert_eq!(receipts["wheel"]["input_timing"]["speed"], 2.0);
+        assert_eq!(
+            receipts["wheel"]["input_progress"]["delivered"],
+            if partial { 1 } else { 5 }
+        );
+        assert_eq!(
+            serde_json::to_value(&backend.acted.lock().unwrap()[0]).unwrap(),
+            action
+        );
+        assert_eq!(timings.snapshot()["observe"]["calls"], 1);
+    }
+}
+
+#[test]
+fn cancelled_saved_timed_scroll_stops_before_the_current_action() {
+    let (session, backend) = session();
+    let token = aad_runtime::CancellationToken::new();
+    *backend.cancel_on_observe.lock().unwrap() = Some(token.clone());
+    let provider = steps::StepProvider::new(session);
+    let error = provider
+        .invoke_cancellable(
+            "act",
+            json!({"step":{
+                "id":"wheel","app":{"title":"notes.txt"},"locator":{"name":"Bin"},
+                "action":{"type":"scroll","direction":"down","input_timing":{"seed":42}}
+            }}),
+            Some(Duration::from_secs(2)),
+            &token,
+        )
+        .unwrap_err();
+    assert!(error.code.ends_with(".CANCELLED"));
+    assert_eq!(error.effect, "not_applied");
+    assert!(backend.acted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn timed_typing_receipts_survive_immediate_saved_recipe_and_failed_steps() {
+    let (session, backend) = session();
+    let step = act(
+        "type",
+        Some("notes"),
+        named("edit", "Text"),
+        json!({"type":"type_text","text":"abc","mode":"keys","input_timing":{"seed":18,"speed":1}}),
+    );
+    let immediate = steps::perform(&session, &step, &Map::new(), Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        immediate["result"]["backend_result"]["input_timing"]["seed"],
+        18
+    );
+    let timings = Arc::new(steps::StepTimings::default());
+    let provider = Arc::new(steps::StepProvider::new(session).with_timings(timings.clone()));
+    provider
+        .invoke("act", json!({"step":step}), Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        timings.input_timing_receipts()["type"]["input_timing"]["planner_version"],
+        2
+    );
+    let recording = steps::recording("timed", std::slice::from_ref(&step));
+    let restored = steps::steps_of(&recording).unwrap();
+    assert_eq!(restored[0].action, step.action);
+    let mut raw = steps::workflow("timed", &restored).unwrap();
+    raw["budgets"]["max_executed_steps"] = json!(2);
+    raw["variables"] = json!({"label":{"schema":{"type":"string"},"mutable":true,"initial":""}});
+    raw["steps"].as_array_mut().unwrap().insert(
+        0,
+        json!({"id":"prepare","type":"set","assign":{"vars.label":"ready"}}),
+    );
+    let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+    let mut providers = aad_runtime::ProviderRegistry::new();
+    providers.insert(provider.clone());
+    let result = aad_runtime::run(
+        &descriptor,
+        aad_runtime::RunOptions::default()
+            .with_providers(providers)
+            .with_granted_permissions(["desktop.input", "desktop.observe"]),
+    );
+    assert_eq!(result.status.as_str(), "succeeded", "{:?}", result.error);
+    assert_eq!(
+        timings.input_timing_receipts()["type"]["input_timing"]["seed"],
+        18
+    );
+    *backend.fail_timing.lock().unwrap() = true;
+    let failed = provider
+        .invoke("act", json!({"step":step}), Some(Duration::from_secs(5)))
+        .unwrap_err();
+    assert_eq!(failed.effect, "applied");
+    assert_eq!(failed.details["input_timing"]["held_released"], true);
+    assert_eq!(
+        timings.input_timing_receipts()["type"]["input_progress"]["delivered"],
+        3
+    );
 }
 
 #[test]
@@ -262,6 +433,46 @@ fn read_step_reports_the_field_that_did_not_match() {
     let err = steps::perform(&session, &step, &Map::new(), Duration::from_secs(2)).unwrap_err();
     assert_eq!(err.code, "STEP.CHECK_FAILED", "{err:?}");
     assert_eq!(err.message, "field billed did not match the expected value");
+}
+
+#[test]
+fn a_presence_wait_that_runs_out_names_the_condition_and_budget() {
+    let (session, _) = session();
+    let step: Step = serde_json::from_value(json!({
+        "id":"wait_validation","app":{"provider":"fixture","title":"notes"},
+        "read":[{"as":"validation_complete","locator":{"name":"Saved"},"property":"present"}],
+        "expect":{"validation_complete":true},"within_ms":250
+    }))
+    .unwrap();
+    let failure = steps::perform(&session, &step, &Map::new(), Duration::from_secs(5)).unwrap_err();
+    assert_eq!(failure.code, "STEP.CHECK_FAILED");
+    assert_eq!(
+        failure.message,
+        "wait_validation 等待「Saved」出现，250 毫秒内未满足"
+    );
+    let wait = &failure.details["wait"];
+    assert_eq!(wait["reason"], "timeout");
+    assert_eq!(wait["budget_ms"], 250);
+    assert_eq!(wait["field"], "validation_complete");
+    assert_eq!(wait["locator"], json!({"name": "Saved"}));
+    assert_eq!(wait["property"], "present");
+    assert_eq!(wait["expected"], true);
+
+    // Without a budget this is one assertion, not a wait that ran out, so it
+    // keeps its original diagnosis.
+    let once: Step = serde_json::from_value(json!({
+        "id":"assert_validation","app":{"provider":"fixture","title":"notes"},
+        "read":[{"as":"validation_complete","locator":{"name":"Saved"},"property":"present"}],
+        "expect":{"validation_complete":true}
+    }))
+    .unwrap();
+    let failure = steps::perform(&session, &once, &Map::new(), Duration::from_secs(5)).unwrap_err();
+    assert_eq!(failure.code, "STEP.CHECK_FAILED");
+    assert_eq!(
+        failure.message,
+        "field validation_complete did not match the expected value"
+    );
+    assert!(failure.details.is_empty());
 }
 
 #[test]
@@ -453,6 +664,45 @@ fn a_saved_step_rejects_session_bound_path_anchors_before_replay() {
     assert!(backend.acted.lock().unwrap().is_empty());
     step.action = Some(json!({"type":"drag", "path":[]}));
     step.validate().unwrap();
+}
+
+#[test]
+fn a_saved_drag_step_keeps_human_timing_and_still_rejects_session_bound_paths() {
+    let (_session, backend) = session();
+    let mut step = act(
+        "human-drag",
+        Some("todo"),
+        named("button", "Save"),
+        json!({
+            "type":"drag",
+            "fraction":{"fx":0.2,"fy":0.2},
+            "to_fraction":{"fx":0.8,"fy":0.8},
+            "input_timing":{"speed":1.5,"seed":9},
+        }),
+    );
+    step.to = Some(named("list", "Bin"));
+    step.validate().unwrap();
+    // Both locators and the seed/speed survive a saved recording; no node
+    // references or release coordinates are stored.
+    let saved = steps::recording("human-drag", std::slice::from_ref(&step));
+    let round = &steps::steps_of(&saved).unwrap()[0];
+    assert_eq!(
+        round.action.as_ref().unwrap()["input_timing"],
+        json!({"speed":1.5,"seed":9})
+    );
+    assert_eq!(round.locator, step.locator);
+    assert_eq!(round.to, step.to);
+    // A path stays session-bound and is still refused in a saved step.
+    step.action = Some(json!({
+        "type":"drag",
+        "path":[{
+            "target":{"session_id":"old","resource_id":"old","observation_id":"old","node_id":"n1"},
+            "fraction":{"fx":0.5,"fy":0.5}
+        }],
+        "input_timing":{"speed":1.5},
+    }));
+    assert_eq!(step.validate().unwrap_err().code, "STEP.INVALID");
+    assert!(backend.acted.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -651,7 +901,7 @@ fn only_confirmed_save_as_triggers_compile_and_destinations_are_runtime_only() {
     ]
     .map(|r| r.to_string())
     .join("\n");
-    let batch = aad_control::recording::from_browser_steps(&rows, &mut 1);
+    let batch = aad_control::recording::from_browser_steps(&rows, &mut 1).unwrap();
     assert_eq!(batch.steps.len(), 1);
     assert_eq!(batch.skipped.len(), 3);
     assert_eq!(batch.source_rows["rec1"], 2);

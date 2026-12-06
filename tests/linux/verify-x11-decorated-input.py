@@ -103,12 +103,14 @@ def control_client(control):
     return call
 
 
-def drag_fixture(icon, role="both", obstructed=False):
+def drag_fixture(icon, role="both", obstructed=False, second_dnd=None):
+    import cairo
     import gi
 
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
-    from gi.repository import Gdk, GLib, Gtk
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import Gdk, GdkX11, GLib, Gtk
 
     def make_window(title, name, size):
         window = Gtk.Window(title=title)
@@ -161,10 +163,11 @@ def drag_fixture(icon, role="both", obstructed=False):
     placements = 0
     drops = 0
     cover = None
+    second = None
 
     def begin(_item, context):
-        nonlocal cover
-        if icon != "default" and not cross:
+        nonlocal cover, second
+        if icon not in ("default", "curve-default") and not cross:
             hotspot = -35 if separate or icon == "curve" else 0
             Gtk.drag_set_icon_widget(context, Gtk.Label(label="Moving trial row"), hotspot, hotspot)
         if obstructed:
@@ -176,6 +179,53 @@ def drag_fixture(icon, role="both", obstructed=False):
             else:
                 cover.move(origin.x + 190, origin.y)
             cover.show()
+        if second_dnd:
+            # A second same-client, post-press, input-capable DND window. GTK
+            # only ignores its own drag window, so two of them must be refused
+            # rather than both skipped as feedback. Centre it on the real
+            # release point (the slot centre) or on the held path so the
+            # sample obstructs what its name claims.
+            def window_center(widget):
+                origin = widget.get_window().get_origin()
+                allocation = widget.get_allocation()
+                return (origin.x + allocation.width // 2,
+                        origin.y + allocation.height // 2)
+
+            if second_dnd == "destination":
+                centre = window_center(slot)
+            else:
+                start = window_center(item)
+                end = window_center(slot)
+                centre = ((start[0] + end[0]) // 2, (start[1] + end[1]) // 2)
+            size = 120
+            second = Gtk.Window(type=Gtk.WindowType.POPUP)
+            second.set_decorated(False)
+            second.set_accept_focus(False)
+            second.set_focus_on_map(False)
+            second.set_skip_taskbar_hint(True)
+            second.set_default_size(size, size)
+            second.move(centre[0] - size // 2, centre[1] - size // 2)
+            second.show_all()
+
+            def tag():
+                window_ = second.get_window()
+                if window_ is None:
+                    return True
+                window_.input_shape_combine_region(
+                    cairo.Region(cairo.RectangleInt(0, 0, size, size)), 0, 0)
+                subprocess.run(
+                    ["xprop", "-id", str(GdkX11.X11Window.get_xid(window_)),
+                     "-f", "_NET_WM_WINDOW_TYPE", "32a", "-set",
+                     "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DND"],
+                    check=True, timeout=5)
+                return False
+
+            # Tag it synchronously so the window is already an input-capable
+            # DND window before the helper checks the first held waypoint, and
+            # again once the map has settled in case GTK re-applies its own
+            # type hint during mapping.
+            tag()
+            GLib.idle_add(tag)
 
     def place():
         nonlocal placements
@@ -203,11 +253,35 @@ def drag_fixture(icon, role="both", obstructed=False):
             GLib.idle_add(place)
 
     def read(stream, _condition):
-        if not stream.readline():
+        line = stream.readline()
+        if not line:
             Gtk.main_quit()
             return False
-        print(json.dumps({"drops": drops, "placements": placements, "source": len(source.get_children()),
-                          "destination": row.get_parent() == destination}), flush=True)
+        fields = line.split()
+        if fields == ["xid"]:
+            # Report the real Gdk client XID. A PID/title search can race the
+            # GDK leader window during startup and move that 10x10 helper
+            # instead of the fixture (#2983).
+            window_ = window.get_window()
+            print(json.dumps({"xid": GdkX11.X11Window.get_xid(window_) if window_ else None}),
+                  flush=True)
+            return True
+        if len(fields) == 3 and fields[0] == "move":
+            # A saved replay needs the same fixture at a new screen position.
+            # Move from inside GTK: a reparenting WM can apply an external
+            # client move to the frame instead (#2983). The caller proves the
+            # shift through independent X11 and AT-SPI reads.
+            window.move(int(fields[1]), int(fields[2]))
+        state = {"drops": drops, "placements": placements,
+                 "source": len(source.get_children()),
+                 "destination": row.get_parent() == destination}
+        if second is not None and second.get_window() is not None:
+            origin = second.get_window().get_origin()
+            allocation = second.get_allocation()
+            state["second"] = {"x": origin.x, "y": origin.y,
+                               "width": allocation.width,
+                               "height": allocation.height}
+        print(json.dumps(state), flush=True)
         return True
 
     item.connect("drag-begin", begin)
@@ -240,6 +314,7 @@ def drags(aad, recorder):
             assert "data" in call("capabilities")
             for icon, cross, obstructed in (("default", False, False), ("custom", False, False),
                                             ("curve", False, False),
+                                            ("curve-default", False, False),
                                             ("two-windows", False, False), ("default", False, True),
                                             ("default", True, False), ("default", True, True)):
                 case = "cross-process default" if cross else icon
@@ -285,7 +360,7 @@ def drags(aad, recorder):
                               "fraction": fraction(surface, start),
                               "to_fraction": fraction(destination, end)}
                     curve = []
-                    if icon == "curve":
+                    if icon in ("curve", "curve-default"):
                         frame = nodes["AAD GTK drag source"]["bounds"]
                         assert frame["y"] < surface["bounds"]["y"], (frame, surface["bounds"])
                         for index in range(1, 12):
@@ -545,7 +620,8 @@ if __name__ == "__main__":
     if sys.argv[1] == "--fixture":
         fixture(sys.argv[2] == "decorated")
     elif sys.argv[1] == "--drag-fixture":
-        drag_fixture(sys.argv[2], sys.argv[3], sys.argv[4] == "1")
+        second = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None
+        drag_fixture(sys.argv[2], sys.argv[3], sys.argv[4] == "1", second)
     elif sys.argv[1] == "--window-fixture":
         window_fixture()
     elif sys.argv[1] == "--private":

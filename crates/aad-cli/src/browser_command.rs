@@ -62,9 +62,30 @@ pub fn script(args: &browser_script::Args) -> (Value, u8) {
 pub fn record(command: &browser_record::Command) -> (Value, u8) {
     match browser_record::run(command) {
         Ok(value) => (value, EXIT_OK),
-        Err(error) => (
-            failure("BROWSER.RECORDING_FAILED", &error.to_string(), None),
-            EXIT_FAILED,
-        ),
+        Err(error) => {
+            if let Some(problem) = error.downcast_ref::<aad_browser::recording::StepsInconsistent>()
+            {
+                return (
+                    failure(
+                        "RECORDING.STEPS_INCONSISTENT",
+                        &problem.0.message(),
+                        Some(problem.0.report()),
+                    ),
+                    EXIT_FAILED,
+                );
+            }
+            if let Some(automation) = error.downcast_ref::<aad_core::AutomationError>() {
+                let details = (!automation.details.is_empty())
+                    .then(|| Value::Object(automation.details.clone()));
+                return (
+                    failure(&automation.code, &automation.message, details),
+                    EXIT_FAILED,
+                );
+            }
+            (
+                failure("BROWSER.RECORDING_FAILED", &error.to_string(), None),
+                EXIT_FAILED,
+            )
+        }
     }
 }

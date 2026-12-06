@@ -47,7 +47,7 @@ pub fn error(code: &str, message: impl Into<String>) -> AutomationError {
 fn click_timing_unsupported() -> AutomationError {
     error(
         "CONTROL.ACTION_UNSUPPORTED",
-        "timed clicks require the Linux AT-SPI X11 backend",
+        "timed clicks and scrolls require the Linux AT-SPI X11 backend",
     )
 }
 
@@ -65,6 +65,25 @@ pub struct DragEndpoint<'a> {
 }
 
 const MAX_RESOURCE_OBSERVATIONS: usize = 16;
+/// A node keeps at most this many distinct container filters for later
+/// capture or write revalidation.
+const MAX_RETAINED_WITHIN: usize = 8;
+
+/// Append a container filter to a node's retained list, deduping identical
+/// ones and refusing a ninth distinct filter.
+fn push_retained_within(retained: &mut Vec<Value>, within: Value) -> Result<()> {
+    if retained.iter().any(|existing| existing == &within) {
+        return Ok(());
+    }
+    if retained.len() >= MAX_RETAINED_WITHIN {
+        return Err(error(
+            "CONTROL.INVALID_REQUEST",
+            "a node can keep at most 8 container filters",
+        ));
+    }
+    retained.push(within);
+    Ok(())
+}
 
 /// Implementations retain their native stale-target checks. The facade never
 /// turns an unsupported native operation into a coordinate or script fallback.
@@ -87,6 +106,13 @@ pub trait Backend: Send + Sync {
         ))
     }
     fn capabilities(&self) -> Vec<String>;
+    fn check_input_timing(&self, timing: InputTiming) -> Result<()> {
+        Err(input_timing_unsupported(timing))
+    }
+    /// Report whether a human-like physical drag is available before any input.
+    fn check_drag_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
+        Err(drag_timing_unsupported())
+    }
     /// Report an explicit action's backend prerequisite before the generic
     /// capability check. Discovery can omit an unavailable action.
     fn check_action_support(
@@ -95,7 +121,7 @@ pub trait Backend: Send + Sync {
         action: &Action,
         _cross_resource: bool,
     ) -> Result<()> {
-        if action.has_click_timing() {
+        if action.has_pointer_timing() {
             return Err(click_timing_unsupported());
         }
         Ok(())
@@ -163,9 +189,14 @@ pub trait Backend: Send + Sync {
         ))
     }
     /// Recent network requests of a resource, read-only; browsers only.
+    /// `allowed_frames` is the session's resolved grant for this page.
+    /// With `Some`, implementations must exclude requests without a verified
+    /// frame in the set before applying the limit. Ignoring this filter can
+    /// expose another frame's requests through a granted page resource.
     fn network(
         &self,
         _selector: &Value,
+        _allowed_frames: Option<&BTreeSet<String>>,
         _limit: usize,
         _bodies: bool,
         _timeout: Duration,
@@ -347,9 +378,23 @@ struct Observation {
     created: Instant,
 }
 
+/// A listed resource the server-owned allowlist resolved to. Kept apart from
+/// `State::resources` (what the backend can operate on right now) so a
+/// degraded listing, such as a page blocked by a JavaScript dialog that lists
+/// only its main frame, cannot narrow the network grant.
+#[derive(Clone, Debug)]
+struct ResourceGrant {
+    provider: String,
+    page_id: String,
+    frame_id: String,
+}
+
 #[derive(Default)]
 struct State {
     resources: BTreeMap<String, BackendResource>,
+    /// Resources the allowlist resolved to since this browser connection was
+    /// established. Refreshed by `targets`, but never narrowed by it.
+    granted_resources: BTreeMap<String, ResourceGrant>,
     observations: BTreeMap<String, Observation>,
     requests: BTreeSet<String>,
     cancelled_requests: BTreeSet<String>,
@@ -776,6 +821,9 @@ impl Session {
         state
             .resources
             .retain(|_, old| old.resource.provider != browser::PROVIDER);
+        state
+            .granted_resources
+            .retain(|_, grant| grant.provider.as_str() != browser::PROVIDER);
         Ok(())
     }
 
@@ -793,6 +841,9 @@ impl Session {
         state
             .resources
             .retain(|_, old| old.resource.provider != browser::PROVIDER);
+        state
+            .granted_resources
+            .retain(|_, grant| grant.provider.as_str() != browser::PROVIDER);
     }
 
     /// Point the browser provider at a browser this server launched on `port`:
@@ -933,12 +984,38 @@ impl Session {
         bodies: bool,
         timeout: Duration,
     ) -> Result<Value> {
+        let _gate = self.gate.lock().unwrap();
+        self.read_browser_network(resource_id, limit, bodies, timeout)
+    }
+
+    fn read_browser_network(
+        &self,
+        resource_id: &str,
+        limit: usize,
+        bodies: bool,
+        timeout: Duration,
+    ) -> Result<Value> {
         if limit == 0 || limit > 500 {
             return Err(error("CONTROL.INVALID_REQUEST", "limit must be in 1..500"));
         }
         let (backend, selector) = self.readable(resource_id)?;
-        let _gate = self.gate.lock().unwrap();
-        backend.network(&selector, limit, bodies, timeout)
+        let allowed_frames = self.policy.resources.as_ref().map(|_| {
+            // Use the allowlist resolved when targets last enumerated this
+            // page, not the currently operable resources: a dialog lists only
+            // the main frame but does not revoke the server's iframe grant.
+            let page_id = selector["page_id"].as_str().unwrap_or_default();
+            self.state
+                .lock()
+                .unwrap()
+                .granted_resources
+                .values()
+                .filter(|grant| {
+                    grant.provider.as_str() == backend.name() && grant.page_id == page_id
+                })
+                .map(|grant| grant.frame_id.clone())
+                .collect()
+        });
+        backend.network(&selector, allowed_frames.as_ref(), limit, bodies, timeout)
     }
     /// The CDP port the browser provider works with, if one is attached.
     pub fn browser_port(&self) -> Option<u16> {
@@ -1300,13 +1377,8 @@ impl Session {
         download_source: Option<&mut Option<browser::export::DownloadSource>>,
     ) -> Result<Value> {
         match operation {
-            Operation::BrowserNetwork { resource_id, limit } => {
-                if *limit == 0 || *limit > 500 {
-                    return Err(error("CONTROL.INVALID_REQUEST", "limit must be in 1..500"));
-                }
-                let (backend, selector) = self.readable(resource_id)?;
-                backend.network(&selector, *limit, false, context.remaining()?)
-            }
+            Operation::BrowserNetwork { resource_id, limit } =>
+                self.read_browser_network(resource_id, *limit, false, context.remaining()?),
             Operation::WatchQr { resource_id, locator, expired, confirmed, previous } =>
                 self.watch_qr(resource_id, locator, expired.as_deref(), confirmed.as_deref(), previous.as_deref(), context),
             Operation::Capabilities {} => Ok(self.with_grants(
@@ -1354,6 +1426,23 @@ impl Session {
                     .values()
                     .map(|item| item.resource.clone())
                     .collect::<Vec<_>>();
+                let grants: Vec<_> = if self.policy.resources.is_some() {
+                    resources
+                        .iter()
+                        .filter_map(|(id, item)| {
+                            Some((
+                                id.clone(),
+                                ResourceGrant {
+                                    provider: item.resource.provider.clone(),
+                                    page_id: item.selector["page_id"].as_str()?.to_owned(),
+                                    frame_id: item.selector["frame_id"].as_str()?.to_owned(),
+                                },
+                            ))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut state = self.state.lock().unwrap();
                 if let Some(provider) = provider {
                     state.resources.retain(|_, item| &item.resource.provider != provider);
@@ -1361,6 +1450,11 @@ impl Session {
                 } else {
                     state.resources = resources;
                 }
+                // A later listing may be degraded (a dialog lists only the
+                // main frame). Keep what the allowlist already resolved so
+                // network reads do not lose a granted frame's collected
+                // requests; document-level revocation still filters them.
+                state.granted_resources.extend(grants);
                 Ok(json!({"resources": public, "unavailable": unavailable}))
             }
             Operation::Observe {
@@ -1651,8 +1745,20 @@ impl Session {
                         }
                     }
                 }
+                if let Some(timing) = action.input_timing() {
+                    backend.check_input_timing(*timing)?;
+                }
+                if action.has_drag_timing() {
+                    backend.check_drag_timing(&observation.raw, action)?;
+                }
                 backend.check_action_support(&observation.raw, action, drag_destination.is_some())?;
                 if let Some((_, destination_node)) = &drag_destination {
+                    if action.has_drag_timing() {
+                        return Err(error(
+                            "CONTROL.ACTION_UNSUPPORTED",
+                            "a human-like drag requires both endpoints in one observed window",
+                        ));
+                    }
                     if !backend.supports_cross_resource_drag() {
                         return Err(error("CONTROL.ACTION_UNSUPPORTED", "this provider cannot drag between resources"));
                     }
@@ -2014,9 +2120,7 @@ impl Session {
                 json!({"scope_id":o.scope,"nodes":nodes,"omitted":o.nodes.len().saturating_sub(20),"truncated":o.raw["truncated"]})
             })
         };
-        let network = self.readable(resource).and_then(|(backend, selector)| {
-            backend.network(&selector, 20, false, Duration::from_millis(200))
-        });
+        let network = self.read_browser_network(resource, 20, false, Duration::from_millis(200));
         let network = match network {
             Ok(log) => {
                 json!({"summary":log["summary"],"since":log["since"],"dropped":log["dropped"],"omitted_by_limit":log["omitted_by_limit"]})
@@ -2281,9 +2385,21 @@ impl Session {
         if resolved["found"] != true {
             return Ok(json!({"found": false, "match_count": 0, "observation_id": observation_id}));
         }
-        let node = resolved["node_id"]
-            .as_str()
-            .and_then(|id| observation.nodes.iter().find(|n| n["node_id"] == id))
+        let node_id = resolved["node_id"].as_str().ok_or_else(|| {
+            error(
+                "CONTROL.BAD_PROVIDER_OUTPUT",
+                "find omitted the resolved node",
+            )
+        })?;
+        // A container filter the native driver used to pick the node must
+        // keep applying to every later capture or write on the same target.
+        if let Some(within) = resolved.get("retain_within").filter(|v| !v.is_null()) {
+            self.remember_within(observation_id, node_id, within.clone())?;
+        }
+        let node = observation
+            .nodes
+            .iter()
+            .find(|n| n["node_id"] == node_id)
             .ok_or_else(|| {
                 error(
                     "CONTROL.BAD_PROVIDER_OUTPUT",
@@ -2293,6 +2409,44 @@ impl Session {
         Ok(
             json!({"found": true, "match_count": resolved["match_count"].as_u64().unwrap_or(1), "node": node, "target": node["target"], "observation_id": observation_id}),
         )
+    }
+
+    /// Keep a container filter on the retained observation's raw node so a
+    /// later capture or write revalidates both the container and the leaf.
+    fn remember_within(&self, observation_id: &str, node_id: &str, within: Value) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let observation = state.observations.get_mut(observation_id).ok_or_else(|| {
+            error(
+                "CONTROL.STALE_TARGET",
+                "observation expired or is no longer current",
+            )
+        })?;
+        let node = observation.raw["nodes"]
+            .as_array_mut()
+            .and_then(|nodes| nodes.iter_mut().find(|n| n["node_id"] == node_id))
+            .ok_or_else(|| {
+                error(
+                    "CONTROL.BAD_PROVIDER_OUTPUT",
+                    "find named a node outside the observation",
+                )
+            })?;
+        let retained = node
+            .as_object_mut()
+            .ok_or_else(|| {
+                error(
+                    "CONTROL.BAD_PROVIDER_OUTPUT",
+                    "observed node is not an object",
+                )
+            })?
+            .entry("retained_within")
+            .or_insert_with(|| json!([]));
+        let list = retained.as_array_mut().ok_or_else(|| {
+            error(
+                "CONTROL.BAD_PROVIDER_OUTPUT",
+                "retained container list is not an array",
+            )
+        })?;
+        push_retained_within(list, within)
     }
 
     /// Observe and find again and again until the condition holds. Built only
@@ -2590,7 +2744,21 @@ fn text_answer(read: &Value, provider: &str) -> Value {
     answer
 }
 
+fn input_timing_unsupported(timing: InputTiming) -> AutomationError {
+    error("CONTROL.ACTION_UNSUPPORTED", timing.unsupported_message())
+}
+
+fn drag_timing_unsupported() -> AutomationError {
+    error(
+        "CONTROL.ACTION_UNSUPPORTED",
+        "a human-like drag is only available on Linux X11",
+    )
+}
+
 fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> Result<()> {
+    action
+        .validate_input_timing()
+        .map_err(|message| error("CONTROL.INVALID_REQUEST", message))?;
     if let Action::SecretInput { secret_ref } = action {
         if !valid_secret_ref(secret_ref) {
             return Err(error(
@@ -2651,6 +2819,19 @@ fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> R
         }
     }
     let invalid = |message: &str| Err(error("CONTROL.INVALID_REQUEST", message.to_string()));
+    if let Action::Scroll {
+        input_timing: Some(timing),
+        ..
+    } = action
+    {
+        use aad_platform::input_timing::{MAX_CLICK_SPEED, MIN_CLICK_SPEED};
+        if timing
+            .speed
+            .is_some_and(|speed| !(MIN_CLICK_SPEED..=MAX_CLICK_SPEED).contains(&speed))
+        {
+            return invalid("input_timing.speed must be in 0.5..2");
+        }
+    }
     if let Action::Key {
         hold_ms: Some(ms), ..
     }
@@ -2688,6 +2869,28 @@ fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> R
             || !modifiers.is_empty()
         {
             return invalid("input_timing requires a single unmodified left click");
+        }
+    }
+    if let Action::Drag {
+        input_timing: Some(timing),
+        button,
+        modifiers,
+        path,
+        ..
+    } = action
+    {
+        use aad_platform::input_timing::{MAX_CLICK_SPEED, MIN_CLICK_SPEED};
+        if timing
+            .speed
+            .is_some_and(|speed| !(MIN_CLICK_SPEED..=MAX_CLICK_SPEED).contains(&speed))
+        {
+            return invalid("input_timing.speed must be in 0.5..2");
+        }
+        if !matches!(button, None | Some(Button::Left)) || !modifiers.is_empty() {
+            return invalid("input_timing requires an unmodified left drag");
+        }
+        if !path.is_empty() {
+            return invalid("input_timing cannot be combined with drag.path");
         }
     }
     if let Action::Click { modifiers, .. } | Action::Drag { modifiers, .. } = action {
@@ -2968,6 +3171,20 @@ fn portable_find(nodes: &[Value], locator: &Locator, expect: Expect) -> Result<V
 mod admission_tests {
     use super::*;
 
+    /// Background threads can be scheduled well after a tight wall-clock budget
+    /// under a loaded test run. Poll with a short sleep and a generous cap
+    /// instead of spinning with `yield_now`, which starves the very workers
+    /// these tests wait on.
+    const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn wait_for(mut ready: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + ADMISSION_TIMEOUT;
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what} did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn close_waits_for_attachment_final_state_update() {
         let mut session = Session::new(Vec::new(), Policy::default());
@@ -2976,17 +3193,10 @@ mod admission_tests {
         let state = session.state.lock().unwrap();
         let attaching = session.clone();
         let worker = std::thread::spawn(move || attaching.attach_launched_browser(32123));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while session.browser_port() != Some(32123) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for(|| session.browser_port() == Some(32123), "attach");
         let closing = session.clone();
         let closer = std::thread::spawn(move || closing.close());
-        while !session.closed.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for(|| session.closed.load(Ordering::SeqCst), "close");
         drop(state);
         let _ = worker.join().unwrap();
         closer.join().unwrap();
@@ -3007,32 +3217,28 @@ mod admission_tests {
         let worker = std::thread::spawn(move || {
             worker_session.publish_launched_browser(32123, || {
                 entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                release_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
                 worker_owned.store(true, Ordering::SeqCst);
                 Box::new(move || {
                     worker_owned.store(false, Ordering::SeqCst);
                 })
             })
         });
-        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        entered_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
         let closing = session.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let closer = std::thread::spawn(move || {
             closing.close();
             done_tx.send(()).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !session.closed.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for(|| session.closed.load(Ordering::SeqCst), "close");
         assert!(
             done_rx.try_recv().is_err(),
             "close returned before candidate publication cleanup"
         );
         release_tx.send(()).unwrap();
         worker.join().unwrap().unwrap();
-        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        done_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
         closer.join().unwrap();
         assert!(!owned.load(Ordering::SeqCst));
         assert_eq!(session.browser_port(), None);
@@ -3072,7 +3278,7 @@ mod admission_tests {
                 "{operation} bypassed the in-flight query gate"
             );
             drop(gate);
-            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            done_rx.recv_timeout(ADMISSION_TIMEOUT).unwrap();
             worker.join().unwrap();
             assert_eq!(session.browser_port(), None);
             assert!(session.state.lock().unwrap().resources.is_empty());
@@ -3106,11 +3312,7 @@ mod admission_tests {
         let id = request.request_id.clone();
         let running = session.clone();
         let worker = std::thread::spawn(move || running.execute(&request));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while session.active.try_lock().is_ok() {
-            assert!(Instant::now() < deadline, "admission did not begin");
-            std::thread::yield_now();
-        }
+        wait_for(|| session.active.try_lock().is_err(), "admission");
         let cancelling = session.clone();
         let cancel = std::thread::spawn(move || cancelling.cancel(&id));
         drop(state);
@@ -3296,5 +3498,28 @@ mod native_cancel_boundary_tests {
         let error = remaining.unwrap_err();
         assert_eq!(error.code, "CONTROL.CANCELLED");
         assert_eq!(error.effect, "unknown");
+    }
+}
+
+#[cfg(test)]
+mod retained_within_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dedupes_identical_filters_and_refuses_a_ninth() {
+        let mut retained = Vec::new();
+        for index in 0..MAX_RETAINED_WITHIN {
+            push_retained_within(&mut retained, json!({"name": format!("panel-{index}")})).unwrap();
+        }
+        // The same filter is deduped, not counted again.
+        push_retained_within(&mut retained, json!({"name": "panel-0"})).unwrap();
+        assert_eq!(retained.len(), MAX_RETAINED_WITHIN);
+        assert_eq!(
+            push_retained_within(&mut retained, json!({"name": "panel-8"}))
+                .unwrap_err()
+                .code,
+            "CONTROL.INVALID_REQUEST"
+        );
     }
 }

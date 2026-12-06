@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import ctypes as c
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,59 @@ PROVIDER = "desktop.linux_atspi"
 def emit(stream, kind, **data):
     print(json.dumps(dict(monotonic_ns=time.monotonic_ns(), kind=kind, **data)),
           file=stream, flush=True)
+
+
+def log_event(stream, kind, **data):
+    """Emit one fixture event, refusing to repeat the event name as a field.
+
+    ``event("mutated", kind=...)`` used to bind ``kind`` twice and raise a
+    TypeError after the field had already been mutated, so the expected event
+    was never logged. Keep the conflict a hard error and name the mutation
+    field ``mutation_kind`` instead.
+    """
+    if "kind" in data:
+        raise TypeError("event() got multiple values for argument 'kind'")
+    emit(stream, kind, **data)
+
+
+def emit_mutated(stream, case, role, entry, mutation_kind):
+    """Log a field mutation with its kind and the caret/selection it left."""
+    # PyGObject's get_selection_bounds returns () without a selection and
+    # (start, end) with one; the has_selection out-param is not included.
+    bounds = entry.get_selection_bounds()
+    start, end = bounds if bounds else (None, None)
+    log_event(stream, "mutated", case=case, role=role, mutation_kind=mutation_kind,
+              caret=entry.get_position(), selection_start=start, selection_end=end)
+
+
+def self_test_mutation_event():
+    """Offline: a mutation event must carry its kind without repeating it."""
+    class Entry:
+        def __init__(self, position, bounds):
+            self.position, self.bounds = position, bounds
+
+        def get_position(self):
+            return self.position
+
+        def get_selection_bounds(self):
+            return self.bounds
+
+    stream = io.StringIO()
+    emit_mutated(stream, "case", "owner", Entry(3, ()), "caret")
+    row = json.loads(stream.getvalue())
+    assert row["kind"] == "mutated" and row["mutation_kind"] == "caret", row
+    assert row["caret"] == 3 and row["selection_start"] is None, row
+    stream = io.StringIO()
+    emit_mutated(stream, "case", "owner", Entry(4, (0, 4)), "selection")
+    row = json.loads(stream.getvalue())
+    assert row["mutation_kind"] == "selection", row
+    assert (row["selection_start"], row["selection_end"]) == (0, 4), row
+    # The original parameter conflict must keep failing, not be silently renamed.
+    try:
+        log_event(io.StringIO(), "mutated", kind="caret")
+    except TypeError:
+        return
+    raise AssertionError('the original event("mutated", kind=...) conflict was accepted')
 
 
 class X11:
@@ -87,7 +141,9 @@ def fixture(role, state_file):
     window.add(box)
     entries = {}
     switched = set()
-    delayed = set()
+    mutated = set()
+    pending_switch = {}
+    delayed = {}
     current_case = None
     trigger = state_file.with_suffix(".switch")
     pause_x_queue = state_file.with_suffix(".pause-x-queue")
@@ -95,11 +151,12 @@ def fixture(role, state_file):
 
     def event(kind, **data):
         current = json.loads(state_file.read_text())
-        emit(sys.stdout, kind, case=current["case"], role=role, **data)
+        log_event(sys.stdout, kind, case=current["case"], role=role, **data)
         return current
 
     def delay_x_events(current, source):
-        delayed.add(current["case"])
+        case = current["case"]
+        delayed[case] = delayed.get(case, 0) + 1
         # Keep X events queued while the main loop can still answer AT-SPI.
         assert source.get_name().startswith("GDK X11 Event source")
         priority = source.get_priority()
@@ -122,23 +179,65 @@ def fixture(role, state_file):
 
         GLib.idle_add(resume_x_events)
 
+    def mutate(current, tag, key):
+        """Change the field after a named key so the next proof can fail."""
+        spec = current.get("mutate")
+        if not spec or current["case"] in mutated or tag != "Target entry":
+            return
+        if key != spec.get("key"):
+            return
+        mutated.add(current["case"])
+        entry = entries[tag]
+        kind = spec["kind"]
+        if kind == "caret":
+            entry.set_position(int(spec.get("position", entry.get_position() - 1)))
+        elif kind == "selection":
+            entry.select_region(int(spec.get("start", 0)),
+                                int(spec.get("end", len(entry.get_text()))))
+        elif kind == "text":
+            entry.set_text(entry.get_text() + spec.get("append", "!"))
+        else:
+            raise AssertionError(f"unknown mutation {kind}")
+        emit_mutated(sys.stdout, current["case"], role, entry, kind)
+
+    def perform_switch(current, tag, keycode=None):
+        if current["case"] in switched:
+            return
+        switched.add(current["case"])
+        # Query the X server, not the GTK callback order: a delayed main loop
+        # can process down -> changed -> up after the key was already released.
+        held = keycode is not None and keycode in x.keys_down()
+        if current["switch"] == "sibling":
+            sibling = entries["Sibling entry"]
+            sibling.grab_focus()
+            event("focus_trigger", from_target=tag, to_target="Sibling entry",
+                  sibling_has_focus=sibling.has_focus(), xid=x.focused(), key_held=held)
+        else:
+            x.focus(current["sink_xid"])
+            event("focus_trigger", from_target=tag, to_target="Sink entry", xid=x.focused(),
+                  key_held=held)
+
     def keyboard(_widget, ev, tag, phase):
         current = event("key_" + phase, target=tag, key=Gdk.keyval_name(ev.keyval),
                         keycode=ev.hardware_keycode, state=int(ev.state), x_time_ms=ev.time)
         if (owner and tag == "Target entry" and phase == "down" and current.get("queue_delay_ms")
-                and current["case"] not in delayed):
+                and delayed.get(current["case"], 0) < current.get("queue_delay_strokes", 1)):
             delay_x_events(current, GLib.main_current_source())
-        if owner and tag == "Target entry" and phase == "up" and current.get("switch"):
-            if current["case"] not in switched:
-                switched.add(current["case"])
-                if current["switch"] == "sibling":
-                    sibling = entries["Sibling entry"]
-                    sibling.grab_focus()
-                    event("focus_trigger", from_target=tag, to_target="Sibling entry",
-                          sibling_has_focus=sibling.has_focus(), xid=x.focused())
-                else:
-                    x.focus(current["sink_xid"])
-                    event("focus_trigger", from_target=tag, to_target="Sink entry", xid=x.focused())
+        if owner and tag == "Target entry" and phase == "up":
+            mutate(current, tag, Gdk.keyval_name(ev.keyval))
+        if (owner and tag == "Target entry" and current.get("switch")
+                and phase == current.get("switch_when", "up")
+                and (current.get("switch_key") is None
+                     or Gdk.keyval_name(ev.keyval) == current["switch_key"])):
+            if phase == "down":
+                # GtkEntry inserts the character in its default key-press
+                # handler, after this signal returns. Record the switch and
+                # run it from the entry's `changed` signal so the target sees
+                # down -> inserted text -> trigger -> up, never trigger after
+                # the key release.
+                pending_switch[current["case"]] = (current, tag, ev.hardware_keycode)
+            else:
+                perform_switch(current, tag)
         return False
 
     def focus_event(_widget, _ev, tag, kind):
@@ -156,13 +255,21 @@ def fixture(role, state_file):
             Gdk.Display.get_default().sync()
             event("submitted_and_closed", value=value)
 
+    def changed(widget, tag):
+        current = event("text", target=tag, value=widget.get_text())
+        # Run a key-down switch only after the target inserted the character,
+        # while the matching key release is still queued.
+        pending = pending_switch.pop(current["case"], None)
+        if pending is not None:
+            perform_switch(*pending)
+
     for tag in (["Target entry", "Sibling entry"] if owner else ["Sink entry"]):
         entry = Gtk.Entry()
         entries[tag] = entry
         entry.get_accessible().set_name(tag)
         entry.connect("key-press-event", keyboard, tag, "down")
         entry.connect("key-release-event", keyboard, tag, "up")
-        entry.connect("changed", lambda widget, name: event("text", target=name, value=widget.get_text()), tag)
+        entry.connect("changed", changed, tag)
         entry.connect("focus-in-event", focus_event, tag, "focus_in")
         entry.connect("focus-out-event", focus_event, tag, "focus_out")
         box.pack_start(entry, False, False, 0)
@@ -186,6 +293,13 @@ def fixture(role, state_file):
         if owner and pause_x_queue.exists():
             delay_x_events(current, x_source)
             pause_x_queue.unlink()
+        move = state_file.with_suffix(".move")
+        if owner and move.exists():
+            x_offset, y_offset = (int(value) for value in move.read_text().split(","))
+            window.move(x_offset, y_offset)
+            window.get_display().sync()
+            event("window_moved", x=x_offset, y=y_offset)
+            move.unlink()
         return True
 
     GLib.timeout_add(3, monitor_case)
@@ -260,9 +374,13 @@ class MCP:
 
 
 def helper_proxy(state_file, helper, args):
-    """Switch focus at a native preflight or first element proof."""
+    """Stage fixture conditions at a native preflight or first element proof."""
     current = json.loads(state_file.read_text())
     case = current["case"]
+    if args[0] in {"type-text", "timed-type"} and "helper_start_remaining_ms" in current:
+        deadline = int(args[args.index("--deadline-monotonic-ns") + 1])
+        start_at = deadline - current["helper_start_remaining_ms"] * 1_000_000
+        time.sleep(max(0, start_at - time.monotonic_ns()) / 1_000_000_000)
     if case == "first_stroke_cross_window" and args[0] == "focus-info":
         x = X11()
         assert x.focused() == current["owner_xid"]
@@ -284,7 +402,7 @@ def helper_proxy(state_file, helper, args):
             LD_PRELOAD=str(state_file.with_name("text-ping-marker.so")),
             AAD_TEST_TEXT_PING=str(state_file.with_suffix(".text-ping")),
         )
-    pause_before_stroke = current.get("pause_before_first_stroke") and args[0] == "type-text"
+    pause_before_stroke = current.get("pause_before_first_stroke") and args[0] in {"type-text", "timed-type"}
     switch_focus = case in {"first_stroke", "chord_refused", "paste_refused"}
     if not (pause_before_stroke or switch_focus) or "--anchor-token" not in args:
         os.execv(helper, [helper, *args])
@@ -299,6 +417,16 @@ def helper_proxy(state_file, helper, args):
                 until(lambda: not trigger.exists(), "GTK fixture to handle the trigger", seconds=2)
             print(line, end="", flush=True)
         return child.wait()
+
+
+def install_helper_proxy(state_file, helper):
+    proxy = state_file.with_name("helper")
+    proxy_args = [sys.executable, str(Path(__file__).resolve()), "helper-proxy",
+                  str(state_file), helper]
+    proxy.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                     f"os.execv({sys.executable!r}, {proxy_args!r} + sys.argv[1:])\n")
+    proxy.chmod(0o700)
+    return str(proxy)
 
 
 def trial(aad, helper, out, baseline, scenario):
@@ -322,13 +450,7 @@ def trial(aad, helper, out, baseline, scenario):
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                             str(Path(__file__).with_name("x11_text_ping_marker.c")),
                             "-ldl", "-o", str(root / "text-ping-marker.so")], check=True)
-        proxy = root / "helper"
-        proxy_args = [sys.executable, str(Path(__file__).resolve()), "helper-proxy",
-                      str(state_file), helper]
-        proxy.write_text(f"#!{sys.executable}\nimport os, sys\n"
-                         f"os.execv({sys.executable!r}, {proxy_args!r} + sys.argv[1:])\n")
-        proxy.chmod(0o700)
-        os.environ["AAD_LINUX_XTEST_HELPER"] = str(proxy)
+        os.environ["AAD_LINUX_XTEST_HELPER"] = install_helper_proxy(state_file, helper)
         log = stack.enter_context((out / "mcp.ndjson").open("w"))
         checkpoints = stack.enter_context((out / "checks.ndjson").open("w"))
         diagnostics = stack.enter_context((out / "diagnostics.log").open("w"))
@@ -691,7 +813,10 @@ def trial(aad, helper, out, baseline, scenario):
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else None
-    if mode == "fixture":
+    if mode == "self-test":
+        self_test_mutation_event()
+        print("PASS self-test-mutation-event: mutation_kind is logged and the original kind= conflict still fails")
+    elif mode == "fixture":
         fixture(sys.argv[2], Path(sys.argv[3]))
     elif mode == "helper-proxy":
         sys.exit(helper_proxy(Path(sys.argv[2]), sys.argv[3], sys.argv[4:]))

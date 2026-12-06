@@ -187,6 +187,21 @@ impl NativeBackend {
             }
         }
         if matches!(self.flavor, Flavor::Linux) {
+            // A node found through a named container keeps that filter for
+            // every later capture or write revalidation.
+            if let Some(retained) = node["retained_within"]
+                .as_array()
+                .filter(|list| !list.is_empty())
+            {
+                locator.insert(
+                    "within".into(),
+                    if retained.len() == 1 {
+                        retained[0].clone()
+                    } else {
+                        Value::Array(retained.clone())
+                    },
+                );
+            }
             for field in ["bus_name", "object_path"] {
                 if let Some(value) = node["provenance"][field].as_str() {
                     locator.insert(field.into(), json!(value));
@@ -214,6 +229,23 @@ impl NativeBackend {
 }
 
 pub use crate::pixel_text::tesseract_language;
+
+/// Linux evaluates only the portable exact fields plus a single container
+/// `within`; every other extension stays with the portable refusal.
+fn linux_find_supported(locator: &Locator) -> bool {
+    if !locator.extended() {
+        return true;
+    }
+    locator.within.as_ref().is_some_and(Value::is_object)
+        && locator.value.is_none()
+        && locator.automation_id.is_none()
+        && locator.class_name.is_none()
+        && locator.framework_id.is_none()
+        && locator.states.is_none()
+        && locator.match_mode.is_none()
+        && locator.near.is_none()
+        && locator.nth.is_none()
+}
 
 impl Backend for NativeBackend {
     fn read_grid(
@@ -353,6 +385,24 @@ impl Backend for NativeBackend {
             .map(|name| name.to_string())
             .collect()
     }
+    fn check_input_timing(&self, timing: crate::InputTiming) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.flavor, Flavor::Linux) && !aad_linux::wayland_portal::is_wayland_session()
+        {
+            return Ok(());
+        }
+        Err(crate::input_timing_unsupported(timing))
+    }
+
+    fn check_drag_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.flavor, Flavor::Linux) && !aad_linux::wayland_portal::is_wayland_session()
+        {
+            return Ok(());
+        }
+        Err(crate::drag_timing_unsupported())
+    }
+
     fn check_action_support(
         &self,
         snapshot: &Value,
@@ -360,12 +410,23 @@ impl Backend for NativeBackend {
         cross_resource: bool,
     ) -> Result<()> {
         let helper = &snapshot["metadata"]["input_helper"];
-        if action.has_click_timing() {
+        if action.has_pointer_timing() {
             #[cfg(target_os = "linux")]
             if matches!(self.flavor, Flavor::Linux) {
-                return aad_linux::atspi::check_x11_timed_click_support(helper);
+                return if matches!(action, Action::Scroll { .. }) {
+                    aad_linux::atspi::check_x11_timed_scroll_support(helper)
+                } else {
+                    aad_linux::atspi::check_x11_timed_click_support(helper)
+                };
             }
             return Err(crate::click_timing_unsupported());
+        }
+        if action.has_drag_timing() {
+            #[cfg(target_os = "linux")]
+            if matches!(self.flavor, Flavor::Linux) {
+                return aad_linux::atspi::check_x11_timed_drag_support(helper);
+            }
+            return Err(crate::drag_timing_unsupported());
         }
         if !matches!(self.flavor, Flavor::Linux) {
             return Ok(());
@@ -402,14 +463,33 @@ impl Backend for NativeBackend {
                     .unwrap_or("Linux XTest helper handshake is incompatible"),
             ));
         }
-        if helper["ready"] != true {
-            return Ok(());
-        }
         let straight_drag =
             matches!(action, Action::Drag { path, .. } if path.is_empty() && !cross_resource);
         let features = helper["features"].as_array();
         let has_feature =
             |name: &str| features.is_some_and(|list| list.iter().any(|feature| feature == name));
+        #[cfg(target_os = "linux")]
+        if matches!(
+            action,
+            Action::TypeText {
+                input_timing: Some(crate::InputTiming::Timed { .. }),
+                ..
+            }
+        ) {
+            return aad_linux::atspi::require_x11_timed_typing_features(
+                matches!(
+                    action.input_timing(),
+                    Some(crate::InputTiming::Timed {
+                        typo_correction: Some(true),
+                        ..
+                    })
+                ),
+                has_feature,
+            );
+        }
+        if helper["ready"] != true {
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         match action {
             Action::TypeText { mode, .. } => {
@@ -491,6 +571,7 @@ impl Backend for NativeBackend {
             modifiers,
             hold_ms,
             path,
+            input_timing: _,
         } = action
         else {
             return Err(error("CONTROL.INVALID_REQUEST", "expected a drag action"));
@@ -682,7 +763,7 @@ impl Backend for NativeBackend {
         if locator.node_id.is_some() {
             return Ok(None);
         }
-        if matches!(self.flavor, Flavor::Linux) && !locator.extended() {
+        if matches!(self.flavor, Flavor::Linux) && linux_find_supported(locator) {
             let found = self.invoke(
                 "find",
                 json!({
@@ -693,9 +774,15 @@ impl Backend for NativeBackend {
                 timeout,
             );
             return match found {
-                Ok(found) => Ok(Some(
-                    json!({"found": true, "node_id": found["target"]["node_id"], "match_count": 1}),
-                )),
+                Ok(found) => {
+                    let mut answer = json!({"found": true, "node_id": found["target"]["node_id"], "match_count": 1});
+                    // The session keeps this container filter for every later
+                    // capture or write on the same observed node.
+                    if let Some(within) = &locator.within {
+                        answer["retain_within"] = within.clone();
+                    }
+                    Ok(Some(answer))
+                }
                 Err(err) if expect == Expect::Optional && err.code == "DRIVER.NOT_FOUND" => {
                     Ok(Some(json!({"found": false})))
                 }
@@ -768,8 +855,13 @@ impl Backend for NativeBackend {
                 },
                 json!(value),
             ),
-            Action::TypeText { text, mode } => {
+            Action::TypeText {
+                text,
+                mode,
+                input_timing,
+            } => {
                 set("text", json!(text));
+                set("input_timing", json!(input_timing));
                 // UIA and AT-SPI explicitly distinguish Unicode insertion from
                 // layout keys; AX has no layout-aware key implementation yet.
                 match (self.flavor, mode) {
@@ -811,6 +903,7 @@ impl Backend for NativeBackend {
                 direction,
                 notches,
                 fraction: at,
+                input_timing,
             } => {
                 let mut scroll = json!({"direction": direction});
                 if let Some(notches) = notches {
@@ -818,6 +911,7 @@ impl Backend for NativeBackend {
                 }
                 set("scroll", scroll);
                 set("fraction", fraction(at));
+                set("input_timing", json!(input_timing));
             }
             Action::Hover { ms, fraction: at } => {
                 set("hover_ms", json!(ms.unwrap_or(500)));
@@ -831,6 +925,7 @@ impl Backend for NativeBackend {
                 modifiers,
                 hold_ms,
                 path,
+                input_timing,
             } => {
                 set("to", target_of(&json!(to.node_id)));
                 if portable {
@@ -849,6 +944,7 @@ impl Backend for NativeBackend {
                 set("fraction", fraction(from_at));
                 set("to_fraction", fraction(to_fraction));
                 set("hold_ms", json!(hold_ms));
+                set("input_timing", json!(input_timing));
                 if !path.is_empty() {
                     let anchors = path
                         .iter()
@@ -874,7 +970,7 @@ impl Backend for NativeBackend {
             _ => {}
         }
         let mut result = self.invoke_controlled(native, args, context)?;
-        if action.has_click_timing() {
+        if action.has_input_timing() {
             return Ok(result["backend_result"].take());
         }
         Ok(result)

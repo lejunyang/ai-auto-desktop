@@ -1,4 +1,6 @@
 use aad_browser::recording::{self, Options};
+use aad_control::{browser::BrowserBackend, Locator, Policy, Session};
+use aad_core::AutomationError;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -6,6 +8,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
+
+/// Replay wait budget when `--within-ms` is omitted.
+const DEFAULT_WITHIN_MS: u64 = 5_000;
+/// How long binding may take; unrelated to the replay budget.
+const CHECKPOINT_BIND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the recorder has to append the checkpoint row.
+const CHECKPOINT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod mixed;
 
@@ -35,11 +45,31 @@ pub enum Command {
         out: PathBuf,
     },
     /// Add a task note and request a screenshot at the next checkpoint.
+    ///
+    /// Add --wait-name to declare a business state the replay must see before
+    /// its next action. The element is located on the recorded page when the
+    /// mark is sent, so mark only after you can see it, and act next only
+    /// after mark returns.
     Mark {
         #[arg(long)]
         out: PathBuf,
-        #[arg(long)]
-        note: String,
+        /// What this mark means. Required unless --wait-name is given.
+        #[arg(long, required_unless_present = "wait_name")]
+        note: Option<String>,
+        /// Exact element name to wait for; makes this an executable checkpoint.
+        #[arg(long, value_name = "NAME")]
+        wait_name: Option<String>,
+        /// Element role to narrow --wait-name; required when the name is shared.
+        #[arg(long, requires = "wait_name", value_name = "ROLE")]
+        wait_role: Option<String>,
+        /// Wait budget in milliseconds, 1..=30000; defaults to 5000.
+        #[arg(
+            long,
+            requires = "wait_name",
+            value_name = "MS",
+            value_parser = clap::value_parser!(u64).range(1..=30000)
+        )]
+        within_ms: Option<u64>,
     },
     /// Rebuild the readable walkthrough from a completed recording's steps.
     Export {
@@ -201,6 +231,7 @@ pub fn run(command: &Command) -> recording::Result<Value> {
                     body_limit: args.body_limit,
                     max_bytes: args.max_bytes,
                     follow_popups: !args.no_follow_popups,
+                    checkpoints: true,
                 },
                 None,
             )?;
@@ -216,12 +247,23 @@ pub fn run(command: &Command) -> recording::Result<Value> {
             recording::control(out, "stop", None)?;
             Ok(json!({"stop_requested":true,"out":out}))
         }
-        Command::Mark { out, note } => {
-            recording::control(out, "mark", Some(note))?;
-            Ok(json!({"mark_requested":true,"out":out}))
-        }
+        Command::Mark {
+            out,
+            note,
+            wait_name,
+            wait_role,
+            within_ms,
+        } => mark(
+            out,
+            note.as_deref(),
+            wait_name.as_deref(),
+            wait_role.as_deref(),
+            *within_ms,
+        ),
         Command::Export { out } => {
-            recording::export(out)?;
+            let recorded = std::fs::read_to_string(out.join("steps.jsonl"))?;
+            verify_steps(out, &recorded)?;
+            recording::export_text(out, &recorded)?;
             Ok(json!({"exported":true,"out":out.join("walkthrough.md")}))
         }
         Command::Steps {
@@ -229,11 +271,12 @@ pub fn run(command: &Command) -> recording::Result<Value> {
             save,
             overwrite,
         } => {
+            let recorded = std::fs::read_to_string(out.join("steps.jsonl"))?;
+            verify_steps(out, &recorded)?;
             if let Some(name) = save {
                 crate::desk::may_save(name, *overwrite)?;
             }
-            let recorded = std::fs::read_to_string(out.join("steps.jsonl"))?;
-            let batch = aad_control::recording::from_browser_steps(&recorded, &mut 1);
+            let batch = aad_control::recording::from_browser_steps(&recorded, &mut 1)?;
             let mut answer = json!({
                 "count": batch.steps.len(),
                 "steps": batch.steps,
@@ -247,17 +290,165 @@ pub fn run(command: &Command) -> recording::Result<Value> {
     }
 }
 
-fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(out.join("manifest.json"))?
-        .take(256 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 256 * 1024 {
-        return Err("recording manifest is too large".into());
+/// Record a mark. Without `--wait-name` this is a plain note. With it, prove
+/// the locator is unique on the recorded page, store a structured checkpoint
+/// row in recording order, and only return after the recorder has written it.
+fn mark(
+    out: &std::path::Path,
+    note: Option<&str>,
+    wait_name: Option<&str>,
+    wait_role: Option<&str>,
+    within_ms: Option<u64>,
+) -> recording::Result<Value> {
+    let Some(wait_name) = wait_name else {
+        recording::control(out, "mark", note)?;
+        return Ok(json!({"mark_requested":true,"out":out}));
+    };
+    validate_wait(wait_name, wait_role, note)?;
+    let within_ms = within_ms.unwrap_or(DEFAULT_WITHIN_MS);
+    let manifest = recording::read_manifest(out)?;
+    if manifest["kind"] != "BrowserRecording" || manifest["status"] != "recording" {
+        return Err("not an active browser recording".into());
     }
-    let manifest: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "unreadable recording manifest")?;
+    // Check the capability before connecting: an old recorder or a mixed
+    // recording gets a clean refusal and nothing is written.
+    if manifest["checkpoints"] != true {
+        return Err(Box::new(AutomationError::new(
+            "RECORDING.CHECKPOINT_UNSUPPORTED",
+            "this recording does not accept wait checkpoints; restart it with a current aad",
+        )));
+    }
+    let port = manifest["options"]["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .ok_or("recording manifest is missing its browser port")?;
+    let page = manifest["options"]["page"]
+        .as_str()
+        .ok_or("recording manifest is missing its page id")?;
+    let locator = Locator {
+        role: wait_role.map(str::to_string),
+        name: Some(wait_name.to_string()),
+        ..Default::default()
+    };
+    let mark_id = uuid::Uuid::new_v4().to_string();
+    let session = Session::new(
+        vec![Arc::new(BrowserBackend::new(port)) as Arc<dyn aad_control::Backend>],
+        Policy::default(),
+    );
+    let bound =
+        aad_control::recording::bind_checkpoint(&session, page, &locator, CHECKPOINT_BIND_TIMEOUT);
+    let mut checkpoint = json!({
+        "schema": 1,
+        "mark_id": mark_id,
+        "note": note,
+        "locator": {"name": wait_name},
+        "within_ms": within_ms,
+    });
+    if let Some(role) = wait_role {
+        checkpoint["locator"]["role"] = json!(role);
+    }
+    let failure = match &bound {
+        Ok(url) => {
+            checkpoint["state"] = json!("bound");
+            checkpoint["url"] = json!(url);
+            None
+        }
+        Err(err) => {
+            checkpoint["state"] = json!("unbound");
+            checkpoint["failure"] = json!({"code": err.code, "message": err.message});
+            Some(err.clone())
+        }
+    };
+    recording::checkpoint(out, &checkpoint)?;
+    let source_row = await_checkpoint(out, &mark_id)?;
+    match failure {
+        None => Ok(json!({
+            "checkpoint": "bound",
+            "mark_id": mark_id,
+            "source_row": source_row,
+            "out": out,
+            "url": checkpoint["url"],
+            "locator": checkpoint["locator"],
+            "within_ms": within_ms,
+        })),
+        Some(err) => {
+            let mut details = serde_json::Map::new();
+            details.insert("mark_id".into(), json!(mark_id));
+            details.insert("source_row".into(), json!(source_row));
+            details.insert(
+                "reason".into(),
+                json!({"code": err.code, "message": err.message}),
+            );
+            Err(Box::new(
+                AutomationError::new(
+                    "RECORDING.CHECKPOINT_UNBOUND",
+                    format!(
+                        "the checkpoint could not be bound to a unique element ({}: {}); correct the name or role and mark again before the next action",
+                        err.code, err.message
+                    ),
+                )
+                .with_details(details),
+            ))
+        }
+    }
+}
+
+/// Content rules for an explicit wait; clap already enforces presence, the
+/// role/within-ms dependency, and the 1..=30000 range.
+fn validate_wait(name: &str, role: Option<&str>, note: Option<&str>) -> recording::Result<()> {
+    if name.trim().is_empty() {
+        return Err("--wait-name must not be blank".into());
+    }
+    if name.len() > 1024 {
+        return Err("--wait-name exceeds 1024 bytes".into());
+    }
+    if name.contains("${{") {
+        return Err("--wait-name must not contain template markers".into());
+    }
+    if let Some(role) = role {
+        if role.trim().is_empty() {
+            return Err("--wait-role must not be blank".into());
+        }
+        if role.contains("${{") {
+            return Err("--wait-role must not contain template markers".into());
+        }
+    }
+    if note.is_some_and(|note| note.len() > 4096) {
+        return Err("note exceeds 4096 bytes".into());
+    }
+    Ok(())
+}
+
+/// Poll the recorder's live evidence stream until the checkpoint row with this
+/// mark id appears, then return its source row id.
+fn await_checkpoint(out: &std::path::Path, mark_id: &str) -> recording::Result<u64> {
+    let path = out.join("evidence/actions.jsonl");
+    let deadline = Instant::now() + CHECKPOINT_CONFIRM_TIMEOUT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                let Ok(row) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if row["kind"] == "checkpoint" && row["action"]["mark_id"] == mark_id {
+                    if let Some(id) = row["id"].as_u64() {
+                        return Ok(id);
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(Box::new(AutomationError::new(
+                "RECORDING.CHECKPOINT_UNCONFIRMED",
+                "the recorder did not record the checkpoint within 10 seconds; stop the recording and check it with `aad browser record steps`",
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
+    let manifest = recording::read_manifest(out)?;
     if manifest["kind"] != "BrowserRecording" || manifest["version"] != 1 {
         return Err("expected a browser recording manifest".into());
     }
@@ -267,6 +458,7 @@ fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
         _ => return Err("finish recording before exporting its summary".into()),
     };
     let count = |key: &str| manifest[key].as_u64().ok_or("missing recording count");
+    let steps = count("steps")?;
     let gaps = count("gaps")?;
     let filtered = manifest["filtered_requests"]
         .as_object()
@@ -274,10 +466,47 @@ fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
         .values()
         .try_fold(0u64, |sum, item| sum.checked_add(item.as_u64()?))
         .ok_or("invalid filtered request count")?;
-    Ok(
-        json!({"kind":"RecordingSummary","status":status,"steps":count("steps")?,"gaps":gaps,
-        "needs_review":status=="incomplete" || gaps!=0,"filtered_requests":filtered}),
-    )
+    let recorded = std::fs::read_to_string(out.join("steps.jsonl")).unwrap_or_default();
+    let integrity = recording::steps_integrity(&recorded, steps);
+    let mut summary = json!({"kind":"RecordingSummary","status":status,"steps":steps,"gaps":gaps,
+        "needs_review":status=="incomplete" || gaps!=0 || !integrity.consistent(),"filtered_requests":filtered});
+    if !integrity.consistent() {
+        summary["integrity"] = integrity.report();
+    }
+    Ok(summary)
+}
+
+/// Refuse to rebuild or save from a finished recording whose steps stream no
+/// longer matches the manifest, before the caller consumes that stream.
+fn verify_steps(out: &std::path::Path, contents: &str) -> recording::Result<()> {
+    let Some(expected) = finished_step_count(out)? else {
+        return Ok(());
+    };
+    let integrity = recording::steps_integrity(contents, expected);
+    if !integrity.consistent() {
+        return Err(recording::StepsInconsistent(integrity).into());
+    }
+    Ok(())
+}
+
+/// The step count of a finished `BrowserRecording` v1, or `None` when this is
+/// not one (no manifest, another format, or a recording still in progress).
+fn finished_step_count(out: &std::path::Path) -> recording::Result<Option<u64>> {
+    if !out.join("manifest.json").exists() {
+        return Ok(None);
+    }
+    let manifest = recording::read_manifest(out)?;
+    if manifest["kind"] != "BrowserRecording" || manifest["version"] != 1 {
+        return Ok(None);
+    }
+    if !matches!(manifest["status"].as_str(), Some("complete" | "incomplete")) {
+        return Ok(None);
+    }
+    Ok(Some(
+        manifest["steps"]
+            .as_u64()
+            .ok_or("missing recording count")?,
+    ))
 }
 
 fn source_root(browser: &str, explicit: &Option<PathBuf>) -> recording::Result<PathBuf> {
@@ -287,4 +516,32 @@ fn source_root(browser: &str, explicit: &Option<PathBuf>) -> recording::Result<P
         .ok_or_else(|| {
             "browser profile source not found; use --profile-source <user-data-dir>".into()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_content_rules_reject_blank_and_template_values() {
+        assert!(validate_wait("校验完成", Some("status"), None).is_ok());
+        assert!(validate_wait("  ", None, None).is_err());
+        assert!(validate_wait("${{x}}", None, None).is_err());
+        assert!(validate_wait("x", Some("  "), None).is_err());
+        assert!(validate_wait("x", Some("${{y}}"), None).is_err());
+        assert!(validate_wait(&"a".repeat(1025), None, None).is_err());
+        assert!(validate_wait("x", None, Some(&"n".repeat(4097))).is_err());
+    }
+
+    #[test]
+    fn a_recorded_checkpoint_is_recognised_by_its_mark_id() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("evidence")).unwrap();
+        std::fs::write(
+            temp.path().join("evidence/actions.jsonl"),
+            "{\"id\":4,\"kind\":\"checkpoint\",\"action\":{\"mark_id\":\"m1\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(await_checkpoint(temp.path(), "m1").unwrap(), 4);
+    }
 }

@@ -102,6 +102,63 @@ fn fixture(input: bool, delay: Duration) -> (Arc<Session>, Arc<Fake>) {
         backend,
     )
 }
+
+#[test]
+fn fixed_type_interval_is_opt_in_and_rejected_before_an_unsupported_provider_dispatches() {
+    let (session, backend) = fixture(true, Duration::ZERO);
+    let target = observed(&session);
+    let operation = serde_json::from_value(json!({
+        "method": "act", "target": target,
+        "action": {"type":"type_text", "text":"text", "input_timing":{"interval_ms":50}},
+    }))
+    .unwrap();
+    let response = call(&session, operation);
+    let error = response.error.unwrap();
+    assert_eq!(error["code"], "CONTROL.ACTION_UNSUPPORTED");
+    assert!(error["message"].as_str().unwrap().contains("Linux X11"));
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    assert!(!backend.entered.load(Ordering::SeqCst));
+}
+
+#[test]
+fn human_typing_rejects_unavailable_providers_and_invalid_correction() {
+    let (session, backend) = fixture(true, Duration::ZERO);
+    let target = observed(&session);
+    for (mode, text, timing, code, message) in [
+        (
+            "unicode",
+            "text",
+            json!({}),
+            "CONTROL.ACTION_UNSUPPORTED",
+            "human typing rhythm",
+        ),
+        (
+            "unicode",
+            "text",
+            json!({"typo_correction":true}),
+            "CONTROL.INVALID_REQUEST",
+            "mode=keys",
+        ),
+        (
+            "keys",
+            "文本",
+            json!({"typo_correction":true}),
+            "CONTROL.INVALID_REQUEST",
+            "ASCII text",
+        ),
+    ] {
+        let operation = serde_json::from_value(json!({
+            "method": "act", "target": target,
+            "action": {"type":"type_text", "text":text, "mode":mode, "input_timing":timing},
+        }))
+        .unwrap();
+        let error = call(&session, operation).error.unwrap();
+        assert_eq!(error["code"], code);
+        assert!(error["message"].as_str().unwrap().contains(message));
+    }
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn targets_are_session_bound_consumed_and_not_replayable() {
     let (a, backend) = fixture(true, Duration::ZERO);
@@ -223,6 +280,18 @@ fn timed_click_rejects_ineligible_requests_without_dispatching() {
     let (session, backend) = fixture(true, Duration::ZERO);
     let target = observed(&session);
     for (action, code) in [
+        (
+            json!({"type":"scroll","direction":"down","input_timing":{"seed":42,"speed":1.0}}),
+            "CONTROL.ACTION_UNSUPPORTED",
+        ),
+        (
+            json!({"type":"scroll","direction":"left","input_timing":{"speed":0.49}}),
+            "CONTROL.INVALID_REQUEST",
+        ),
+        (
+            json!({"type":"scroll","direction":"right","input_timing":{"speed":2.01}}),
+            "CONTROL.INVALID_REQUEST",
+        ),
         (
             json!({"type":"click","input_timing":{"seed":42,"speed":1.5}}),
             "CONTROL.ACTION_UNSUPPORTED",
@@ -1194,4 +1263,110 @@ fn eight_active_waits_are_cancelled_without_replay() {
         assert_eq!(response.commit_state, CommitState::NotCommitted);
     }
     assert_eq!(backend.acted.load(Ordering::SeqCst), 0);
+}
+
+/// A browser-shaped backend whose listing can degrade the way a page blocked
+/// by a JavaScript dialog does: only the main frame resource remains.
+struct GrantedBrowser {
+    degraded: std::sync::atomic::AtomicBool,
+    allowed: std::sync::Mutex<Option<Vec<String>>>,
+}
+impl Backend for GrantedBrowser {
+    fn name(&self) -> &str {
+        "browser"
+    }
+    fn capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn resources(&self, _: Duration) -> Result<Vec<BackendResource>> {
+        let listed = |id: &str, frame: &str, main: bool| BackendResource {
+            resource: Resource {
+                resource_id: id.into(),
+                provider: "browser".into(),
+                kind: "browser".into(),
+                name: id.into(),
+                capabilities: Vec::new(),
+                metadata: json!({"page_id":"P","frame_id":frame,"main_frame":main}),
+            },
+            selector: json!({"page_id":"P","frame_id":frame}),
+        };
+        let mut items = vec![listed("browser:page", "M", true)];
+        if !self.degraded.load(Ordering::SeqCst) {
+            items.push(listed("browser:frame", "F", false));
+        }
+        Ok(items)
+    }
+    fn observe(&self, _: &Value, _: usize, _: Duration) -> Result<Value> {
+        Ok(json!({"nodes": [], "truncated": false}))
+    }
+    fn act(&self, _: &Value, _: &Value, _: &Action, _: &Context) -> Result<Value> {
+        Ok(json!({}))
+    }
+    fn network(
+        &self,
+        _: &Value,
+        allowed_frames: Option<&std::collections::BTreeSet<String>>,
+        _: usize,
+        _: bool,
+        _: Duration,
+    ) -> Result<Value> {
+        *self.allowed.lock().unwrap() = allowed_frames.map(|set| set.iter().cloned().collect());
+        Ok(json!({"requests": [], "summary": {}}))
+    }
+}
+
+#[test]
+fn network_grants_survive_a_degraded_target_listing() {
+    let backend = Arc::new(GrantedBrowser {
+        degraded: std::sync::atomic::AtomicBool::new(false),
+        allowed: std::sync::Mutex::new(None),
+    });
+    let session = Session::new(
+        vec![backend.clone()],
+        Policy {
+            resources: Some(
+                ["browser:page".into(), "browser:frame".into()]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+    );
+    let listed = call(&session, Operation::Targets { provider: None });
+    assert_eq!(
+        listed.data.unwrap()["resources"].as_array().unwrap().len(),
+        2
+    );
+
+    // A dialog lists only the main frame; the operable set shrinks.
+    backend.degraded.store(true, Ordering::SeqCst);
+    let listed = call(&session, Operation::Targets { provider: None });
+    assert_eq!(
+        listed.data.unwrap()["resources"].as_array().unwrap().len(),
+        1
+    );
+
+    // The page's network read still scopes to every frame the allowlist resolved.
+    let response = call(
+        &session,
+        Operation::BrowserNetwork {
+            resource_id: "browser:page".into(),
+            limit: 50,
+        },
+    );
+    assert!(response.error.is_none(), "{response:?}");
+    assert_eq!(
+        *backend.allowed.lock().unwrap(),
+        Some(vec!["F".to_string(), "M".to_string()])
+    );
+
+    // The iframe resource itself is not operable while the dialog blocks.
+    let unknown = call(
+        &session,
+        Operation::BrowserNetwork {
+            resource_id: "browser:frame".into(),
+            limit: 50,
+        },
+    );
+    assert_eq!(unknown.error.unwrap()["code"], "CONTROL.TARGET_UNKNOWN");
 }

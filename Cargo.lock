@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "aad-browser"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-linux",
  "aad-macos",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "aad-cli"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-browser",
  "aad-control",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "aad-control"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-browser",
  "aad-core",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "aad-core"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "indexmap 2.14.1",
  "serde",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "aad-desktop"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-core",
  "aad-platform",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "aad-gui"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-control",
  "aad-core",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "aad-linux"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-core",
  "aad-platform",
@@ -148,6 +148,7 @@ dependencies = [
  "futures-core",
  "futures-lite",
  "image",
+ "jsonschema",
  "libc",
  "rustix",
  "serde_json",
@@ -160,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "aad-macos"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-core",
  "aad-platform",
@@ -187,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "aad-mcp"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-browser",
  "aad-control",
@@ -205,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "aad-ocr"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-core",
  "aad-plugin",
@@ -220,15 +221,16 @@ dependencies = [
 
 [[package]]
 name = "aad-platform"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
+ "serde",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
 name = "aad-plugin"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-core",
  "serde",
@@ -240,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "aad-probe"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-linux",
  "aad-macos",
@@ -253,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "aad-runtime"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-core",
  "aad-plugin",
@@ -271,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "aad-windows"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aad-core",
  "aad-desktop",

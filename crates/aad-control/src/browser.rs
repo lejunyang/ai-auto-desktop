@@ -203,8 +203,14 @@ struct Page {
     drag: Option<Value>,
     /// Out-of-process frames attached to this connection: CDP session id to frame id.
     children: BTreeMap<String, String>,
-    /// Children not yet asked to attach their own out-of-process frames.
     fresh: Vec<String>,
+    access: crate::browser_access::BrowserAccess,
+    /// Last verified access to current frames and granted frames with retained requests.
+    frame_access: BTreeMap<String, FrameAccess>,
+    /// Committed document identities and the parent document that embeds them.
+    frame_documents: BTreeMap<String, FrameDocument>,
+    /// Whether Network is enabled for a verified session (empty id for the page).
+    network_sessions: BTreeMap<String, bool>,
     /// Recent requests of the page, for browser_network.
     network: NetworkLog,
     history: std::sync::Arc<Mutex<DiagnosticHistory>>,
@@ -268,23 +274,89 @@ struct NetworkLog {
     seen: u64,
 }
 
+enum FrameAccess {
+    Granted,
+    Denied(Box<AutomationError>),
+    Detached,
+}
+
+struct FrameDocument {
+    loader: String,
+    /// The parent frame and its loader when this embedding was established.
+    parent: Option<(String, String)>,
+}
+
+/// The session's root is useful for document checks, but a session can
+/// multiplex several frames and so cannot establish resource ownership.
+fn request_or_session_frame(request: &Value) -> Option<&str> {
+    request["frame_id"]
+        .as_str()
+        .or_else(|| request["session_frame_id"].as_str())
+}
+
+fn browser_selector(page_id: &str, frame_id: &str) -> Value {
+    json!({"page_id": page_id, "frame_id": frame_id})
+}
+
 impl NetworkLog {
+    fn verified_source<'a>(&'a self, request: &'a Value) -> (Option<&'a str>, bool) {
+        let own_grant = request["document_granted"] == true;
+        if let Some(frame) = request["frame_id"].as_str() {
+            return (Some(frame), own_grant);
+        }
+        let Some(initiator) = request["initiator_request_id"].as_str() else {
+            return (None, own_grant);
+        };
+        // Resolve against the retained log after draining events, regardless
+        // of whether CDP delivered the request or its preflight first.
+        let mut frame = None;
+        let mut document_granted = own_grant;
+        for entry in self.entries.iter().filter(|entry| {
+            entry["session"] == request["session"] && entry["request_id"] == initiator
+        }) {
+            document_granted &= entry["document_granted"] == true;
+            if let Some(id) = entry["frame_id"].as_str() {
+                // Redirect hops can reuse the request id.
+                if frame.is_some_and(|known| known != id) {
+                    return (None, own_grant);
+                }
+                frame = Some(id);
+            }
+        }
+        (
+            frame,
+            if frame.is_some() {
+                document_granted
+            } else {
+                own_grant
+            },
+        )
+    }
+
     /// Fold one event in; false if it is not a network event.
-    fn apply(&mut self, event: &Value) -> bool {
+    fn apply(
+        &mut self,
+        session: &str,
+        child_frame: Option<&str>,
+        document_granted: bool,
+        event: &Value,
+    ) -> bool {
         let params = &event["params"];
         let id = params["requestId"].as_str().unwrap_or_default();
         fn find<'a>(
             entries: &'a mut std::collections::VecDeque<Value>,
+            session: &str,
             id: &str,
         ) -> Option<&'a mut Value> {
-            entries
-                .iter_mut()
-                .rev()
-                .find(|entry| entry["request_id"] == id && entry["state"] == "pending")
+            entries.iter_mut().rev().find(|entry| {
+                entry["session"] == session
+                    && entry["request_id"] == id
+                    && entry["state"] == "pending"
+            })
         }
         match event["method"].as_str() {
             Some(REQUEST_SENT) => {
-                if let Some(previous) = find(&mut self.entries, id) {
+                if let Some(previous) = find(&mut self.entries, session, id) {
                     // A redirect reuses the request id.
                     previous["status"] = params["redirectResponse"]["status"].clone();
                     previous["state"] = json!("redirected");
@@ -297,6 +369,11 @@ impl NetworkLog {
                 let url = params["request"]["url"].as_str().unwrap_or_default();
                 self.entries.push_back(json!({
                     "request_id": id,
+                    "session": session,
+                    "frame_id": params["frameId"].as_str().filter(|id| !id.is_empty()),
+                    "session_frame_id": child_frame,
+                    "initiator_request_id": params["initiator"]["requestId"].as_str().filter(|id| !id.is_empty()),
+                    "document_granted": document_granted,
                     "method": params["request"]["method"],
                     "url": aad_browser::recording::network::redact_url(url).chars().take(2048).collect::<String>(),
                     "resource_type": params["type"],
@@ -312,7 +389,7 @@ impl NetworkLog {
                 }));
             }
             Some(RESPONSE_RECEIVED) => {
-                if let Some(entry) = find(&mut self.entries, id) {
+                if let Some(entry) = find(&mut self.entries, session, id) {
                     let response = &params["response"];
                     entry["status"] = response["status"].clone();
                     entry["mime_type"] = response["mimeType"].clone();
@@ -324,7 +401,7 @@ impl NetworkLog {
                 }
             }
             Some(LOADING_FINISHED) | Some(LOADING_FAILED) => {
-                if let Some(entry) = find(&mut self.entries, id) {
+                if let Some(entry) = find(&mut self.entries, session, id) {
                     let failed = event["method"] == LOADING_FAILED;
                     entry["state"] = json!(if failed { "failed" } else { "finished" });
                     if let (Some(end), Some(start)) =
@@ -349,21 +426,125 @@ impl NetworkLog {
 static AUTO_ATTACH: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
     || json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
 );
+static NETWORK_BUFFERS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
+    || json!({"maxTotalBufferSize": 8_000_000, "maxResourceBufferSize": 1_000_000}),
+);
 
 impl Page {
-    /// Let newly attached out-of-process frames attach their own. Best effort:
-    /// a frame that went away meanwhile is dropped by its detach event.
+    fn verified_access(&self, frame_id: &str) -> Result<()> {
+        match self.frame_access.get(frame_id) {
+            Some(FrameAccess::Granted) => Ok(()),
+            Some(FrameAccess::Denied(denied)) => Err((**denied).clone()),
+            Some(FrameAccess::Detached) | None => {
+                Err(error("CONTROL.STALE_TARGET", "browser frame was detached"))
+            }
+        }
+    }
+
+    fn invalidate_frame_grants(&mut self, frame_id: &str) {
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (child, document) in &self.frame_documents {
+            if let Some((parent, _)) = &document.parent {
+                children.entry(parent).or_default().push(child);
+            }
+        }
+        let mut pending = vec![frame_id];
+        while let Some(id) = pending.pop() {
+            self.frame_access.remove(id);
+            pending.extend(children.remove(id).into_iter().flatten());
+        }
+    }
+
+    fn granted_parent(&self, document: &FrameDocument) -> bool {
+        document.parent.as_ref().is_none_or(|(parent, loader)| {
+            !loader.is_empty()
+                && self
+                    .frame_documents
+                    .get(parent)
+                    .is_some_and(|doc| doc.loader == *loader)
+                && matches!(self.frame_access.get(parent), Some(FrameAccess::Granted))
+        })
+    }
+
+    fn update_navigated_document(&mut self, id: &str, frame: &Value, url: &str) {
+        self.invalidate_frame_grants(id);
+        let Some(document) = self.frame_documents.get_mut(id) else {
+            return;
+        };
+        if let Some(parent) = frame["parentId"].as_str() {
+            if document
+                .parent
+                .as_ref()
+                .is_none_or(|(known, _)| known != parent)
+            {
+                self.frame_documents.remove(id);
+                return;
+            }
+        }
+        if let Some(loader) = frame["loaderId"].as_str() {
+            document.loader = loader.to_owned();
+        }
+        let document = &self.frame_documents[id];
+        if !document.loader.is_empty() && self.granted_parent(document) {
+            let access = match self.access.check_document(url) {
+                Ok(()) => FrameAccess::Granted,
+                Err(denied) => FrameAccess::Denied(Box::new(denied)),
+            };
+            self.frame_access.insert(id.to_owned(), access);
+        }
+    }
+
+    fn request_document_granted(&self, params: &Value, child_frame: Option<&str>) -> bool {
+        if params["documentURL"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .is_some_and(|url| self.access.check_document(url).is_err())
+        {
+            return false;
+        }
+        let Some(id) = params["frameId"].as_str().filter(|id| !id.is_empty()) else {
+            // Preflights can have no frameId. Their initiator is verified
+            // separately against the retained requests in this session.
+            return child_frame
+                .is_none_or(|id| matches!(self.frame_access.get(id), Some(FrameAccess::Granted)));
+        };
+        let Some(document) = self.frame_documents.get(id) else {
+            return false;
+        };
+        let loader = params["loaderId"].as_str().unwrap_or_default();
+        if loader.is_empty() || !self.granted_parent(document) {
+            return false;
+        }
+        if params["type"] == "Document" {
+            // The navigation request precedes commit. Authorize its actual
+            // destination under the already verified embedding document.
+            return params["request"]["url"]
+                .as_str()
+                .is_some_and(|url| self.access.check_document(url).is_ok());
+        }
+        loader == document.loader && matches!(self.frame_access.get(id), Some(FrameAccess::Granted))
+    }
+
+    /// Follow nested out-of-process frames.
+    /// A frame that went away meanwhile is dropped by its detach event.
     fn adopt(&mut self) {
-        for session in std::mem::take(&mut self.fresh) {
-            if self.children.contains_key(&session) {
+        self.sync_dialog();
+        while self.dialog.is_none() && !self.fresh.is_empty() {
+            for session in std::mem::take(&mut self.fresh) {
+                if !self.children.contains_key(&session) {
+                    continue;
+                }
+                let _ = self
+                    .client
+                    .session_command(Some(&session), "Page.enable", json!({}));
                 let _ = self.client.session_command(
                     Some(&session),
                     "Target.setAutoAttach",
                     AUTO_ATTACH.clone(),
                 );
             }
+            self.sync_dialog();
         }
-        self.sync_dialog();
     }
 
     /// Apply the dialog events received since the last look.
@@ -372,6 +553,10 @@ impl Page {
         // One request can produce multiple events; keep the units separate.
         self.network.dropped_events += batch.dropped;
         if batch.dropped > 0 {
+            // A lost navigation event can make a live grant stale.
+            self.frame_documents.clear();
+            self.frame_access
+                .retain(|_, access| !matches!(access, FrameAccess::Granted));
             self.history
                 .lock()
                 .unwrap()
@@ -394,13 +579,34 @@ impl Page {
                     .as_str()
                     .or_else(|| params["frame"]["url"].as_str())
                     .unwrap_or_default();
-                let mut details = json!({"url":url,"frame_id":params["frameId"].as_str().or_else(||params["frame"]["id"].as_str()),
+                let frame_id = params["frameId"]
+                    .as_str()
+                    .or_else(|| params["frame"]["id"].as_str());
+                // A same-document URL change keeps the existing embedding
+                // valid when the new URL is still granted.
+                if let Some(id) = frame_id.filter(|id| {
+                    event["method"] == "Page.frameNavigated"
+                        || !matches!(self.frame_access.get(*id), Some(FrameAccess::Granted))
+                        || self.access.check_document(url).is_err()
+                }) {
+                    self.update_navigated_document(id, &params["frame"], url);
+                }
+                let mut details = json!({"url":url,"frame_id":frame_id,
                     "method":event["method"]});
                 aad_browser::recording::network::redact(&mut details);
                 self.history.lock().unwrap().record("navigation", details);
             }
-            if event.get("sessionId").is_none() && self.network.apply(&event) {
-                continue;
+            let session = event["sessionId"].as_str().unwrap_or_default();
+            if self.network_sessions.get(session) == Some(&true) {
+                let child_frame = self.children.get(session).map(String::as_str);
+                let document_granted = event["method"] != REQUEST_SENT
+                    || self.request_document_granted(&event["params"], child_frame);
+                if self
+                    .network
+                    .apply(session, child_frame, document_granted, &event)
+                {
+                    continue;
+                }
             }
             match event["method"].as_str() {
                 Some(DIALOG_OPENING) => {
@@ -419,6 +625,28 @@ impl Page {
                     }));
                 }
                 Some(DIALOG_CLOSED) => self.dialog = None,
+                Some("Page.frameAttached") => {
+                    let params = &event["params"];
+                    if let (Some(id), Some(parent)) =
+                        (params["frameId"].as_str(), params["parentFrameId"].as_str())
+                    {
+                        let loader = self
+                            .frame_documents
+                            .get(parent)
+                            .map_or_else(String::new, |doc| doc.loader.clone());
+                        self.frame_documents
+                            .entry(id.to_owned())
+                            .or_insert_with(|| FrameDocument {
+                                loader: String::new(),
+                                parent: Some((parent.to_owned(), loader)),
+                            });
+                    }
+                }
+                Some("Page.frameDetached") if event["params"]["reason"] == "swap" => {
+                    if let Some(id) = event["params"]["frameId"].as_str() {
+                        self.invalidate_frame_grants(id);
+                    }
+                }
                 Some(DRAG_INTERCEPTED) => self.drag = Some(event["params"]["data"].clone()),
                 Some(ATTACHED) if event["params"]["targetInfo"]["type"] == "iframe" => {
                     let params = &event["params"];
@@ -435,6 +663,7 @@ impl Page {
                 Some(DETACHED) => {
                     if let Some(session) = event["params"]["sessionId"].as_str() {
                         self.children.remove(session);
+                        self.network_sessions.remove(session);
                     }
                 }
                 _ => {}
@@ -708,6 +937,8 @@ impl BrowserBackend {
                 &[
                     "Page.frameNavigated",
                     "Page.navigatedWithinDocument",
+                    "Page.frameAttached",
+                    "Page.frameDetached",
                     DIALOG_OPENING,
                     DIALOG_CLOSED,
                     DRAG_INTERCEPTED,
@@ -744,13 +975,6 @@ impl BrowserBackend {
             // Cross-origin frames run in their own renderer: follow them as
             // flattened child sessions on this connection.
             command(&mut client, "Target.setAutoAttach", AUTO_ATTACH.clone())?;
-            // Requests from now on, for browser_network. Bodies stay in the
-            // browser's own bounded buffer until asked for.
-            command(
-                &mut client,
-                "Network.enable",
-                json!({"maxTotalBufferSize": 8_000_000, "maxResourceBufferSize": 1_000_000}),
-            )?;
             let history = {
                 let mut histories = self.histories.lock().unwrap();
                 if histories.len() >= 64 && !histories.contains_key(&target.id) {
@@ -784,6 +1008,10 @@ impl BrowserBackend {
                     drag: None,
                     children: BTreeMap::new(),
                     fresh: Vec::new(),
+                    access: self.access.clone(),
+                    frame_access: BTreeMap::new(),
+                    frame_documents: BTreeMap::new(),
+                    network_sessions: BTreeMap::new(),
                     network: NetworkLog::default(),
                     history,
                 },
@@ -791,7 +1019,6 @@ impl BrowserBackend {
         }
         let page = pages.get_mut(&target.id).unwrap();
         page.client.set_deadline(deadline);
-        page.sync_dialog();
         page.adopt();
         Ok(page)
     }
@@ -802,6 +1029,15 @@ impl BrowserBackend {
         page_id: &str,
         timeout: Duration,
         f: impl FnOnce(&mut Page) -> Result<T>,
+    ) -> Result<T> {
+        self.with_page_frames(page_id, timeout, |page, _| f(page))
+    }
+
+    fn with_page_frames<T>(
+        &self,
+        page_id: &str,
+        timeout: Duration,
+        f: impl FnOnce(&mut Page, Option<&[(String, FrameEntry)]>) -> Result<T>,
     ) -> Result<T> {
         let deadline = Instant::now() + timeout;
         if self.closed.load(Ordering::SeqCst) {
@@ -824,20 +1060,17 @@ impl BrowserBackend {
         }
         pages.retain(|id, _| targets.iter().any(|target| target.id == *id));
         let page = self.page(&mut pages, target, deadline)?;
-        if let Some(dialog) = &page.dialog {
-            self.access
-                .check_document(dialog["url"].as_str().unwrap_or_default())?;
-        } else {
-            let frames = self.access_frames(page)?;
-            let (id, _) = frames
-                .iter()
-                .find(|(_, entry)| entry.main())
-                .ok_or_else(|| {
-                    error("CONTROL.STALE_TARGET", "browser main frame is unavailable")
-                })?;
-            self.check_frame_access(&frames, id)?;
-        }
-        let result = f(page);
+        let result = (|| {
+            if let Some(dialog) = &page.dialog {
+                self.access
+                    .check_document(dialog["url"].as_str().unwrap_or_default())?;
+                f(page, None)
+            } else {
+                let frames = self.verify_ready_frames(page)?;
+                page.verified_access(page.main_frame.as_deref().unwrap())?;
+                f(page, Some(&frames))
+            }
+        })();
         if self.closed.load(Ordering::SeqCst) {
             self.clear_context(&mut pages, Instant::now() + Duration::from_millis(100));
         }
@@ -859,32 +1092,28 @@ impl BrowserBackend {
     /// The current frame and every embedding document must be in the server
     /// grant. Re-read the frame tree rather than trusting a retained URL.
     fn locate(&self, page: &mut Page, frame_id: &str) -> Result<FrameEntry> {
-        let frames = self.access_frames(page)?;
-        let entry = frames
-            .iter()
+        let frames = self.verify_ready_frames(page)?;
+        page.verified_access(frame_id)?;
+        frames
+            .into_iter()
             .find(|(id, _)| id == frame_id)
-            .map(|(_, entry)| entry.clone())
-            .ok_or_else(|| error("CONTROL.STALE_TARGET", "browser frame was detached"))?;
-        self.check_frame_access(&frames, frame_id)?;
-        Ok(entry)
+            .map(|(_, entry)| entry)
+            .ok_or_else(|| error("CONTROL.STALE_TARGET", "browser frame was detached"))
     }
 
-    fn access_frames(&self, page: &mut Page) -> Result<Vec<(String, FrameEntry)>> {
+    /// Operations that need a live document wait for the renderer to commit.
+    fn verify_ready_frames(&self, page: &mut Page) -> Result<Vec<(String, FrameEntry)>> {
         // A freshly opened tab can take well over 200ms to publish its first
         // main-frame URL on a cold browser; never outlast the request itself.
         let mut until = Instant::now() + Duration::from_secs(2);
         if let Some(deadline) = page.client.deadline() {
             until = until.min(deadline);
         }
-        loop {
+        let (frames, main) = loop {
             let frames = frame_map(page)?;
-            if frames.iter().any(|(_, entry)| {
-                entry.main()
-                    && entry.frame["url"]
-                        .as_str()
-                        .is_some_and(|url| !url.is_empty())
-            }) {
-                return Ok(frames);
+            if let Some(main) = ready_main_frame(&frames) {
+                let main = main.to_owned();
+                break (frames, main);
             }
             if Instant::now() >= until {
                 // Waits poll through this; actions still stop and re-observe.
@@ -897,7 +1126,62 @@ impl BrowserBackend {
             // The CDP client's original request deadline still bounds each
             // refresh. Never substitute the previously granted URL.
             std::thread::sleep(Duration::from_millis(5));
+        };
+
+        self.refresh_frame_access(page, &frames, &main);
+        self.collect_network(page, &frames, &main);
+        Ok(frames)
+    }
+
+    fn refresh_frame_access(&self, page: &mut Page, frames: &[(String, FrameEntry)], main: &str) {
+        let retained: BTreeSet<_> = page
+            .network
+            .entries
+            .iter()
+            .filter_map(request_or_session_frame)
+            .collect();
+        page.frame_access.retain(|id, access| {
+            if !matches!(access, FrameAccess::Denied(_)) && retained.contains(id.as_str()) {
+                *access = FrameAccess::Detached;
+                true
+            } else {
+                false
+            }
+        });
+        for (id, _) in frames {
+            let access = match self.check_frame_access(frames, id) {
+                Ok(()) => FrameAccess::Granted,
+                Err(denied) => FrameAccess::Denied(Box::new(denied)),
+            };
+            page.frame_access.insert(id.clone(), access);
         }
+        let loaders: BTreeMap<_, _> = frames
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    id.as_str(),
+                    entry.frame["loaderId"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        page.frame_documents = frames
+            .iter()
+            .filter(|(_, entry)| entry.main() || entry.parent.is_some())
+            .map(|(id, entry)| {
+                let parent = entry.parent.as_ref().map(|parent| {
+                    let loader = loaders.get(parent.as_str()).copied().unwrap_or_default();
+                    (parent.clone(), loader.to_owned())
+                });
+                (
+                    id.clone(),
+                    FrameDocument {
+                        loader: loaders[id.as_str()].to_owned(),
+                        parent,
+                    },
+                )
+            })
+            .collect();
+        page.main_frame = Some(main.to_owned());
     }
 
     fn check_frame_access(&self, frames: &[(String, FrameEntry)], frame_id: &str) -> Result<()> {
@@ -939,6 +1223,58 @@ impl BrowserBackend {
                         "browser frame has no verified main document",
                     ))
                 }
+            }
+        }
+    }
+
+    fn collect_network(&self, page: &mut Page, frames: &[(String, FrameEntry)], main: &str) {
+        // An attaching OOPIF can announce an empty target URL. Use the
+        // renderer's current frame tree and verify every embedding document.
+        let sessions = page
+            .children
+            .iter()
+            .map(|(session, frame)| (session.as_str(), frame.as_str()));
+        for (session, frame) in std::iter::once(("", main)).chain(sessions) {
+            let session_id = (!session.is_empty()).then_some(session);
+            if !frames.iter().any(|(id, entry)| {
+                id == frame
+                    && entry.session.as_deref() == session_id
+                    && entry.frame["url"]
+                        .as_str()
+                        .is_some_and(|url| !url.is_empty())
+            }) {
+                continue;
+            }
+            let granted = matches!(page.frame_access.get(frame), Some(FrameAccess::Granted));
+            let previous = page.network_sessions.get(session).copied();
+            if previous == Some(granted) {
+                continue;
+            }
+            if granted {
+                match run(
+                    &mut page.client,
+                    session_id,
+                    "Network.enable",
+                    NETWORK_BUFFERS.clone(),
+                ) {
+                    Ok(_) => {
+                        page.network_sessions.insert(session.to_owned(), true);
+                    }
+                    Err(error) if session_id.is_none() => {
+                        page.history.lock().unwrap().record("frame_not_collected",
+                            json!({"frame_id":frame,"reason":"Network.enable failed","code":error.code}));
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                page.network_sessions.insert(session.to_owned(), false);
+                if previous == Some(true) {
+                    let _ = page
+                        .client
+                        .session_command(session_id, "Network.disable", json!({}));
+                }
+                page.history.lock().unwrap().record("frame_not_collected",
+                    json!({"frame_id":frame,"reason":"frame document or ancestor is outside the grant"}));
             }
         }
     }
@@ -1397,6 +1733,18 @@ impl FrameEntry {
     fn main(&self) -> bool {
         self.session.is_none() && self.parent.is_none()
     }
+}
+
+fn ready_main_frame(frames: &[(String, FrameEntry)]) -> Option<&str> {
+    frames
+        .iter()
+        .find(|(_, entry)| {
+            entry.main()
+                && entry.frame["url"]
+                    .as_str()
+                    .is_some_and(|url| !url.is_empty())
+        })
+        .map(|(id, _)| id.as_str())
 }
 
 fn tree_entries(tree: &Value, session: Option<&str>, out: &mut Vec<(String, FrameEntry)>) {
@@ -2164,11 +2512,12 @@ impl Backend for BrowserBackend {
     fn network(
         &self,
         selector: &Value,
+        allowed_frames: Option<&BTreeSet<String>>,
         limit: usize,
         bodies: bool,
         timeout: Duration,
     ) -> Result<Value> {
-        self.read_network(selector, limit, bodies, timeout)
+        self.read_network(selector, allowed_frames, limit, bodies, timeout)
     }
     fn reads(&self) -> Vec<String> {
         let mut reads = vec!["capture".into(), "read_canvas_objects".into()];
@@ -2229,7 +2578,7 @@ impl Backend for BrowserBackend {
         for target in targets.iter().take(64) {
             let opener = openers.get(&target.id);
             if let Err(denied) = self.access.check_document(&target.url) {
-                let selector = json!({"page_id":target.id,"frame_id":target.id});
+                let selector = browser_selector(&target.id, &target.id);
                 resources.push(BackendResource {
                     resource: Resource {
                         resource_id: resource_id(PROVIDER, &selector),
@@ -2249,7 +2598,7 @@ impl Backend for BrowserBackend {
                 Ok(page) => page,
                 Err(e) if e.code == "BROWSER.PAGE_UNRESPONSIVE" => {
                     // Listed, so a person can be told, but nothing is offered on it.
-                    let selector = json!({"page_id": target.id, "frame_id": target.id});
+                    let selector = browser_selector(&target.id, &target.id);
                     resources.push(BackendResource {
                         resource: Resource {
                             resource_id: resource_id(PROVIDER, &selector),
@@ -2277,7 +2626,7 @@ impl Backend for BrowserBackend {
                 // The renderer is blocked: list the page by its last known
                 // main frame without asking it for its frames.
                 let frame_id = page.main_frame.clone().unwrap_or_else(|| target.id.clone());
-                let selector = json!({"page_id": target.id, "frame_id": frame_id});
+                let selector = browser_selector(&target.id, &frame_id);
                 resources.push(BackendResource {
                     resource: Resource {
                         resource_id: resource_id(PROVIDER, &selector),
@@ -2301,30 +2650,40 @@ impl Backend for BrowserBackend {
                 }
                 Err(e) => return Err(e),
             };
-            let root = map
-                .iter()
-                .find(|(_, entry)| entry.main())
-                .map(|(id, _)| id.clone())
-                .ok_or_else(|| error("BROWSER.BAD_RESULT", "missing main frame"))?;
-            page.main_frame = Some(root.clone());
-            let denied: BTreeMap<String, AutomationError> = map
-                .iter()
-                .filter_map(|(id, _)| {
-                    self.check_frame_access(&map, id)
-                        .err()
-                        .map(|error| (id.clone(), error))
-                })
-                .collect();
+            let Some(main) = ready_main_frame(&map) else {
+                let frame_id = map
+                    .iter()
+                    .find(|(_, entry)| entry.main())
+                    .map_or(target.id.as_str(), |(id, _)| id.as_str());
+                let selector = browser_selector(&target.id, frame_id);
+                resources.push(BackendResource {
+                    resource: Resource {
+                        resource_id: resource_id(PROVIDER, &selector),
+                        provider: PROVIDER.into(),
+                        kind: "browser".into(),
+                        name: target.title.clone(),
+                        capabilities: Vec::new(),
+                        metadata: json!({"page_id": target.id, "frame_id": frame_id, "url": "",
+                            "main_frame": true, "document_ready": false,
+                            "opener_page_id": opener.map(|pair| &pair.0)}),
+                    },
+                    selector,
+                });
+                continue;
+            };
+            self.refresh_frame_access(page, &map, main);
+            self.collect_network(page, &map, main);
             for (id, entry) in map.into_iter().take(64) {
-                let selector = json!({"page_id": target.id, "frame_id": id});
-                let main = id == root;
+                let selector = browser_selector(&target.id, &id);
+                let main = entry.main();
                 let mut capabilities = self.capabilities();
                 // Navigation and tabs address the page, not a frame.
                 if !main {
                     capabilities.retain(|s| !main_frame_only(s));
                 }
-                let access_error = denied
-                    .get(&id)
+                let access_error = page
+                    .verified_access(&id)
+                    .err()
                     .map(|error| json!({"code":error.code,"message":error.message}));
                 if access_error.is_some() {
                     capabilities.clear();
@@ -2720,7 +3079,7 @@ impl BrowserBackend {
             // Trusted pointer input is addressed to the page; the owner
             // elements of enclosing frames are brought into view first.
             let route=if trusted {Route::to(state,frame_id,&context)?} else {Route::default()};
-            if let Action::Drag {to,fraction,to_fraction,button,modifiers,hold_ms,path}=action {
+            if let Action::Drag {to,fraction,to_fraction,button,modifiers,hold_ms,path,input_timing:_}=action {
                 if !path.is_empty() && node["tag"]!="canvas" && node["surface"]!="closed_shadow" {return Err(error("CONTROL.ACTION_UNSUPPORTED","browser drag paths require an observed canvas or closed-shadow surface"));}
                 let observed=|node_id:&str,fraction:&Option<crate::Fraction>,action:Value|{let mut args=json!({"document_token":snapshot["document_token"],"observation":snapshot["snapshot_id"],"node_id":node_id,"action":action,"frame_id":frame_id,"loader_id":meta["loader_id"]});if let Some(f)=fraction{args["fraction"]=json!({"fx":f.fx,"fy":f.fy});}args};
                 let from=observed(node["node_id"].as_str().unwrap_or_default(),fraction,json!("drag"));
@@ -3014,25 +3373,68 @@ impl BrowserBackend {
         })
     }
 
-    /// The page's most recent requests since this session attached to it,
+    /// The selected page or frame's recent requests since collection started,
     /// newest last. With `bodies`, finished text responses carry up to 4096
     /// characters of their body, sensitive JSON fields redacted.
     pub fn read_network(
         &self,
         selector: &Value,
+        allowed_frames: Option<&BTreeSet<String>>,
         limit: usize,
         bodies: bool,
         timeout: Duration,
     ) -> Result<Value> {
         let page_id = selector["page_id"].as_str().unwrap_or_default();
-        self.with_page_state(page_id, timeout, |page| {
+        let frame_id = selector["frame_id"].as_str().unwrap_or_default();
+        self.with_page_frames(page_id, timeout, |page, frames| {
             page.sync_dialog();
+            let main = page.main_frame.as_deref().unwrap_or(page_id);
+            let page_selected = frame_id == page_id || frame_id == main;
+            let frame_access_checked = frames.is_some() && page.dialog.is_none();
+            let frame_scope = (!page_selected && frame_access_checked).then_some(frame_id);
+            let frame_scope_unavailable = (!page_selected && frame_scope.is_none())
+                .then_some("a JavaScript dialog blocks frame verification");
+            // A refused selector does not make the page connection or its log stale.
+            if let Some(frame) = frame_scope {
+                if let Err(denied) = page.verified_access(frame) {
+                    return Ok(Err(denied));
+                }
+            }
             let log = &page.network;
-            let skip = log.entries.len().saturating_sub(limit);
-            let mut requests: Vec<Value> = log.entries.iter().skip(skip).cloned().collect();
+            let mut withheld_by_grant = 0;
+            let visible: Vec<_> = log.entries.iter().filter_map(|request| {
+                let source = request["frame_id"].as_str();
+                if frame_scope.is_some() && frame_scope != source {
+                    return None;
+                }
+                let (verified, document_granted) = log.verified_source(request);
+                let resource_granted = allowed_frames
+                    .is_none_or(|allowed| verified.is_some_and(|id| allowed.contains(id)));
+                let document_frame = verified.or_else(|| request_or_session_frame(request));
+                let access = document_frame.and_then(|id| page.frame_access.get(id));
+                let detached = matches!(access, Some(FrameAccess::Detached));
+                let withheld = document_frame.is_some()
+                    && !matches!(access, Some(FrameAccess::Granted | FrameAccess::Detached));
+                if withheld || !resource_granted || !document_granted {
+                    withheld_by_grant += 1;
+                    return None;
+                }
+                let label = match (source, access) {
+                    (Some(_), Some(FrameAccess::Granted)) => "live",
+                    (Some(_), Some(FrameAccess::Detached)) => "detached",
+                    _ => "unknown",
+                };
+                Some((request, label, detached))
+            }).collect();
+            let skip = visible.len().saturating_sub(limit);
             let (dropped, seen, held) = (log.dropped, log.seen, log.entries.len());
+            let mut selected: Vec<_> = visible.into_iter().skip(skip).map(|(entry, label, detached)| {
+                let mut request = entry.clone();
+                request["frame_state"] = json!(label);
+                (request, detached)
+            }).collect();
             if bodies && page.dialog.is_none() {
-                for request in requests.iter_mut().filter(|r| {
+                for (request, detached) in selected.iter_mut().filter(|(r, _)| {
                     r["state"] == "finished"
                         && self.access.check_document(r["url"].as_str().unwrap_or_default()).is_ok()
                         && r["mime_type"].as_str().is_some_and(|mime| {
@@ -3042,8 +3444,20 @@ impl BrowserBackend {
                                 || mime.contains("javascript")
                         })
                 }) {
-                    let body = command(
+                    let session = request["session"].as_str().filter(|id| !id.is_empty());
+                    if session.is_some_and(|id| !page.children.contains_key(id)) {
+                        let reason = if *detached {
+                            "frame detached"
+                        } else {
+                            "request session ended"
+                        };
+                        request["body"] = Value::Null;
+                        request["body_unavailable"] = json!(reason);
+                        continue;
+                    }
+                    let body = run(
                         &mut page.client,
+                        session,
                         "Network.getResponseBody",
                         json!({"requestId": request["request_id"]}),
                     );
@@ -3064,29 +3478,47 @@ impl BrowserBackend {
                             json!({"text": shown, "characters": total, "truncated": total > MAX_BODY})
                         }
                         // Evicted from the browser's buffer, or binary.
-                        _ => Value::Null,
+                        _ => {
+                            request["body_unavailable"] = json!("evicted_or_binary");
+                            Value::Null
+                        }
                     };
                 }
             }
+            let mut requests: Vec<_> = selected.into_iter().map(|(request, _)| request).collect();
             for request in &mut requests {
                 if let Some(object) = request.as_object_mut() {
                     object.remove("started");
+                    object.remove("session");
+                    object.remove("session_frame_id");
+                    object.remove("initiator_request_id");
+                    object.remove("document_granted");
                 }
             }
             // Summarize only the returned window; never infer authentication
             // failure from a URL containing "login" or from a redirect alone.
-            if let Some(gate)=self.current_gate()?{
-                for blocked in gate.records(page_id,0){
-                    if let Some(entry)=requests.iter_mut().rev().find(|r|r["request_id"]==blocked["request_id"] && r["state"]=="failed"){
-                        entry["request_gate"]=blocked;
+            if let Some(gate) = self.current_gate()? {
+                // Gate records come from a separate CDP connection and have
+                // no session identity that can be compared with this log.
+                for mut blocked in gate.records(page_id, 0) {
+                    if let Some(entry) = requests.iter_mut().rev().find(|request| {
+                        request["request_id"] == blocked["request_id"] && request["state"] == "failed"
+                    }) {
+                        blocked["match"] = json!("page_and_request_id");
+                        entry["request_gate"] = blocked;
                     }
                 }
             }
             let summary = network_summary(&requests);
-            Ok(json!({
+            Ok(Ok(json!({
                 "requests": requests,
                 "summary": summary,
                 "page_id": page_id,
+                "scope": if frame_scope.is_some() { "frame" } else { "page" },
+                "frame_id": frame_scope,
+                "frame_access_checked": frame_access_checked,
+                "frame_scope_unavailable": frame_scope_unavailable,
+                "withheld_by_grant": withheld_by_grant,
                 "omitted_by_limit": skip,
                 "held": held,
                 "seen": seen,
@@ -3095,16 +3527,26 @@ impl BrowserBackend {
                 "evicted_requests": dropped,
                 "dropped_events": page.network.dropped_events,
                 "event_collection_gap": page.network.dropped_events > 0,
+                "counts_unit": {
+                    "held": "page", "seen": "page", "evicted_requests": "page",
+                    "dropped_events": "page", "omitted_by_limit": "scope",
+                },
+                "collection": {
+                    "page": "the page session's Network.enable in the current connection generation",
+                    "frames": "in-process frames use their parent session; each out-of-process frame starts at its own Network.enable after attachment",
+                },
                 "since": "current connection generation; earlier connection gaps are in timeline",
                 "timeline":page.history.lock().unwrap().snapshot(page_id),
-            }))
-        })
+            })))
+        })?
     }
 }
 
 fn network_summary(requests: &[Value]) -> Value {
+    let scope = "returned requests only";
     json!({
-        "scope": "returned requests only",
+        "scope": scope,
+        "counts_over": scope,
         "document_requests": requests.iter().filter(|r| r["resource_type"] == "Document").count(),
         "redirects": requests.iter().filter(|r| r["state"] == "redirected").count(),
         "http_401": requests.iter().filter(|r| r["status"].as_f64() == Some(401.0)).count(),
@@ -3130,6 +3572,8 @@ mod diagnostic_summary_tests {
             json!({"status": 401.5}),
             json!({"status": "403"}),
         ]);
+        assert_eq!(result["scope"], "returned requests only");
+        assert_eq!(result["counts_over"], result["scope"]);
         assert_eq!(result["http_401"], 2);
         assert_eq!(result["http_403"], 2);
     }
@@ -4581,7 +5025,7 @@ fn keyboard(
     hold_preflight(action_context, hold_ms)?;
     let strokes = match action {
         Action::Key { keys, .. } => Keystrokes::Presses(vec![key_chord(keys)?]),
-        Action::TypeText { text, mode } => keystrokes(text, *mode)?,
+        Action::TypeText { text, mode, .. } => keystrokes(text, *mode)?,
         _ => unreachable!("only keyboard actions reach here"),
     };
     context.check_input(client)?;
@@ -5295,12 +5739,23 @@ mod tests {
             json!({"method": REQUEST_SENT, "params": {"requestId": id, "type": "Fetch",
                 "timestamp": at, "wallTime": 1.0, "request": {"method": "GET", "url": url}}})
         };
-        assert!(log.apply(&sent("1", "http://a.test/api?token=s3cret&page=2", 1.0)));
         assert!(log.apply(
+            "",
+            None,
+            true,
+            &sent("1", "http://a.test/api?token=s3cret&page=2", 1.0)
+        ));
+        assert!(log.apply(
+            "",
+            None,
+            true,
             &json!({"method": RESPONSE_RECEIVED, "params": {"requestId": "1",
             "response": {"status": 200, "mimeType": "application/json", "fromDiskCache": true}}})
         ));
         assert!(log.apply(
+            "",
+            None,
+            true,
             &json!({"method": LOADING_FINISHED, "params": {"requestId": "1",
             "timestamp": 1.25, "encodedDataLength": 42}})
         ));
@@ -5312,11 +5767,14 @@ mod tests {
         let url = first["url"].as_str().unwrap();
         assert!(!url.contains("s3cret") && url.contains("page=2"), "{url}");
         // A redirect reuses the id: the first hop is closed, a new entry opens.
-        log.apply(&sent("2", "http://a.test/old", 2.0));
+        log.apply("", None, true, &sent("2", "http://a.test/old", 2.0));
         let mut hop = sent("2", "http://a.test/new", 2.1);
         hop["params"]["redirectResponse"] = json!({"status": 301});
-        log.apply(&hop);
+        log.apply("", None, true, &hop);
         log.apply(
+            "",
+            None,
+            true,
             &json!({"method": LOADING_FAILED, "params": {"requestId": "2",
             "timestamp": 2.2, "errorText": "net::ERR_ABORTED", "canceled": true}}),
         );
@@ -5324,9 +5782,19 @@ mod tests {
         assert_eq!(log.entries[1]["status"], 301);
         assert_eq!(log.entries[2]["state"], "failed");
         assert_eq!(log.entries[2]["error"], "net::ERR_ABORTED");
-        assert!(!log.apply(&json!({"method": DIALOG_OPENING, "params": {}})));
+        assert!(!log.apply(
+            "",
+            None,
+            true,
+            &json!({"method": DIALOG_OPENING, "params": {}})
+        ));
         for n in 0..MAX_REQUESTS {
-            log.apply(&sent(&format!("x{n}"), "http://a.test/", 3.0));
+            log.apply(
+                "",
+                None,
+                true,
+                &sent(&format!("x{n}"), "http://a.test/", 3.0),
+            );
         }
         assert_eq!(log.entries.len(), MAX_REQUESTS);
         assert_eq!(log.dropped, 3);
@@ -5338,6 +5806,84 @@ mod tests {
         assert_eq!(log.dropped_events, 7);
         assert_eq!(log.dropped, 3);
         assert_eq!(log.seen, MAX_REQUESTS as u64 + 3);
+    }
+
+    #[test]
+    fn network_events_keep_request_ids_and_frame_sources_separate_by_session() {
+        let mut log = NetworkLog::default();
+        let sent = |frame: Value| {
+            json!({"method": REQUEST_SENT, "params": {"requestId": "shared",
+                "frameId": frame, "timestamp": 1.0,
+                "request": {"method": "GET", "url": "http://a.test/api"}}})
+        };
+        log.apply("", None, true, &sent(json!("main")));
+        log.apply("child", Some("oopif"), true, &sent(json!("nested")));
+        log.apply("other", Some("other-frame"), true, &sent(Value::Null));
+        log.apply(
+            "child",
+            Some("oopif"),
+            true,
+            &json!({"method": RESPONSE_RECEIVED, "params": {"requestId": "shared",
+                "response": {"status": 200}}}),
+        );
+        log.apply(
+            "",
+            None,
+            true,
+            &json!({"method": LOADING_FAILED, "params": {"requestId": "shared",
+                "timestamp": 1.1}}),
+        );
+        log.apply(
+            "child",
+            Some("oopif"),
+            true,
+            &json!({"method": LOADING_FINISHED, "params": {"requestId": "shared",
+                "timestamp": 1.5}}),
+        );
+        log.apply("", None, true, &sent(Value::Null));
+
+        assert_eq!(log.entries[0]["frame_id"], "main");
+        assert_eq!(log.entries[0]["state"], "failed");
+        assert!(log.entries[0]["status"].is_null());
+        assert_eq!(log.entries[1]["frame_id"], "nested");
+        assert_eq!(log.entries[1]["state"], "finished");
+        assert_eq!(log.entries[1]["status"], 200);
+        assert_eq!(log.entries[1]["duration_ms"], 500.0);
+        assert!(log.entries[2]["frame_id"].is_null());
+        assert_eq!(
+            request_or_session_frame(&log.entries[2]),
+            Some("other-frame")
+        );
+        assert_eq!(log.verified_source(&log.entries[2]), (None, true));
+        assert_eq!(log.entries[2]["state"], "pending");
+        assert!(log.entries[3]["frame_id"].is_null());
+    }
+
+    #[test]
+    fn network_sources_follow_only_verified_initiators_in_the_same_session() {
+        let mut log = NetworkLog::default();
+        let sent = |id: &str, frame: Option<&str>, initiator: Option<&str>| {
+            json!({"method": REQUEST_SENT, "params": {"requestId": id, "frameId": frame,
+                "initiator": {"requestId": initiator},
+                "request": {"method": "GET", "url": "http://a.test/api"}}})
+        };
+        let preflight = sent("preflight", None, Some("fetch"));
+        let fetch = sent("fetch", Some("inner"), None);
+        log.apply("child", Some("outer"), true, &preflight);
+        log.apply("other-session", Some("other"), true, &fetch);
+        assert_eq!(log.verified_source(&log.entries[0]), (None, true));
+
+        log.apply("child", Some("outer"), true, &fetch);
+        assert_eq!(log.verified_source(&log.entries[0]), (Some("inner"), true));
+        log.apply("child", Some("outer"), false, &fetch);
+        assert_eq!(log.verified_source(&log.entries[0]), (Some("inner"), false));
+        log.apply(
+            "child",
+            Some("outer"),
+            true,
+            &sent("fetch", Some("outer"), None),
+        );
+        assert_eq!(log.verified_source(&log.entries[0]), (None, true));
     }
 
     #[test]

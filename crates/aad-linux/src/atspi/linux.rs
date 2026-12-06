@@ -1,7 +1,7 @@
 use super::{
     driver_error, remaining, AtspiBackend, AutomationError, BackendNode, BackendSnapshot, Bounds,
-    Gesture, Map, NativeRef, QtX11Window, Value, WindowAnchor, X11WindowBinding, MAX_FIELD_CHARS,
-    MAX_NODES,
+    CapturePurpose, Gesture, Map, NativeRef, QtX11Window, Value, WindowAnchor, X11WindowBinding,
+    MAX_FIELD_CHARS, MAX_NODES,
 };
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::action::ActionProxy;
@@ -33,9 +33,15 @@ pub(super) mod gtk4_picker;
 pub(super) mod kde_picker;
 mod table;
 mod timed_click;
+mod timed_drag;
+mod timed_scroll;
+mod timed_typing;
+mod typing_proof;
 mod wayland_input;
 use focus_discovery::FocusDiscovery;
 pub use timed_click::check_x11_timed_click_support;
+pub use timed_drag::check_x11_timed_drag_support;
+pub use timed_scroll::check_x11_timed_scroll_support;
 mod window_focus;
 use window_focus::{
     append_window_args, append_window_proof_args, AnchoredKeyboard, GEOMETRY_FEATURE,
@@ -48,6 +54,8 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const ANCHORED_KEYBOARD: &str = "anchored-type-text";
 const TEXT_EVENT_BARRIER: &str = "text-event-barrier";
+const TEXT_CONFIRMATION_ACK: &str = "text-confirmation-ack-v1";
+const TIMED_TYPING: &str = "timed-typing-v1";
 const XTEST_OUTPUT_LIMIT: usize = 64 * 1024;
 const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
@@ -261,6 +269,7 @@ impl LinuxBackend {
         keys: bool,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
         let mut args = vec![
             "type-text".to_string(),
@@ -272,7 +281,7 @@ impl LinuxBackend {
         if keys {
             args.extend(["--mode".into(), "keys".into()]);
         }
-        let (path, focus) = self.prepare_anchored_keyboard(
+        let (support, focus) = self.prepare_anchored_keyboard(
             if keys { "type-text-keys" } else { "type-text" },
             target,
             window,
@@ -286,21 +295,40 @@ impl LinuxBackend {
             self.check_text_input_method(deadline)
                 .map_err(after_focus)?;
         }
-        let input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
-            args,
-            payload: Some(text.as_bytes()),
-            strokes: text.chars().count(),
-            target,
-            process_id,
-            deadline,
-            phase: "keyboard_dispatch",
-            minimum_events: 2,
-        })?;
-        Ok(
-            json!({"native_interface": "Component.grab_focus -> XTEST", "focus": focus,
-            "input": input, "synthetic_input": true, "mode": if keys { "keys" } else { "unicode" }}),
-        )
+        let strokes = text.chars().count();
+        let confirmation_in_ack = interval.is_some() && support.has(TEXT_CONFIRMATION_ACK);
+        if confirmation_in_ack {
+            args.extend(["--text-confirmation-ack".into(), "required".into()]);
+        }
+        let mut timing = interval.map(|interval| {
+            anchored_helper::FixedInterval::new(interval, strokes, deadline, confirmation_in_ack)
+        });
+        let input = self
+            .run_anchored_keyboard(AnchoredKeyboard {
+                support: &support,
+                args,
+                payload: Some(text.as_bytes()),
+                plan: None,
+                strokes,
+                target,
+                process_id,
+                deadline,
+                phase: "keyboard_dispatch",
+                minimum_events: 2,
+                timing: timing.as_mut(),
+                timed: None,
+                validate: None,
+            })
+            .map_err(|error| match &timing {
+                Some(timing) => error.with_detail("input_timing", timing.receipt()),
+                None => error,
+            })?;
+        let mut result = json!({"native_interface": "Component.grab_focus -> XTEST", "focus": focus,
+            "input": input, "synthetic_input": true, "mode": if keys { "keys" } else { "unicode" }});
+        if let Some(timing) = timing {
+            result["input_timing"] = timing.receipt();
+        }
+        Ok(result)
     }
 
     fn native(reference: ObjectRef) -> NativeRef {
@@ -680,6 +708,7 @@ impl LinuxBackend {
         Ok(support.path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_node(
         &self,
         target: NativeRef,
@@ -687,21 +716,31 @@ impl LinuxBackend {
         application: &Map<String, Value>,
         input: Option<&InputSupport>,
         qt_windows: Option<&[QtX11Window]>,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<(BackendNode, usize), AutomationError> {
         remaining(deadline, false)?;
         let accessible = self.accessible(&target)?;
-        let native_role = zbus::block_on(accessible.get_role())
-            .map_err(|error| native_failure("Accessible.GetRole", &target, error))?;
-        let role_name = zbus::block_on(accessible.get_role_name()).unwrap_or_default();
+        // These independent identity/protection queries do not read node text.
+        // Pipeline them without caching before deciding whether names are safe.
+        let ((native_role, role_name), (reported, (states, attributes))) =
+            zbus::block_on(futures_lite::future::zip(
+                futures_lite::future::zip(accessible.get_role(), accessible.get_role_name()),
+                futures_lite::future::zip(
+                    accessible.get_interfaces(),
+                    futures_lite::future::zip(accessible.get_state(), accessible.get_attributes()),
+                ),
+            ));
+        let native_role =
+            native_role.map_err(|error| native_failure("Accessible.GetRole", &target, error))?;
+        let role_name = role_name.unwrap_or_default();
         let role = canonical_role(native_role, &role_name);
-        let reported = zbus::block_on(accessible.get_interfaces()).ok();
+        let reported = reported.ok();
         let can_query_actions = reported
             .as_ref()
             .is_none_or(|set| set.contains(Interface::Action));
         let interfaces = reported.unwrap_or_default();
-        let states = zbus::block_on(accessible.get_state()).ok();
-        let attributes = zbus::block_on(accessible.get_attributes());
+        let states = states.ok();
         let grid_object = matches!(
             native_role,
             atspi::Role::Table
@@ -716,15 +755,49 @@ impl LinuxBackend {
                     .as_ref()
                     .map_or(true, table::protected_attributes));
         let protected = redact_grid || matches!(role.as_str(), "password_text" | "password");
-        let name = (!redact_grid)
-            .then(|| zbus::block_on(accessible.name()).ok())
-            .flatten();
-        let description = (!redact_grid)
+        let (name, accessible_id, child_count) =
+            if purpose == CapturePurpose::ScrollProof && !redact_grid {
+                // Accessible properties share one uncached GetAll reply. Text is a
+                // different interface and is never requested by this projection.
+                // Protected grid names must not be included in a bulk reply.
+                let reply = zbus::block_on(self.connection.inner().call_method(
+                    Some(target.bus_name.as_str()),
+                    target.object_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "GetAll",
+                    &("org.a11y.atspi.Accessible",),
+                ))
+                .map_err(|error| native_failure("Accessible.GetAll", &target, error))?;
+                let mut properties: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
+                    reply
+                        .body()
+                        .deserialize()
+                        .map_err(|error| native_failure("Accessible.GetAll", &target, error))?;
+                (
+                    properties
+                        .remove("Name")
+                        .and_then(|value| String::try_from(value).ok()),
+                    properties
+                        .remove("AccessibleId")
+                        .and_then(|value| String::try_from(value).ok()),
+                    properties
+                        .remove("ChildCount")
+                        .and_then(|value| i32::try_from(value).ok())
+                        .unwrap_or(-1),
+                )
+            } else {
+                (
+                    (!redact_grid)
+                        .then(|| zbus::block_on(accessible.name()).ok())
+                        .flatten(),
+                    zbus::block_on(accessible.accessible_id()).ok(),
+                    zbus::block_on(accessible.child_count()).unwrap_or(-1),
+                )
+            };
+        let description = (!redact_grid && purpose == CapturePurpose::Observation)
             .then(|| zbus::block_on(accessible.description()).ok())
             .flatten();
         let attributes = attributes.unwrap_or_default();
-        let accessible_id = zbus::block_on(accessible.accessible_id()).ok();
-        let child_count = zbus::block_on(accessible.child_count()).unwrap_or(-1);
         let bounds = if interfaces.contains(Interface::Component) {
             self.component_proxy(&target)
                 .and_then(|proxy| {
@@ -741,7 +814,10 @@ impl LinuxBackend {
         } else {
             None
         };
-        let value = if protected || !interfaces.contains(Interface::Text) {
+        let value = if purpose == CapturePurpose::ScrollProof
+            || protected
+            || !interfaces.contains(Interface::Text)
+        {
             None
         } else {
             TextProxy::builder(self.connection.inner())
@@ -765,7 +841,7 @@ impl LinuxBackend {
                     zbus::block_on(proxy.get_text(0, count.clamp(0, MAX_FIELD_CHARS as i32))).ok()
                 })
         };
-        let action_metadata = if can_query_actions {
+        let action_metadata = if purpose == CapturePurpose::Observation && can_query_actions {
             self.canonical_actions(&target, deadline)
                 .unwrap_or_default()
         } else {
@@ -1150,6 +1226,21 @@ impl AtspiBackend for LinuxBackend {
         Ok(())
     }
 
+    fn check_timed_typing_support(
+        &self,
+        correction: bool,
+        deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        if crate::wayland_portal::is_wayland_session() {
+            return Err(driver_error(
+                "DRIVER.ACTION_UNSUPPORTED",
+                "human typing rhythm is only available on Linux X11",
+            ));
+        }
+        let support = self.probe_input(deadline)?;
+        require_x11_timed_typing_features(correction, |feature| support.has(feature))
+    }
+
     fn list_applications(
         &self,
         deadline: Instant,
@@ -1169,7 +1260,15 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         let (root, info) = self.resolve_application(application, deadline)?;
-        self.capture_tree(root, info, Vec::new(), max_depth, max_nodes, deadline)
+        self.capture_tree(
+            root,
+            info,
+            Vec::new(),
+            max_depth,
+            max_nodes,
+            CapturePurpose::Observation,
+            deadline,
+        )
     }
 
     fn capture_scope(
@@ -1180,34 +1279,26 @@ impl AtspiBackend for LinuxBackend {
         max_nodes: usize,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
-        let (app, info) = self.resolve_application(application, deadline)?;
-        let mut current = root.clone();
-        let mut ancestors = Vec::new();
-        let mut visited = std::collections::BTreeSet::new();
-        while current != app {
-            remaining(deadline, false)?;
-            if current.bus_name != app.bus_name
-                || !visited.insert(current.object_path.clone())
-                || ancestors.len() >= super::MAX_DEPTH as usize
-            {
-                return Err(super::stale(
-                    "scope root is not proven to belong to its observed application",
-                ));
-            }
-            current = self.parent(&current, deadline)?.ok_or_else(|| {
-                super::stale("scope root is detached from its observed application")
-            })?;
-            ancestors.push(current.clone());
-        }
-        ancestors.reverse();
-        self.capture_tree(
-            root.clone(),
-            info,
-            ancestors,
+        self.capture_scope_with_purpose(
+            application,
+            root,
             max_depth,
             max_nodes,
+            CapturePurpose::Observation,
             deadline,
         )
+    }
+
+    fn capture_scroll_proof(
+        &self,
+        application: &Map<String, Value>,
+        root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        deadline: Instant,
+        purpose: CapturePurpose,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        self.capture_scope_with_purpose(application, root, max_depth, max_nodes, purpose, deadline)
     }
 
     fn focus(
@@ -1431,8 +1522,9 @@ impl AtspiBackend for LinuxBackend {
         text: &str,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
-        self.type_text_mode(target, window, text, false, process_id, deadline)
+        self.type_text_mode(target, window, text, false, process_id, deadline, interval)
     }
 
     fn type_text_keys(
@@ -1442,8 +1534,15 @@ impl AtspiBackend for LinuxBackend {
         text: &str,
         process_id: u32,
         deadline: Instant,
+        interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
-        self.type_text_mode(target, window, text, true, process_id, deadline)
+        self.type_text_mode(target, window, text, true, process_id, deadline, interval)
+    }
+    fn type_text_timed(
+        &self,
+        request: crate::atspi::TimedTextRequest<'_>,
+    ) -> Result<Value, AutomationError> {
+        self.run_timed_typing(request)
     }
     fn pointer_click_in_window(
         &self,
@@ -1507,6 +1606,25 @@ impl AtspiBackend for LinuxBackend {
 
     fn timed_click(&self, request: super::TimedClickRequest<'_>) -> Result<Value, AutomationError> {
         self.run_timed_click(request)
+    }
+
+    fn check_timed_drag_support(&self, deadline: Instant) -> Result<(), AutomationError> {
+        self.timed_drag_helper(deadline).map(|_| ())
+    }
+
+    fn timed_drag(&self, request: super::TimedDragRequest<'_>) -> Result<Value, AutomationError> {
+        self.run_timed_drag(request)
+    }
+
+    fn check_timed_scroll_support(&self, deadline: Instant) -> Result<(), AutomationError> {
+        self.timed_scroll_helper(deadline).map(|_| ())
+    }
+
+    fn timed_scroll(
+        &self,
+        request: super::TimedScrollRequest<'_>,
+    ) -> Result<Value, AutomationError> {
+        self.run_timed_scroll(request)
     }
 
     fn pointer_gesture(
@@ -1770,7 +1888,7 @@ impl AtspiBackend for LinuxBackend {
         if let Some(ms) = hold_ms {
             args.extend(["--hold-ms".into(), ms.to_string()]);
         }
-        let (path, focus) = self.prepare_anchored_keyboard(
+        let (support, focus) = self.prepare_anchored_keyboard(
             "key-chord",
             target,
             window,
@@ -1779,15 +1897,19 @@ impl AtspiBackend for LinuxBackend {
             &mut args,
         )?;
         let mut input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
+            support: &support,
             args,
             payload: None,
+            plan: None,
             strokes: 1,
             target,
             process_id,
             deadline,
             phase: "input_dispatch",
             minimum_events: 2 * keys.len() as u64,
+            timing: None,
+            timed: None,
+            validate: None,
         })?;
         input["focus"] = focus;
         Ok(
@@ -1939,18 +2061,22 @@ impl AtspiBackend for LinuxBackend {
             "--expected-pid".into(),
             process_id.to_string(),
         ];
-        let (path, focus) = self
+        let (support, focus) = self
             .prepare_anchored_keyboard("paste", target, window, process_id, deadline, &mut args)?;
         let input = self.run_anchored_keyboard(AnchoredKeyboard {
-            path: &path,
+            support: &support,
             args,
             payload: Some(text.as_bytes()),
+            plan: None,
             strokes: 1,
             target,
             process_id,
             deadline,
             phase: "keyboard_dispatch",
             minimum_events: 4,
+            timing: None,
+            timed: None,
+            validate: None,
         })?;
         if input["consumed"] != true {
             let mut error = driver_error(
@@ -2047,6 +2173,47 @@ fn window_args(command: &str, process_id: u32, bounds: Bounds) -> Vec<String> {
 }
 
 impl LinuxBackend {
+    fn capture_scope_with_purpose(
+        &self,
+        application: &Map<String, Value>,
+        root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        purpose: CapturePurpose,
+        deadline: Instant,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        let (app, info) = self.resolve_application(application, deadline)?;
+        let mut current = root.clone();
+        let mut ancestors = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        while current != app {
+            remaining(deadline, false)?;
+            if current.bus_name != app.bus_name
+                || !visited.insert(current.object_path.clone())
+                || ancestors.len() >= super::MAX_DEPTH as usize
+            {
+                return Err(super::stale(
+                    "scope root is not proven to belong to its observed application",
+                ));
+            }
+            current = self.parent(&current, deadline)?.ok_or_else(|| {
+                super::stale("scope root is detached from its observed application")
+            })?;
+            ancestors.push(current.clone());
+        }
+        ancestors.reverse();
+        self.capture_tree(
+            root.clone(),
+            info,
+            ancestors,
+            max_depth,
+            max_nodes,
+            purpose,
+            deadline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn capture_tree(
         &self,
         root: NativeRef,
@@ -2054,6 +2221,7 @@ impl LinuxBackend {
         ancestors: Vec<NativeRef>,
         max_depth: u32,
         max_nodes: usize,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         self.ensure_focus_discovery(&info, deadline);
@@ -2067,6 +2235,7 @@ impl LinuxBackend {
             max_nodes,
             input.as_ref(),
             qt_windows.as_deref(),
+            purpose,
             deadline,
         )?;
         snapshot.qt_x11_windows = qt_windows;
@@ -2076,6 +2245,7 @@ impl LinuxBackend {
             max_depth,
             max_nodes,
             input.as_ref(),
+            purpose,
             deadline,
         )?;
         self.normalize_coordinates(&mut snapshot, deadline)?;
@@ -2092,6 +2262,7 @@ impl LinuxBackend {
         max_nodes: usize,
         input: Option<&InputSupport>,
         qt_windows: Option<&[QtX11Window]>,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         let mut nodes = Vec::new();
@@ -2104,8 +2275,10 @@ impl LinuxBackend {
         for ancestor in ancestors {
             let parent = nodes.len().checked_sub(1);
             nodes.push(
-                self.read_node(ancestor, parent, &info, input, qt_windows, deadline)?
-                    .0,
+                self.read_node(
+                    ancestor, parent, &info, input, qt_windows, purpose, deadline,
+                )?
+                .0,
             );
         }
         let parent = nodes.len().checked_sub(1);
@@ -2123,8 +2296,15 @@ impl LinuxBackend {
                 );
                 break;
             }
-            let (node, child_count) =
-                self.read_node(target.clone(), parent, &info, input, qt_windows, deadline)?;
+            let (node, child_count) = self.read_node(
+                target.clone(),
+                parent,
+                &info,
+                input,
+                qt_windows,
+                purpose,
+                deadline,
+            )?;
             let current = nodes.len();
             nodes.push(node);
             match self.child_references(&target, deadline) {
@@ -2279,7 +2459,10 @@ fn anchored_keyboard_features(feature: &str) -> impl Iterator<Item = &str> {
     std::iter::once(feature)
         .chain([ANCHORED_KEYBOARD])
         .chain(KEYBOARD_ROUTE_FEATURES)
-        .chain(matches!(feature, "type-text" | "type-text-keys").then_some(TEXT_EVENT_BARRIER))
+        .chain(
+            matches!(feature, "type-text" | "type-text-keys" | TIMED_TYPING)
+                .then_some(TEXT_EVENT_BARRIER),
+        )
 }
 
 /// Check the XTest keyboard route against features from a successful helper handshake.
@@ -2290,6 +2473,26 @@ pub fn require_x11_keyboard_features(
     if let Some(missing) = anchored_keyboard_features(command).find(|feature| !has_feature(feature))
     {
         return Err(missing_helper_feature(missing));
+    }
+    Ok(())
+}
+
+/// Use the same helper capability check for native workflows and control.
+pub fn require_x11_timed_typing_features(
+    correction: bool,
+    mut has_feature: impl FnMut(&str) -> bool,
+) -> Result<(), AutomationError> {
+    if !has_feature(TIMED_TYPING) {
+        return Err(super::timed_typing_unavailable());
+    }
+    require_x11_keyboard_features(TIMED_TYPING, &mut has_feature)?;
+    for feature in [TEXT_CONFIRMATION_ACK, "cooperative-cancel"] {
+        if !has_feature(feature) {
+            return Err(missing_helper_feature(feature));
+        }
+    }
+    if correction && !has_feature("timed-typing-correction-v1") {
+        return Err(missing_helper_feature("timed-typing-correction-v1"));
     }
     Ok(())
 }
@@ -2690,7 +2893,7 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
     let released = progress["released"].as_bool()?;
     if !matches!(
         unit,
-        "codepoint" | "key" | "chord" | "paste" | "button" | "pointer_event"
+        "codepoint" | "key" | "chord" | "paste" | "button" | "pointer_event" | "wheel_detent"
     ) || delivered > total
         || proven_window > u64::from(u32::MAX)
     {
@@ -2698,6 +2901,45 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
     }
     let mut result = json!({"unit": unit, "delivered": delivered, "total": total,
                 "proven_window": proven_window, "released": released});
+    if unit == "wheel_detent" {
+        let moved = progress["pointer_moved"].as_bool()?;
+        let attempted = progress["attempted"].as_u64()?;
+        let dispatched = progress["dispatch_ms"].as_array()?;
+        let checks = progress["check_ms"].as_array()?;
+        // Older helpers did not measure barriers. Preserve that unknown
+        // rather than manufacturing zero waits for their progress receipts.
+        let barriers = match progress.get("barrier_wait_ms") {
+            Some(value) => Some(value.as_array()?),
+            None => None,
+        };
+        if !(1..=30).contains(&total)
+            || attempted > total
+            || attempted < delivered
+            || attempted - delivered > 1
+            || (attempted > 0 && !moved)
+            || dispatched.len() as u64 != delivered
+            || barriers.is_some_and(|waits| waits.len() as u64 != delivered)
+            || checks.len() as u64 > total
+            || (checks.len() as u64) < attempted
+            || dispatched
+                .iter()
+                .chain(checks)
+                .chain(barriers.into_iter().flatten())
+                .any(|ms| ms.as_u64().is_none_or(|ms| ms > 7000))
+            || dispatched
+                .windows(2)
+                .any(|pair| pair[0].as_u64() > pair[1].as_u64())
+        {
+            return None;
+        }
+        result["pointer_moved"] = json!(moved);
+        result["attempted"] = json!(attempted);
+        result["dispatch_ms"] = json!(dispatched);
+        result["check_ms"] = json!(checks);
+        if let Some(barriers) = barriers {
+            result["barrier_wait_ms"] = json!(barriers);
+        }
+    }
     if unit == "pointer_event" {
         let moves = progress["moves"].as_u64()?;
         let press_check_ms = progress["press_check_ms"].as_u64()?;
@@ -3310,7 +3552,15 @@ impl LinuxBackend {
     fn describe(&self, target: &NativeRef, info: &Map<String, Value>) -> Option<Value> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let (node, _) = self
-            .read_node(target.clone(), None, info, None, None, deadline)
+            .read_node(
+                target.clone(),
+                None,
+                info,
+                None,
+                None,
+                CapturePurpose::Observation,
+                deadline,
+            )
             .ok()?;
         let protected = node.states.get("protected").copied().flatten() == Some(true);
         Some(json!({
@@ -4148,6 +4398,65 @@ mod capture_tests {
                 redacted.details,
                 Map::from_iter([("redacted".into(), json!(true))])
             );
+        }
+    }
+
+    #[test]
+    fn scroll_receipts_bound_partial_detents_and_dispatch_times() {
+        let progress = json!({"event":"input_progress","unit":"wheel_detent","total":3,
+            "delivered":1,"attempted":1,"proven_window":42,"released":true,"pointer_moved":true,
+            "dispatch_ms":[9],"check_ms":[8],"point":{"x":10,"y":20}});
+        let safe = parse_helper_progress(&progress).unwrap();
+        assert!(safe.get("point").is_none());
+        assert!(safe.get("barrier_wait_ms").is_none());
+        let mut measured = progress.clone();
+        measured["barrier_wait_ms"] = json!([120]);
+        assert_eq!(
+            parse_helper_progress(&measured).unwrap()["barrier_wait_ms"],
+            json!([120])
+        );
+        for (field, value) in [
+            ("total", json!(31)),
+            ("attempted", json!(3)),
+            ("pointer_moved", json!(false)),
+            ("dispatch_ms", json!([7001])),
+            ("check_ms", json!([])),
+            ("dispatch_ms", json!([1, 2])),
+            ("barrier_wait_ms", json!([])),
+            ("barrier_wait_ms", json!([7001])),
+        ] {
+            let mut bad = progress.clone();
+            bad[field] = value;
+            assert!(parse_helper_progress(&bad).is_none(), "{bad}");
+        }
+        for (moved, delivered, exit) in [(false, 0, 73), (true, 0, 70), (true, 1, 70)] {
+            let mut frame = progress.clone();
+            frame["pointer_moved"] = json!(moved);
+            frame["delivered"] = json!(delivered);
+            frame["attempted"] = json!(delivered);
+            frame["dispatch_ms"] = if delivered == 0 {
+                json!([])
+            } else {
+                json!([9])
+            };
+            let stdout = format!(
+                "{frame}\n{}\n",
+                json!({"ok":false,"code":"target_point_mismatch","dispatch_started":moved})
+            );
+            let error = parse_input_helper(
+                HelperOutput {
+                    status: ExitStatus::from_raw(exit << 8),
+                    stdout: stdout.into_bytes(),
+                    stderr: vec![],
+                },
+                "timed_scroll",
+                3,
+                42,
+            )
+            .unwrap_err();
+            assert_eq!(error.effect, if moved { "unknown" } else { "not_applied" });
+            assert_eq!(error.details["input_progress"]["delivered"], delivered);
+            assert_eq!(error.details["input_progress"]["pointer_moved"], moved);
         }
     }
 

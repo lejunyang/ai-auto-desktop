@@ -15,14 +15,15 @@
 //!
 //! `node` describes the element the way that provider's snapshot does, so a
 //! locator built from it finds the same element on replay.
+use crate::fields::{Property, ReadField};
 use crate::steps::{self, App, Input, Step};
-use crate::{error, Locator, Session};
+use crate::{error, Expect, Locator, Operation, Request, Session, View};
 use aad_core::AutomationError;
 use aad_runtime::Provider;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WINDOWS: &str = "desktop.windows_uia";
 const LINUX: &str = "desktop.linux_atspi";
@@ -332,15 +333,202 @@ fn page_of(url: &str) -> Option<String> {
     (page.starts_with("http://") || page.starts_with("https://")).then(|| page.to_string())
 }
 
+/// Prove that a checkpoint's locator resolves to exactly one element on the
+/// main document of the recorded page, and that replay can select that page by
+/// its address alone. Returns the page address without query or fragment.
+///
+/// The observation and the replay selection reuse the step runtime's own
+/// rules, so a checkpoint that binds here is one a saved step can find again.
+pub fn bind_checkpoint(
+    session: &Session,
+    page_id: &str,
+    locator: &Locator,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let listed = execute(
+        session,
+        Operation::Targets {
+            provider: Some(BROWSER.into()),
+        },
+        deadline,
+    )?;
+    if let Some(failure) = listed["unavailable"].get(BROWSER) {
+        return Err(error(
+            failure["code"].as_str().unwrap_or("BROWSER.CDP_ERROR"),
+            failure["message"]
+                .as_str()
+                .unwrap_or("Chromium discovery failed"),
+        ));
+    }
+    let resources: Vec<Value> = listed["resources"].as_array().cloned().unwrap_or_default();
+    let bound = select_bound_page(&resources, page_id)?;
+    let resource_id = bound.resource_id.as_str();
+    let observation = execute(
+        session,
+        Operation::Observe {
+            resource_id: resource_id.into(),
+            max_nodes: crate::MAX_NODES,
+            view: View::default(),
+        },
+        deadline,
+    )?;
+    if observation["truncated"] == true {
+        return Err(error(
+            "CONTROL.OBSERVATION_TRUNCATED",
+            "the page's observation was truncated; reduce its size before marking",
+        ));
+    }
+    let found = execute(
+        session,
+        Operation::Find {
+            observation_id: observation["observation_id"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            locator: Box::new(locator.clone()),
+            expect: Expect::Optional,
+        },
+        deadline,
+    )?;
+    if found["found"] != true {
+        return Err(error(
+            "CONTROL.NOT_FOUND",
+            "no element matched the checkpoint on the recorded page's main document; check the name and role, and note that iframes are not searched",
+        )
+        .with_detail(
+            "locator",
+            json!({"role": locator.role, "name": locator.name}),
+        ));
+    }
+    Ok(bound.page)
+}
+
+#[derive(Debug)]
+struct BoundPage {
+    resource_id: String,
+    page: String,
+}
+
+/// Pick the recorded page out of a `targets` listing and prove that replay can
+/// select it by address alone. Everything here is decided from the listing, so
+/// it is testable without a browser.
+fn select_bound_page(resources: &[Value], page_id: &str) -> Result<BoundPage> {
+    let target = resources
+        .iter()
+        .find(|resource| {
+            resource["metadata"]["page_id"].as_str() == Some(page_id)
+                && resource["metadata"]["main_frame"] == true
+        })
+        .ok_or_else(|| {
+            error(
+                "STEP.APP_NOT_FOUND",
+                format!("the recorded page {page_id} is not open; select it again before marking"),
+            )
+        })?;
+    if let Some(access) = target["metadata"]["access_error"].as_object() {
+        return Err(error(
+            access
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("BROWSER.ACCESS_DENIED"),
+            access
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the recorded page is not accessible"),
+        ));
+    }
+    if target["metadata"]["responsive"] == false {
+        return Err(error(
+            "BROWSER.PAGE_UNRESPONSIVE",
+            "the recorded page did not answer; reopen it and mark again",
+        ));
+    }
+    let url = target["metadata"]["url"].as_str().unwrap_or_default();
+    let Some(page) = page_of(url).filter(|page| !page.contains("${{")) else {
+        return Err(error(
+            "RECORDING.CHECKPOINT_INVALID",
+            format!("page address {url:?} cannot be replayed; only http(s) addresses without ${{{{ are supported"),
+        ));
+    };
+    // The checkpoint is bound to this page only if replay, which selects a
+    // page by address, can pick this same page out on its own.
+    let app = App {
+        provider: Some(BROWSER.into()),
+        url: Some(page.clone()),
+        ..Default::default()
+    };
+    let found: Vec<&Value> = resources
+        .iter()
+        .filter(|r| steps::matches(&app, r))
+        .collect();
+    let selected = steps::closest(&app, found);
+    let resource_id = target["resource_id"].as_str().unwrap_or_default();
+    match selected.as_slice() {
+        [only] if only["resource_id"].as_str() == Some(resource_id) => Ok(BoundPage {
+            resource_id: resource_id.into(),
+            page,
+        }),
+        several => Err(error(
+            "STEP.APP_AMBIGUOUS",
+            format!(
+                "{} pages match the checkpoint's address; replay cannot select the recorded page",
+                several.len()
+            ),
+        )
+        .with_detail(
+            "candidates",
+            json!(several
+                .iter()
+                .take(10)
+                .map(|r| json!({"name": r["name"], "url": r["metadata"]["url"]}))
+                .collect::<Vec<_>>()),
+        )),
+    }
+}
+
+fn execute(session: &Session, operation: Operation, deadline: Instant) -> Result<Value> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(error(
+            "CONTROL.TIMEOUT",
+            "binding the checkpoint ran out of time",
+        ));
+    }
+    let mut request = Request::new(Some(session.id().into()), operation);
+    request.timeout_ms = (remaining.as_millis() as u64).clamp(1, crate::MAX_TIMEOUT_MS);
+    let response = session.execute(&request);
+    match response.data {
+        Some(data) => Ok(data),
+        None => {
+            let failure = response.error.unwrap_or_default();
+            let mut error = error(
+                failure["code"].as_str().unwrap_or("CONTROL.FAILED"),
+                failure["message"]
+                    .as_str()
+                    .unwrap_or("the session refused the request"),
+            );
+            if let Some(details) = failure["details"].as_object() {
+                error = error.with_details(details.clone());
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Steps for a browser recording's `steps.jsonl` (aad-browser's recorder), oldest
 /// first. Each action names its element by `control`, the role and name the
 /// control session finds it by; actions recorded without one (older
 /// recordings) are skipped. A form submission is skipped as well: the click
 /// or Enter that caused it is already a step.
-pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Batch {
+pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> {
     let mut batch = Batch::default();
     // Consecutive actions on one page replay against that page.
     let mut runs: Vec<(App, Vec<Value>)> = Vec::new();
+    // Unbound declarations that a later bound mark may still supersede.
+    let mut pending: Vec<(u64, Value)> = Vec::new();
+    // Checkpoint problems that make the whole conversion fail.
+    let mut problems: Vec<Value> = Vec::new();
     for line in steps_jsonl.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(step) = serde_json::from_str::<Value>(line) else {
             batch.skipped.push(json!({"reason": "无法读取的记录行"}));
@@ -365,8 +553,39 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Batch {
                 .skipped
                 .push(json!({"reason":"save_picker_trigger_unobserved"}));
         }
+        if step["kind"] == "checkpoint" {
+            // A checkpoint ends the current action run: replay must not merge
+            // actions across a wait it never saw.
+            flush_runs(&mut runs, &mut batch, next);
+            match checkpoint_wait(&step) {
+                Ok(CheckpointOutcome::Bound { source_row, step }) => {
+                    for (row, _) in pending.drain(..) {
+                        batch.skipped.push(json!({
+                            "reason": "checkpoint_superseded", "source_row": row, "noop": true
+                        }));
+                    }
+                    batch.source_rows.insert(step.id.clone(), source_row);
+                    batch.steps.push(*step);
+                }
+                Ok(CheckpointOutcome::Unbound {
+                    source_row,
+                    failure,
+                }) => {
+                    pending.push((source_row, failure));
+                }
+                Err(reason) => problems.push(json!({"source_row": step["id"], "reason": reason})),
+            }
+            continue;
+        }
         if step["kind"] != "action" {
             continue;
+        }
+        // An action taken while a declared wait was still unbound can never be
+        // replayed with that condition in place; a later mark cannot fix it.
+        for (row, failure) in pending.drain(..) {
+            problems.push(json!({
+                "source_row": row, "reason": "checkpoint_unbound_before_action", "failure": failure
+            }));
         }
         let action = &step["action"];
         let kind = action["kind"].as_str().unwrap_or_default();
@@ -507,13 +726,135 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Batch {
             _ => runs.push((app, vec![event])),
         }
     }
-    for (app, events) in runs {
+    flush_runs(&mut runs, &mut batch, next);
+    // A declaration still unbound when the recording ends blocks conversion.
+    for (row, failure) in pending.drain(..) {
+        problems
+            .push(json!({"source_row": row, "reason": "checkpoint_unbound", "failure": failure}));
+    }
+    if !problems.is_empty() {
+        let mut failure = error(
+            "RECORDING.CHECKPOINT_INVALID",
+            "the recording has a wait checkpoint that cannot become a replay step",
+        );
+        failure
+            .details
+            .insert("checkpoints".into(), Value::Array(problems));
+        return Err(failure);
+    }
+    Ok(batch)
+}
+
+/// Turn the accumulated action events into steps and append them, advancing
+/// `next` past every action id used.
+fn flush_runs(runs: &mut Vec<(App, Vec<Value>)>, batch: &mut Batch, next: &mut usize) {
+    for (app, events) in runs.drain(..) {
         let part = from_events(&app, &events, next);
         batch.steps.extend(part.steps);
         batch.source_rows.extend(part.source_rows);
         batch.skipped.extend(part.skipped);
     }
-    batch
+}
+
+enum CheckpointOutcome {
+    Bound { source_row: u64, step: Box<Step> },
+    Unbound { source_row: u64, failure: Value },
+}
+
+/// Validate one recorded checkpoint row and, if it is bound, build the
+/// read+expect+within_ms step that replays it. Unbound rows are reported so
+/// the caller can decide whether a later mark supersedes them.
+fn checkpoint_wait(step: &Value) -> std::result::Result<CheckpointOutcome, String> {
+    let action = &step["action"];
+    let source_row = step["id"].as_u64().unwrap_or(0);
+    if action["schema"].as_u64() != Some(1) {
+        return Err("unsupported checkpoint schema".into());
+    }
+    let name = action["locator"]["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or("checkpoint has no element name")?;
+    if name.len() > 1024 {
+        return Err("checkpoint element name exceeds 1024 bytes".into());
+    }
+    if name.contains("${{") {
+        return Err("checkpoint element name contains template markers".into());
+    }
+    // A missing role keeps the locator optional; a present role must be a
+    // usable string. A wrong type must not silently fall back to name-only,
+    // which would replay a weaker condition than the operator declared.
+    let role = match action["locator"].get("role") {
+        None => None,
+        Some(Value::String(role)) => {
+            if role.trim().is_empty() {
+                return Err("checkpoint element role is blank".into());
+            }
+            if role.contains("${{") {
+                return Err("checkpoint element role contains template markers".into());
+            }
+            Some(role.clone())
+        }
+        Some(_) => return Err("checkpoint element role must be a string".into()),
+    };
+    let within = action["within_ms"]
+        .as_u64()
+        .filter(|ms| (1..=30_000).contains(ms))
+        .ok_or("checkpoint wait budget must be 1..30000 ms")?;
+    match action["state"].as_str() {
+        Some("bound") => {
+            let url = action["url"].as_str().unwrap_or_default();
+            let page = page_of(url)
+                .filter(|page| !page.contains("${{"))
+                .ok_or("checkpoint page address cannot be replayed")?;
+            let alias = format!("wait{source_row}_present");
+            let mut expect = BTreeMap::new();
+            expect.insert(alias.clone(), Value::Bool(true));
+            let step = Step {
+                id: format!("wait{source_row}"),
+                app: App {
+                    provider: Some(BROWSER.into()),
+                    url: Some(page),
+                    ..Default::default()
+                },
+                locator: Locator::default(),
+                read: Some(vec![ReadField {
+                    alias,
+                    locator: Locator {
+                        role,
+                        name: Some(name.to_string()),
+                        ..Default::default()
+                    },
+                    property: Property::Present,
+                }]),
+                expect: Some(expect),
+                within_ms: Some(within),
+                action: None,
+                to: None,
+                check: None,
+                input: None,
+                note: action["note"]
+                    .as_str()
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_string),
+            };
+            Ok(CheckpointOutcome::Bound {
+                source_row,
+                step: Box::new(step),
+            })
+        }
+        Some("unbound") => {
+            let code = action["failure"]["code"]
+                .as_str()
+                .filter(|code| !code.trim().is_empty())
+                .ok_or("unbound checkpoint has no failure code")?;
+            let message = action["failure"]["message"].as_str().unwrap_or_default();
+            Ok(CheckpointOutcome::Unbound {
+                source_row,
+                failure: json!({"code": code, "message": message}),
+            })
+        }
+        _ => Err("checkpoint state must be bound or unbound".into()),
+    }
 }
 
 /// A recording in progress on one window or application.
@@ -694,6 +1035,74 @@ mod tests {
         }
     }
 
+    fn resource(id: &str, page_id: &str, url: &str) -> Value {
+        json!({"resource_id":id,"provider":"browser.cdp","name":"page",
+            "metadata":{"page_id":page_id,"frame_id":format!("{page_id}-root"),
+                "main_frame":true,"url":url}})
+    }
+
+    #[test]
+    fn a_checkpoint_binds_the_one_page_replay_can_select_by_address() {
+        let resources = [resource(
+            "r1",
+            "page-a",
+            "https://example.test/checkout?step=2",
+        )];
+        let bound = select_bound_page(&resources, "page-a").unwrap();
+        assert_eq!(bound.resource_id, "r1");
+        assert_eq!(bound.page, "https://example.test/checkout");
+    }
+
+    #[test]
+    fn a_closed_or_missing_page_does_not_bind() {
+        let resources = [resource("r1", "page-a", "https://example.test/checkout")];
+        let failure = select_bound_page(&resources, "page-b").unwrap_err();
+        assert_eq!(failure.code, "STEP.APP_NOT_FOUND");
+    }
+
+    #[test]
+    fn two_pages_on_one_address_are_ambiguous_for_replay() {
+        let resources = [
+            resource("r1", "page-a", "https://example.test/checkout"),
+            resource("r2", "page-b", "https://example.test/checkout?cart=1"),
+        ];
+        let failure = select_bound_page(&resources, "page-a").unwrap_err();
+        assert_eq!(failure.code, "STEP.APP_AMBIGUOUS");
+        assert_eq!(failure.details["candidates"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_sibling_address_sharing_the_prefix_is_not_mistaken_for_the_page() {
+        // Replay matches addresses by prefix, so /a also lists /ab; the exact
+        // page still wins and the checkpoint binds.
+        let resources = [
+            resource("r1", "page-a", "https://example.test/a"),
+            resource("r2", "page-b", "https://example.test/ab"),
+        ];
+        let bound = select_bound_page(&resources, "page-a").unwrap();
+        assert_eq!(bound.resource_id, "r1");
+    }
+
+    #[test]
+    fn an_address_that_cannot_be_replayed_does_not_bind() {
+        let resources = [resource("r1", "page-a", "about:blank")];
+        let failure = select_bound_page(&resources, "page-a").unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+    }
+
+    #[test]
+    fn a_page_replay_cannot_access_does_not_bind() {
+        let mut denied = resource("r1", "page-a", "https://example.test/checkout");
+        denied["metadata"]["access_error"] =
+            json!({"code":"BROWSER.ACCESS_DENIED","message":"blocked"});
+        let failure = select_bound_page(&[denied], "page-a").unwrap_err();
+        assert_eq!(failure.code, "BROWSER.ACCESS_DENIED");
+        let mut unresponsive = resource("r2", "page-b", "https://example.test/checkout");
+        unresponsive["metadata"]["responsive"] = json!(false);
+        let failure = select_bound_page(&[unresponsive], "page-b").unwrap_err();
+        assert_eq!(failure.code, "BROWSER.PAGE_UNRESPONSIVE");
+    }
+
     #[test]
     fn normalized_browser_steps_keep_their_actual_evidence_rows() {
         let row = |id, kind, value| {
@@ -710,7 +1119,7 @@ mod tests {
             row(18, "enter", ""),
         ]
         .join("\n");
-        let batch = from_browser_steps(&rows, &mut 1);
+        let batch = from_browser_steps(&rows, &mut 1).unwrap();
         assert_eq!(batch.steps.len(), 2);
         assert_eq!(batch.source_rows["rec1"], 9);
         assert_eq!(batch.source_rows["rec2"], 18);
@@ -724,6 +1133,7 @@ mod tests {
                 &json!({"kind":"action","action":action}).to_string(),
                 &mut 3,
             )
+            .unwrap()
         };
         let valid = import(&action);
         assert!(valid.skipped.is_empty());
@@ -930,5 +1340,174 @@ mod tests {
             .unwrap()
             .contains("hunter2"));
         assert_eq!(batch.skipped.len(), 2);
+    }
+
+    fn click_row(id: u64, at_ms: u64, name: &str) -> Value {
+        json!({"id":id,"kind":"action","action":{"kind":"click","control":{"role":"button","name":name},"url":"https://example.test/page","at_ms":at_ms}})
+    }
+
+    fn bound_checkpoint(id: u64, note: Value) -> Value {
+        json!({"id":id,"kind":"checkpoint","action":{"schema":1,"mark_id":format!("m{id}"),"note":note,
+            "locator":{"role":"status","name":"校验完成"},"within_ms":8000,"state":"bound",
+            "url":"https://example.test/page"}})
+    }
+
+    fn unbound_checkpoint(id: u64) -> Value {
+        json!({"id":id,"kind":"checkpoint","action":{"schema":1,"mark_id":format!("m{id}"),"note":null,
+            "locator":{"name":"校验完成"},"within_ms":5000,"state":"unbound",
+            "failure":{"code":"CONTROL.NOT_FOUND","message":"no element matched"}}})
+    }
+
+    fn rows(rows: &[Value]) -> String {
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_bound_checkpoint_between_two_clicks_becomes_one_wait_step() {
+        let recorded = rows(&[
+            click_row(1, 100, "开始校验"),
+            bound_checkpoint(2, json!("等到校验完成才继续")),
+            click_row(3, 400, "继续"),
+        ]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let ids: Vec<&str> = batch.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["rec1", "wait2", "rec2"]);
+        let wait = serde_json::to_value(&batch.steps[1]).unwrap();
+        assert_eq!(
+            wait["app"],
+            json!({"provider":"browser.cdp","url":"https://example.test/page"})
+        );
+        assert_eq!(
+            wait["read"],
+            json!([{"as":"wait2_present","locator":{"role":"status","name":"校验完成"},"property":"present"}])
+        );
+        assert_eq!(wait["expect"], json!({"wait2_present":true}));
+        assert_eq!(wait["within_ms"], 8000);
+        assert_eq!(wait["note"], "等到校验完成才继续");
+        assert_eq!(batch.source_rows["wait2"], 2);
+        assert!(batch.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_two_clicks_from_merging_into_a_double_click() {
+        let recorded = rows(&[
+            click_row(1, 100, "继续"),
+            bound_checkpoint(2, Value::Null),
+            click_row(3, 150, "继续"),
+        ]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let actions: Vec<_> = batch
+            .steps
+            .iter()
+            .filter(|s| s.action.is_some())
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(actions, ["rec1", "rec2"]);
+        let wait = serde_json::to_value(&batch.steps[1]).unwrap();
+        assert!(wait.get("note").is_none(), "an empty note is omitted");
+    }
+
+    #[test]
+    fn a_bound_checkpoint_before_the_first_action_is_kept() {
+        let recorded = rows(&[bound_checkpoint(1, Value::Null), click_row(2, 100, "继续")]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let ids: Vec<&str> = batch.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["wait1", "rec1"]);
+    }
+
+    #[test]
+    fn an_unbound_checkpoint_at_the_end_blocks_conversion() {
+        let recorded = rows(&[click_row(1, 100, "开始校验"), unbound_checkpoint(2)]);
+        let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+        let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["source_row"], 2);
+        assert_eq!(checkpoints[0]["reason"], "checkpoint_unbound");
+        assert_eq!(checkpoints[0]["failure"]["code"], "CONTROL.NOT_FOUND");
+    }
+
+    #[test]
+    fn a_later_bound_checkpoint_supersedes_an_unbound_one() {
+        let recorded = rows(&[
+            click_row(1, 100, "开始校验"),
+            unbound_checkpoint(2),
+            bound_checkpoint(3, Value::Null),
+            click_row(4, 400, "继续"),
+        ]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let ids: Vec<&str> = batch.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["rec1", "wait3", "rec2"]);
+        assert_eq!(
+            batch.skipped,
+            vec![json!({"reason":"checkpoint_superseded","source_row":2,"noop":true})]
+        );
+    }
+
+    #[test]
+    fn an_action_after_an_unbound_checkpoint_blocks_even_if_relabelled() {
+        let recorded = rows(&[
+            unbound_checkpoint(1),
+            click_row(2, 100, "继续"),
+            bound_checkpoint(3, Value::Null),
+        ]);
+        let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+        let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints[0]["source_row"], 1);
+        assert_eq!(checkpoints[0]["reason"], "checkpoint_unbound_before_action");
+    }
+
+    #[test]
+    fn a_corrupt_checkpoint_names_its_source_row() {
+        let mut broken = bound_checkpoint(2, Value::Null);
+        broken["action"]["schema"] = json!(2);
+        let recorded = rows(&[click_row(1, 100, "开始校验"), broken]);
+        let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+        assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID");
+        let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints[0]["source_row"], 2);
+        assert_eq!(checkpoints[0]["reason"], "unsupported checkpoint schema");
+    }
+
+    #[test]
+    fn a_non_string_checkpoint_role_blocks_conversion() {
+        for wrong in [
+            json!(3),
+            json!(true),
+            json!(["status"]),
+            json!({"role": "status"}),
+        ] {
+            let mut broken = bound_checkpoint(2, Value::Null);
+            broken["action"]["locator"]["role"] = wrong.clone();
+            let recorded = rows(&[click_row(1, 100, "开始校验"), broken]);
+            let failure = from_browser_steps(&recorded, &mut 1).unwrap_err();
+            assert_eq!(failure.code, "RECORDING.CHECKPOINT_INVALID", "{wrong}");
+            let checkpoints = failure.details["checkpoints"].as_array().unwrap();
+            assert_eq!(checkpoints[0]["source_row"], 2, "{wrong}");
+            assert_eq!(
+                checkpoints[0]["reason"], "checkpoint element role must be a string",
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_without_a_role_keeps_an_optional_locator() {
+        let mut checkpoint = bound_checkpoint(2, Value::Null);
+        checkpoint["action"]["locator"]
+            .as_object_mut()
+            .unwrap()
+            .remove("role");
+        let recorded = rows(&[click_row(1, 100, "开始校验"), checkpoint]);
+        let batch = from_browser_steps(&recorded, &mut 1).unwrap();
+        let wait = serde_json::to_value(&batch.steps[1]).unwrap();
+        assert_eq!(
+            wait["read"],
+            json!([{"as":"wait2_present","locator":{"name":"校验完成"},"property":"present"}])
+        );
     }
 }

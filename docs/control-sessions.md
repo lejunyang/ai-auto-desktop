@@ -39,32 +39,176 @@ AT-SPI 中心点命中校验无法确认落在新鲜目标子树时返回 `DRIVE
 `effect: not_applied`，不发送输入。重新观察并定位具体叶子节点，或滚动后重试；目标支持键盘动作时也可使用键盘。
 该错误表示命中证明失败；元素缺少动作能力仍返回 `DRIVER.ACTION_UNSUPPORTED`。
 
-### X11 按钮单击节奏
+### X11 输入时序
 
-对前台 X11 窗口内已观察、可见且可用的按钮，可以请求一次无修饰键的物理左键单击。
-指针须从同一 X11 客户窗口内出发，路线、落点和按钮身份在派发时复核。
-`aad do click` 通过 `--human` 启用。NDJSON `act`、MCP `control_act`、`run_steps` 和
-`save_workflow` 使用同一个动作对象。
+X11 的单击、拖放与打字都通过动作对象中的 `input_timing` 显式启用时序。
+control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流使用同一个动作对象。
+选项只作用于这次动作，不受会话配置影响；省略时沿用原有派发和回包，不增加时序回执。
+其他后端在派发前拒绝显式时序选项。
+
+| 动作 | 时序选项 | CLI |
+| --- | --- | --- |
+| 单次、无修饰键的物理左键单击 | `speed` 默认 1、范围 0.5–2；`seed` 为可选的 32 位无符号整数 | `aad do click --human`，可加 `--speed`、`--seed` |
+| 同一 X11 窗口内、无修饰键的物理左键拖放 | 同上；不能与 `path` 同用，`hold_ms` 作为按下后、首个持按移动前的停留 | `aad do drag --human`，可加 `--speed`、`--seed` |
+| `type_text` 的 `keys` 或 `unicode` 模式 | `interval_ms` 为 1–2000 毫秒整数 | `aad do type-text --interval-ms 150` |
+| `type_text` 的拟人节奏 | `speed` 默认 1、范围 0.5–2；可选 `seed`、`typo_correction` | `aad do type-text --human`，可加 `--speed`、`--seed`、`--typo-correction` |
 
 ```json
 {"type":"click","input_timing":{"speed":1.5,"seed":42}}
 ```
 
-`speed` 默认为 1，范围 0.5–2。`seed` 是可选的 32 位无符号整数。相同版本、种子、
-速度和几何条件会生成相同计划。省略种子时生成一次并在回包中给出。也可通过
-`fraction` 指定元素内落点，或通过 `hold_ms` 指定真实按下到释放的时长。
-省略 `input_timing` 时使用原有单击。语义激活用 `invoke`。该选项不受会话配置影响。
-其他后端会在派发前拒绝。X11 helper 须公布 `timed-click-v1`、窗口几何证明和合作取消能力。
+```json
+{"type":"drag","to":{…},"input_timing":{"speed":1.5,"seed":42}}
+```
 
-即时回包的 `backend_result.input_timing` 给出规划器版本、种子、速度和计划时序。
-`run_steps` 与 `run_workflow` 在步骤回包中给出该信息，`aad run` 在 `step_input_timing`
-中按步骤 ID 列出。保存的步骤只有应用选择器、locator 和动作参数。每次回放以新观察
-重新定位按钮，用实时指针和新几何计算轨迹。回包中的计划时间与应用实际接收时间分别测量。
+```json
+{"type":"type_text","mode":"keys","text":"Hello","input_timing":{"interval_ms":150}}
+```
+
+这些动作共用回执字段 `input_timing` 与 `input_progress`。前者记录计划和时序测量，
+后者记录实际派发进度及释放状态。保存的步骤只有应用选择器、locator 和动作参数；
+每次回放都先重新观察和定位，不保存会话引用或运行回执。
+单击回放按实时指针和新几何重算轨迹；拖放回放分别重新观察源和目标两端，再按实时指针和两端几何重算。
+
+| 入口 | 回执位置 |
+| --- | --- |
+| control NDJSON / MCP `control_act` | `data.backend_result.input_timing` 与 `data.backend_result.input.input_progress` |
+| `run_steps` / 非持久化 `run_workflow`（含 recipe 回放和显式内存回退） | `steps[].input_timing` 与 `steps[].input_progress` |
+| `aad run` | `step_input_timing[步骤 ID]`，值为 `{"input_timing":…,"input_progress":…}` |
+| 动作失败 | `error.details.input_timing` 与 `error.details.input_progress`；有时序信息的失败步骤也保留回执 |
+
+单击的 `input_timing` 给出规划器版本、种子、速度、移动数及计划的移动、停稳和持按时长。
+拖放的 `input_timing` 另给出 `approach_ms`、`carry_ms`、`release_settle_ms`、`approach_moves`、
+`carry_moves` 和是否包含过冲；`input_progress` 沿用指针事件字段。
+固定间隔打字的 `input_timing` 给出 `schedule: fixed_interval_v1`、`interval_ms`、`strokes`、
+`planned_ms`、`actual_ms` 和 `late_strokes`。`actual_ms` 测量首次至最后一次发出焦点校验确认的耗时；
+首笔前被拒绝时为 `null`。应用实收时间另由应用记录。
+
+单击要求目标为前台 X11 窗口内已观察、可见且可用的按钮，指针从同一 X11 客户窗口内出发。
+路线、落点和按钮身份在派发时复核。相同规划器版本、种子、速度和几何条件生成相同计划；
+省略种子时生成一次并在回包中给出。`fraction` 可指定元素内落点，
+`hold_ms` 可指定真实按下到释放的时长。语义激活使用 `invoke`。
+helper 须公布 `timed-click-v1`、窗口几何证明和合作取消能力。
 按下和释放前的只读复核耗时分别记录在 `input_progress.press_check_ms` 与
-`input_progress.release_check_ms`。释放前复核计入应用实收的持按时长。
+`input_progress.release_check_ms`；释放前复核计入应用实收的持按时长。
 
-动作中止时，查看 `details.input_progress` 里的移动数、是否尝试按下和按钮释放状态。
-发生过派发而效果未能确认时返回 `effect: unknown`。先重新观察及核对应用状态，再决定后续操作。
+拟人拖放要求源和目标分别来自同一次新鲜观察、落在同一个已证明的 X11 客户窗口内，
+指针也从该客户窗口内出发；`fraction` 和 `to_fraction` 缺省取元素中心。
+规划分两段：先不按键移到源，停稳后按下，再沿持按曲线加速、减速并回正到目标，停稳后抬起。
+曲线按客户区规划，避免弯进标题栏或边框。按下前复核两端身份、几何、可用性和命中；
+按下后途中每个点按 X11 实际命中判定，真实遮挡继续拒绝；抬起前只复核目标。
+显式 `hold_ms` 不随 `speed` 缩放。跨资源、两个顶层窗口、右中键或带修饰键的组合在任何输入前拒绝。
+helper 须公布 `timed-drag-v1`，同时具备 `timed-click-v1` 的指针起点查询、窗口几何证明和合作取消。
+同进程的普通浮层、他进程窗口、伪 DND 类型、旧窗口重映射、查询失败或几何变化都会停发；
+已按下时原地释放并报 `effect: unknown`，不自动重放。
+
+固定间隔打字的每字按下和抬起仍是同一笔原子派发。第一笔不等待；
+后续每笔在计划时刻到达后重新验证焦点控件。某笔明显迟到时，余下计划相应顺延，
+以免补发一串按键。启动时及首笔确认前都按剩余时间检查整张计划。
+
+每个字间的预算取计划间隔与「上一笔窗口回执上限 + 10 毫秒原生派发」中较长的时间，
+再加上焦点复核和 10 毫秒确认交接。最低预算按 10 毫秒复核计算，有余量时复核时限最多为 50 毫秒。
+helper 支持 `text-confirmation-ack-v1` 时，最低预算取两种估算中较大的值：
+一种最多计两个字间，每个按 250 毫秒的窗口回执上限计算；另一种计所有字间，每个按 50 毫秒计算。
+首笔确认前，按实际剩余时间为末笔之前的每一笔选定同一个回执上限。
+预算能容纳全部完整回执时用 250 毫秒，否则缩短，最低为 50 毫秒。
+兼容的旧 helper 在所有字间都使用 250 毫秒的回执上限，预算也按这一上限计算。
+
+上述固定间隔打字预算均为末笔留出 10 毫秒派发和 250 毫秒窗口回执，另留 250 毫秒清理。
+只有末笔使用临时 Unicode 键码时，helper 才在恢复键表前等待该笔的窗口回执。
+首笔前预算不足时返回 `DRIVER.TIMEOUT`，不发按键。
+应用超出分配到的回执时限时停止后续派发，已收到的文字可能保留。
+
+这些动作中止后都应查看 `input_progress`：单击和拖放查看移动数、是否尝试按下和按钮释放状态，
+打字查看 `delivered`、`total` 和 `released`。发生过派发而效果未能确认时返回 `effect: unknown`。
+已写入的文字不会撤销；先重新观察及核对应用状态，再决定后续操作。
+持久化运行沿用写动作拒绝策略；只有调用者显式设置 `fallback_in_memory: true` 时才回退到内存回放。
+
+### X11 分步滚轮
+
+对已观察、可见且可用的滚动容器，`aad do scroll --human` 显式启用分步滚轮。
+`--speed` 默认为 1，范围 0.5–2；`--seed` 接受可选的 u32 种子。control NDJSON、
+MCP `control_act`、`run_steps` 和 `save_workflow` 使用同一动作对象：
+
+```json
+{"type":"scroll","direction":"down","notches":3,"fraction":{"fx":0.5,"fy":0.5},"input_timing":{"speed":1,"seed":42}}
+```
+
+保留四个方向、1–30 档（默认 3 档）及元素内 `fraction`。`input_timing` 对象存在即启用，
+省略时走原有滚轮入口。X11 helper 必须同时提供 `timed-scroll-v1`、窗口几何证明及合作取消能力。
+旧 helper 给出升级原因；Windows、macOS、Wayland、Chromium 与 Firefox 在派发前拒绝此显式模式。
+
+第一档不增加计划等待。规划器版本 1 用固定种子生成后续档间的 25–45 ms 延迟，再除以速度并取整。
+回包 `backend_result.input_timing` 给出实际种子、规划器版本、速度、档数、`intervals_ms` 和
+`planned_duration_ms`，以及固定为 3 的 `verification_group_notches`。种子省略时生成一次并回报。
+同版本、种子、速度和档数得到相同计划。
+分组复核每组 3 档：移动指针前，以及第 1、4、7…档前，做完整 AT-SPI 证明，
+复核容器身份、几何、输入状态、窗口及同窗遮挡与命中。尾组按剩余档数执行。
+组内其余档保留取消和截止检查，并由 helper 每档检查 X11 窗口绑定/PID、客户区落点、
+实际指针位置与按键掩码；每档仍有独立握手和原子派发守卫。
+每档从上一档确认释放后计时等待，复核耗时加入实际档间，后续档不会集中补发。窗口无需获得键盘焦点。
+
+有效时限取请求、步骤、工作流截止和动作开始后 7 秒的最早值，预留 250 ms 清理。
+取消、时间不足或每档 X11 检查失效时停止后续档，只清理本动作拥有的按钮。
+容器身份、几何、输入状态和同窗遮挡变化在下一次完整 AT-SPI 证明时拦截。
+同窗两列表在组内换位时，X11 轻量检查无法区分容器，最多可能向相邻列表误滚 2 档，
+并在下一组首档前停止。这是 N=3 分组复核已接受的风险。
+`backend_result.input.input_progress` 或失败时的 `details.input_progress` 使用 `unit: wheel_detent`：
+`delivered` 是已确认完整派发的档数，`attempted` 包含提交状态未确认的那一档，`total` 是请求档数。
+`pointer_moved` 区分移动后的零档；`released` 表示本动作释放是否确认。
+横向滚轮（X11 按钮 6/7）没有可用于证明释放状态的按钮掩码，`released` 恒为 `false`，
+即使释放事件已提交成功；上下滚轮（按钮 4/5）保留现有回执语义。
+`dispatch_ms` 记录从 helper 开始到各完整档派发确认的单调毫秒数，`check_ms` 单独记录各档复核耗时。
+这些时间描述派发；GTK 收到事件的时间与最终列表位置需独立回读。`effect: unknown` 时先观察实际效果，
+不自动补发剩余档。
+
+保存步骤只保留应用选择器、locator、比例和时序选项，回放从新观察重新定位。
+`run_steps`、`run_workflow` 在对应步骤返回时序和进度；`aad run` 使用 `step_input_timing`。
+原生工作流 `desktop.linux_atspi.pointer_gesture@1` 的 `with` 同样接受 `input_timing`，
+方向和档数仍放在 `scroll` 中。混合录制编译保留 `fraction` 与 `input_timing`，并在回放时先重新观察和查找。
+
+2026-12-05 的 N3-30-batched probe 使用原 GTK 双列表、私有 Xvfb/D-Bus，
+速度 2、种子 42 的 30 档请求完整派发 30/30 档，末档派发确认在 helper 开始后 4005 ms。
+逐档 `check_ms` 呈三档循环：组首 246–738 ms、组内其余档 1–2 ms；对照列表首行保持第 24 行。
+速度只缩放计划等待，组首完整证明及应用调度仍影响实收间隔。
+2026-12-05 的完整 N3 GTK 验收矩阵为 **75 项通过、0 失败**；probe 单独核对预算、派发和列表效果。
+此前 GTK 消费时序断言失败的样本作为历史记录保留。
+同一 provider 的锚定校验 worker 在动作期间保持独占，其他使用它的锚定输入会在派发前拒绝；
+helper 握手中的完整证明次数为 `1 + ceil(notches / 3)`（移动前一次，加每组首档一次），
+每次获取一次证明树，不含动作入口已有的观察与定位。D-Bus 属性读取量仍取决于树规模与定位器。
+完整矩阵结果、历史样本、复现命令和当前时序口径见 [GTK 滚轮验收](testing/x11-timed-scroll.md)。
+GUI 验证须持有 `/tmp/aad-study-gui.lock`，避开 `DISPLAY=:10`。
+
+**X11 拟人打字。** `aad do type-text --human` 为每个字符规划实际持键时长和相邻按下间隔。
+`--speed` 为 0.5–2，默认 1；`--seed` 为无符号 32 位整数，省略时生成并在回执中返回。
+control、MCP、即时步骤、保存工作流及原生 `desktop.linux_atspi.type_text@1` 的 `with` 使用同一对象：
+
+```json
+{"type":"type_text","mode":"keys","text":"AaLLoo!!, .? Zz","input_timing":{"speed":1,"seed":18,"typo_correction":true}}
+```
+
+空对象 `{}` 也显式启用拟人节奏。固定 `{interval_ms}` 与 `speed`、`seed`、`typo_correction` 互斥。
+其他后端在派发前返回 `CONTROL.ACTION_UNSUPPORTED`；X11 helper 必须支持 `timed-typing-v1`。
+保存时保留选项与 locator，回放重新观察和定位。
+
+`--typo-correction` 默认关闭。开启后，打字规划器 v2 在合格动作中按种子以 5% 概率规划至多一次错键、退格和补字。
+只适用于普通单行、非保护、无输入法组合、可映射 ASCII 布局键的 `keys` 动作。
+退格前必须重新证实同一字段的焦点、正文、无选区和插入位置；证明失效则停发并返回部分派发进度。
+`unicode`、非 ASCII 和多行请求使用纠错时在输入前拒绝。
+无法读取文本或插入点、存在选区、无法证明输入法条件时，也在首笔前拒绝。
+纠错要求 helper 的 `timed-typing-correction-v1` 能力，旧的计时 helper 可继续执行关闭纠错的请求。
+`typo_correction.correction_pending` 表示纠错序列尚未完成。最终字段内容仍由独立回读确认。
+
+拟人计划保留每笔持按、按下间隔、窗口确认、焦点复核与 250 毫秒释放预算。
+启动时和首笔确认时都检查剩余预算，确认时限按可用时间在 50–250 毫秒内选择。
+长文可显式提高 `timeout_ms`，上限仍为 30000；超预算先拒绝整段。
+迟到会顺延后续间隔，每笔按下前仍重新验证原元素。
+
+`backend_result.input_timing` 的 `schedule=timed_typing_v1` 回报实际 seed、打字规划器版本、速度、计划耗时、
+实测持按和间隔摘要、已派发计数、阶段及释放状态。计划时间和应用事件时间分别保留。
+即时与保存步骤按 step id 带上回执；失败回执也保留进度。回执不包含正文、字符、键码或坐标。
+
+[待验证] 拟人打字的 GTK 实收时序、纠错最终文本、失焦隔离和取消释放，需在独立 Xvfb/D-Bus/GTK 环境串行验收。
 
 Chromium/CDP 键盘：先聚焦被观察元素并确认焦点（含开放 shadow root 内的深层焦点）和文档焦点都在它上面，再发键。
 `type_text` 只在可编辑节点上提供，逐字符发送，每个字符前重新确认焦点，焦点移走即以 `CONTROL.FOCUS_LOST`
@@ -194,7 +338,13 @@ JavaScript 对话框（alert/confirm/prompt/beforeunload）：会话连接每个
 下载：浏览器级连接建立时（第一次 `targets` 或标签页动作）用 `Browser.setDownloadBehavior`（`allow`，`eventsEnabled`）
 把下载放进本会话专用的临时目录 `aad-downloads-<uuid>`，并只缓冲 `Browser.downloadWillBegin/downloadProgress` 事件。
 MCP `browser_storage`（只读）列出某个页面或 frame 资源的 cookie（name、domain、path、expires、session、http_only、secure、same_site、size）和其 origin 的 localStorage 键及值长度；cookie 值只在服务端以 `--allow-cookie-values` 启动时给出（`control_capabilities` 的 `cookie_values`），storage 值从不给出。
-MCP `browser_network`（只读）列出页面自本会话连接以来最近的请求（每页最多 500 条，`dropped` 计遗忘数）：method、url（去掉凭据、fragment 和敏感查询值）、类型、状态（pending/finished/failed/redirected）、HTTP 状态、MIME、耗时与大小；`include_bodies` 时完成的文本响应带最多 4096 字符正文，JSON 敏感字段打码。只看页面 session 的 Network，OOPIF 内部发出的请求不在其中（限制）。
+MCP `browser_network`（只读）使用 `control_targets` 返回的 `resource_id`。页面主资源汇总该页可读取的 frame，返回 `scope: "page"`。iframe 资源只返回该 frame，顶层带 `scope: "frame"` 和所选 `frame_id`。请求条目带自己的来源 `frame_id`，以及 `frame_state`（`live`、`detached`、`unknown`）。来源缺失时 `frame_id` 为 `null`，只进入页面汇总。已验证可读的 frame 分离后，其请求可留在页面缓存中。
+
+查询先按范围和授权过滤，再取最近 `limit` 条，按发生顺序返回。MCP 默认 50，范围 1–500。`summary.counts_over` 表示摘要统计返回的条目，`omitted_by_limit` 统计所选范围内超出条数限制的条目。`held`、`seen`、`evicted_requests`（也称 `dropped`）和 `dropped_events` 按页统计，缓存每页最多 500 条。文档授权或会话资源白名单过滤掉的缓存条目计入 `withheld_by_grant`。配置资源白名单后，使用 CDP 提供的来源 frame 或同一 CDP 会话中明确关联的请求核实归属。无法核实归属的条目也计入 `withheld_by_grant`。
+
+请求按采集时的文档及其嵌入关系核验，查询时再检查该 frame 的当前授权。frame 导航提交后，受影响子树的旧授权失效。对话框阻塞时使用页面范围和仍然有效的已核验授权，`frame_access_checked` 为 `false`。此时请求 iframe 范围会带 `frame_scope_unavailable`。
+
+请求 URL 移除凭据、fragment 和敏感查询值。`include_bodies` 默认关闭，开启后完成的文本响应可带最多 4096 字符正文，JSON 敏感字段打码。原请求会话结束后，仍在页面中的 frame 返回 `body_unavailable: "request session ended"`，已分离的 frame 返回 `"frame detached"`。浏览器从页面会话启用 Network 时开始采集，同进程 frame 使用所在会话。独立进程 iframe 在附着并验证文档授权后单独开启 Network，开启前的请求无法补采。回包的 `collection` 说明这些采集起点。
 
 MCP `browser_downloads`（只读，`--allow-input` 不需要）列出 `directory`、`tracking`（是否正在把下载放进该目录，否则原因在 `reason`）
 和每个下载的 `guid`、`url`、`suggested_filename`、`state`（in_progress/completed/canceled）、`received_bytes`、`total_bytes`、
@@ -437,9 +587,10 @@ Windows 的 outline 和 overview 直接复用本次观察的 driver 快照，不
 
 `find` 的定位器：`role`、`name`、`node_id` 在所有 provider 上精确匹配；`value`、`automation_id`、
 `class_name`、`framework_id`、`states`、`match`（exact/contains）、`within`、`near`、`nth` 由 Windows
-driver 求值；浏览器页面求值 `value`、`states`、`match`（contains 不区分大小写）、`within`（另一个必须唯一的定位器，或 overview 的区域名作 `name`）和 `nth`（1 起，或 first/last，按屏幕从上到下、从左到右计数，在 `within` 内计数），对 `automation_id`、`class_name`、`framework_id`、`near` 返回 `CONTROL.LOCATOR_UNSUPPORTED` 并点名字段；其他 provider 对扩展字段一律返回 `CONTROL.LOCATOR_UNSUPPORTED`，不会悄悄忽略。匹配多个时返回
+driver 求值；浏览器页面求值 `value`、`states`、`match`（contains 不区分大小写）、`within`（另一个必须唯一的定位器，或 overview 的区域名作 `name`）和 `nth`（1 起，或 first/last，按屏幕从上到下、从左到右计数，在 `within` 内计数），对 `automation_id`、`class_name`、`framework_id`、`near` 返回 `CONTROL.LOCATOR_UNSUPPORTED` 并点名字段；
+Linux AT-SPI 在 `role`、`name` 之外还求值 `within`：`{"name": …, "role": …}` 精确匹配一个命名容器（name 必填、role 可省），先在未截断的观察里确认容器唯一，再在它的子树里按原生身份去重找唯一叶子；容器或叶子任一层缺失返回 `DRIVER.NOT_FOUND`（`details.layer` 标出哪层），重名返回 `DRIVER.AMBIGUOUS`（同样带 `layer`，候选带最近的有名祖先），`within` 只接受单个对象；其他 provider 对扩展字段一律返回 `CONTROL.LOCATOR_UNSUPPORTED`，不会悄悄忽略。匹配多个时返回
 `CONTROL.AMBIGUOUS`（浏览器和 macOS AX；Windows 为 `DRIVER.AMBIGUOUS_MATCH`，Linux AT-SPI 为 `DRIVER.AMBIGUOUS`）并在 `details.candidates` 列出候选；
-`expect: optional` 时找不到返回 `found: false` 而不是错误，多个匹配仍然报错。
+`expect: optional` 时找不到返回 `found: false` 而不是错误，多个匹配仍然报错。带 `within` 命中的节点，之后的 capture 和写操作会用同一限定复核容器与叶子的原生身份，容器换名、叶子搬离子树或观察过期时报 `DRIVER.STALE_SNAPSHOT`。
 
 `wait` 由会话用 observe 与 find 反复实现，不依赖 provider，所以桌面与浏览器都有：给 `resource_id`、`locator` 和
 `condition`（`appears` 恰好一个匹配；`disappears` 没有匹配；`state` 恰好一个匹配且其 `states` 等于给出的
@@ -713,7 +864,8 @@ PipeWire/libei 消费、窗口身份与命中证明仍待实现。结果缓存�
 {"request_id":"network-1","session_id":"响应中的会话ID","timeout_ms":3000,"operation":{"method":"browser_network","resource_id":"targets返回的资源ID","limit":50}}
 ```
 
-`browser_network` 也可通过既有 `control serve/connect` 读取。limit 必须在 1–500，
-返回脱敏请求、摘要、覆盖区间与分层丢失计数；此协议入口不读取响应正文。
-采集从该会话附加页面开始，无法追回启动 CLI 之前的事件。保持进程运行并重复读取以延续采集。
+`browser_network` 也可通过既有 `control serve/connect` 读取。显式传 `limit`，范围 1–500。
+主资源返回页面汇总，iframe 资源返回该 frame。回包带 `scope` 和请求来源 `frame_id`。
+`omitted_by_limit` 按范围统计，缓存和事件丢失计数按页统计。此协议入口仅返回请求元数据和摘要。
+保持进程运行以延续采集。独立进程 iframe 从验证授权并开启其 Network 域后开始采集。
 结束时发送 `close`；附加的用户浏览器不会被关闭。

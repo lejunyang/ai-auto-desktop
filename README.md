@@ -115,8 +115,11 @@ aad do focus     99e160f2 --role Edit
 ```
 
 定位参数：`--role`、`--name` 在所有平台精确匹配；`--automation-id`、`--contains`、`--protected`、
-`--nth`、`--near`（配 `--side`、`--within`）、`--in`（配 `--in-role`）和 `--locator <JSON>` 由 Windows driver 求值，
-其他平台会明确拒绝。匹配多个时报错并列出候选，不会“取第一个”；`find --optional` 用来问“它还在吗”。
+`--nth`、`--near`（配 `--side`、`--within`）和 `--locator <JSON>` 由 Windows driver 求值，
+其他平台会明确拒绝。`--in`（配 `--in-role`）在 Windows 与 Linux AT-SPI 上都可用：Linux 上它精确匹配一个
+命名容器，先在未截断的观察里确认容器唯一，再在它的子树里找唯一叶子，例如
+`aad find <resource> --role push_button --name '详情' --in '库存面板' --in-role panel`。
+匹配多个时报错并列出候选，不会“取第一个”；`find --optional` 用来问“它还在吗”，但容器或叶子重名仍然报歧义。
 Linux（KDE/X11）上 key、scroll、hover、drag 和带选项的 click 经 XTest helper 执行；macOS 上经签名的 AX helper 用 CGEvent 执行，要求目标应用在前台（macOS 部分尚未在真机验证）。
 
 ## 录制操作
@@ -309,6 +312,7 @@ aad mcp --allow-input    # 由启动它的人授予输入
   支持局部观察时可用 `scope_target` 从已有元素缩小范围。
 - `control_find` 只返回唯一一个节点；匹配多个时报错并列出候选。定位器支持 role、name、node_id，
   Windows 上还支持 automation_id、class_name、value、states、`match: contains`、`within`、`near`、`nth`；
+  Linux AT-SPI 支持 `within`（`{"name": …, "role": …}`，name 必填、role 可省，均精确匹配，容器须唯一）；
   浏览器支持 value、states、`match`、`within`、`nth`；各 provider 对未支持字段明确拒绝，不会忽略。
   `expect: optional` 用来问"这个东西没了吗"。
 - `control_wait` 反复观察一个目标，直到定位到的元素出现（`appears`）、消失（`disappears`）或达到给定 `states`（`state`），
@@ -344,7 +348,7 @@ aad mcp --allow-input --provider browser.firefox_bidi --browser-bidi-port 9223
 `browser_open` 带 `record` 时在打开网址之前就开始记录。这些是过程数据，据此写技能、筛接口由 Agent 自己做。
 `browser_downloads`（只读）列出浏览器下载到本会话专用目录的文件：网址、建议文件名、状态、字节数和保存路径。
 `browser_storage`（只读）列出一个页面/frame 资源的 cookie 名称与属性及 localStorage 键（cookie 值需服务端 `--allow-cookie-values`）；
-`browser_network`（只读）列出页面最近的请求（状态、MIME、耗时，可选带打码后的正文）。控制动作另有 `emulate`（desktop/tablet/mobile/reset 与配色）和 `clear_site_data`，
+`browser_network`（只读）按页面资源汇总可读取的 frame，按 iframe 资源查询该 frame。请求带来源 `frame_id`、状态、MIME 和耗时，MCP 可选读取打码后的文本正文。控制动作另有 `emulate`（desktop/tablet/mobile/reset 与配色）和 `clear_site_data`，
 `control_observe` 的 `view.mode` 另有 `text`（页面或区域的可见文字与表格）。
 
 一个例子：打开浏览器到登录页 → `control_capture` 二维码发给人扫 → 隔几秒比对 digest，变了就重发 →

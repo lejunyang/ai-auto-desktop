@@ -74,7 +74,7 @@ pub(super) struct ObservedClick<'a> {
     pub(super) deadline: Instant,
 }
 
-fn inclusive_bounds(bounds: Bounds) -> Result<ClickBounds, AutomationError> {
+pub(super) fn inclusive_bounds(bounds: Bounds) -> Result<ClickBounds, AutomationError> {
     let max = |start: i32, size| {
         i32::checked_sub(size, 1)
             .filter(|size| *size >= 0)

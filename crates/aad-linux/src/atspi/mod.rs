@@ -5,6 +5,7 @@
 //! accessibility D-Bus with pure-Rust `zbus`; no Python worker is involved.
 
 use aad_core::AutomationError;
+use aad_platform::input_timing::{typing_options_schema, InputTiming};
 use aad_plugin::{manifest, CapabilityManifest};
 use aad_runtime::{ArtifactStore, CancellationToken, Provider};
 use serde_json::{json, Map, Value};
@@ -15,9 +16,14 @@ use std::time::{Duration, Instant};
 
 mod cross_resource;
 mod timed_click;
+mod timed_drag;
+mod timed_scroll;
 pub use cross_resource::{DragBetweenEndpoint, DragBetweenRequest};
 #[doc(hidden)]
 pub use timed_click::{TimedClickOptions, TimedClickRequest, TimedClickValidation};
+#[doc(hidden)]
+pub use timed_drag::{TimedDragOptions, TimedDragRequest, TimedDragValidation};
+pub use timed_scroll::TimedScrollRequest;
 
 pub const PROVIDER_NAME: &str = "desktop.linux_atspi";
 pub const PROVIDER_VERSION: &str = "0.1.0";
@@ -29,6 +35,7 @@ const DEFAULT_MAX_NODES: usize = 1000;
 const MAX_DEPTH: u32 = 128;
 const MAX_NODES: usize = 5000;
 const MAX_CANDIDATE_SUMMARIES: usize = 10;
+const MAX_WITHIN_CONTAINERS: usize = 8;
 const WRITE_ACTIONS: &[&str] = &[
     "activate",
     "close_window",
@@ -90,6 +97,27 @@ pub struct WindowAnchor {
     pub native: NativeRef,
     pub bounds: Bounds,
     x11: Option<X11WindowBinding>,
+}
+
+/// Explicit timed input bound to a freshly resolved AT-SPI element.
+pub struct TimedTextRequest<'a> {
+    pub target: &'a NativeRef,
+    pub window: Option<&'a WindowAnchor>,
+    pub text: &'a str,
+    pub keys: bool,
+    pub process_id: u32,
+    pub deadline: Instant,
+    pub seed: Option<u32>,
+    pub speed: f64,
+    pub typo_correction: bool,
+}
+
+fn timed_typing_unavailable() -> AutomationError {
+    driver_error(
+        "DRIVER.ACTION_UNSUPPORTED",
+        "Linux XTest helper is missing timed-typing-v1",
+    )
+    .with_detail("required_feature", json!("timed-typing-v1"))
 }
 
 /// Private platform state returned by the Linux backend for this observation.
@@ -191,6 +219,12 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturePurpose {
+    Observation,
+    ScrollProof,
+}
+
 pub trait AtspiBackend: Send + Sync {
     #[doc(hidden)]
     fn observe_x11_windows(
@@ -286,6 +320,19 @@ pub trait AtspiBackend: Send + Sync {
             "scoped capture is unavailable",
         ))
     }
+    /// A fresh complete tree for scroll identity, protection and hit proof.
+    /// Backends without a proof projection retain the ordinary full capture.
+    fn capture_scroll_proof(
+        &self,
+        application: &Map<String, Value>,
+        _root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        deadline: Instant,
+        _purpose: CapturePurpose,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        self.capture(application, max_depth, max_nodes, deadline)
+    }
     fn focus(
         &self,
         target: &NativeRef,
@@ -334,6 +381,7 @@ pub trait AtspiBackend: Send + Sync {
         _text: &str,
         _process_id: u32,
         _deadline: Instant,
+        _interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
         Err(driver_error(
             "DRIVER.ACTION_UNSUPPORTED",
@@ -349,11 +397,22 @@ pub trait AtspiBackend: Send + Sync {
         _text: &str,
         _process_id: u32,
         _deadline: Instant,
+        _interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
         Err(driver_error(
             "DRIVER.ACTION_UNSUPPORTED",
             "layout-aware key typing is unavailable",
         ))
+    }
+    fn check_timed_typing_support(
+        &self,
+        _correction: bool,
+        _deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        Err(timed_typing_unavailable())
+    }
+    fn type_text_timed(&self, _request: TimedTextRequest<'_>) -> Result<Value, AutomationError> {
+        Err(timed_typing_unavailable())
     }
     fn pointer_click(
         &self,
@@ -387,6 +446,22 @@ pub trait AtspiBackend: Send + Sync {
     #[doc(hidden)]
     fn timed_click(&self, _request: TimedClickRequest<'_>) -> Result<Value, AutomationError> {
         Err(timed_click::unsupported())
+    }
+    #[doc(hidden)]
+    fn check_timed_drag_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+        Err(timed_drag::unsupported())
+    }
+    #[doc(hidden)]
+    fn timed_drag(&self, _request: TimedDragRequest<'_>) -> Result<Value, AutomationError> {
+        Err(timed_drag::unsupported())
+    }
+
+    fn check_timed_scroll_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+        Err(timed_scroll::unsupported())
+    }
+
+    fn timed_scroll(&self, _request: TimedScrollRequest<'_>) -> Result<Value, AutomationError> {
+        Err(timed_scroll::unsupported())
     }
     fn pointer_click_in_window(
         &self,
@@ -1036,7 +1111,7 @@ impl AtspiProvider {
         deadline: Instant,
         pinned: Option<&WindowAnchor>,
     ) -> Result<Record, AutomationError> {
-        let mut raw = match scope.as_ref() {
+        let raw = match scope.as_ref() {
             Some(scope) => {
                 self.backend
                     .capture_scope(selector, &scope.root, max_depth, max_nodes, deadline)?
@@ -1045,6 +1120,20 @@ impl AtspiProvider {
                 .backend
                 .capture(selector, max_depth, max_nodes, deadline)?,
         };
+        self.record_capture(raw, selector, max_depth, max_nodes, scope, deadline, pinned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_capture(
+        &self,
+        mut raw: BackendSnapshot,
+        selector: &Map<String, Value>,
+        max_depth: u32,
+        max_nodes: usize,
+        scope: Option<Scope>,
+        deadline: Instant,
+        pinned: Option<&WindowAnchor>,
+    ) -> Result<Record, AutomationError> {
         if raw.nodes.len() > max_nodes {
             return Err(driver_error(
                 "DRIVER.ACTION_FAILED",
@@ -1313,6 +1402,7 @@ impl AtspiProvider {
         .to_string();
         let locator = parse_locator(args.get("locator"))?;
         let expected = resolve(record, &locator, deadline)?;
+        let expected_containers = resolve_within(record, &locator, deadline)?;
         let expected_id = expected["node_id"].as_str().expect("normalized node id");
         if !record.members.contains(&node_id)
             || !record.handles.contains_key(&node_id)
@@ -1335,6 +1425,27 @@ impl AtspiProvider {
                 error
             }
         })?;
+        let fresh_containers = resolve_within(fresh, &locator, deadline).map_err(|error| {
+            if matches!(error.code.as_str(), "DRIVER.NOT_FOUND" | "DRIVER.AMBIGUOUS") {
+                stale("the container named by within no longer resolves uniquely").with_cause(error)
+            } else {
+                error
+            }
+        })?;
+        if expected_containers.len() != fresh_containers.len() {
+            return Err(stale("the containers named by within changed"));
+        }
+        for (before, after) in expected_containers.iter().zip(&fresh_containers) {
+            let before_id = before["node_id"].as_str().expect("normalized node id");
+            let after_id = after["node_id"].as_str().expect("normalized node id");
+            if record.handles.get(before_id) != fresh.handles.get(after_id)
+                || record.fingerprints.get(before_id) != fresh.fingerprints.get(after_id)
+            {
+                return Err(stale(
+                    "the container named by within resolved to a different native target",
+                ));
+            }
+        }
         let fresh_id = resolved["node_id"]
             .as_str()
             .expect("normalized node id")
@@ -1434,7 +1545,7 @@ impl AtspiProvider {
             allowed.push("text");
         }
         match action {
-            "type_text" => allowed.push("mode"),
+            "type_text" => allowed.extend(["mode", "input_timing"]),
             "pointer_click" => allowed.extend(["button", "position"]),
             "pointer_gesture" => allowed.extend([
                 "button",
@@ -1455,11 +1566,37 @@ impl AtspiProvider {
                 "modifiers",
                 "hold_ms",
                 "path",
+                "input_timing",
             ]),
             "key_chord" => allowed.extend(["keys", "hold_ms"]),
             _ => {}
         }
         only_keys(args, &allowed)?;
+        let (type_timing, timing) = match action {
+            "type_text" => (
+                args.get("input_timing")
+                    .map(|value| {
+                        serde_json::from_value::<InputTiming>(value.clone())
+                            .map_err(|error| invalid(error.to_string()))
+                    })
+                    .transpose()?,
+                None,
+            ),
+            "pointer_gesture" => (
+                None,
+                args.get("input_timing")
+                    .map(TimedClickOptions::parse)
+                    .transpose()?,
+            ),
+            _ => (None, None),
+        };
+        let drag_timing = if action == "drag" {
+            args.get("input_timing")
+                .map(TimedDragOptions::parse)
+                .transpose()?
+        } else {
+            None
+        };
         let type_keys = if action == "type_text" {
             match args.get("mode") {
                 None | Some(Value::Null) => false,
@@ -1470,6 +1607,23 @@ impl AtspiProvider {
         } else {
             false
         };
+        if let Some(timing) = type_timing {
+            timing
+                .validate_text(type_keys, ordinary_text(args.get("text"))?)
+                .map_err(invalid)?;
+            if matches!(timing, InputTiming::Timed { .. }) {
+                self.backend.check_timed_typing_support(
+                    matches!(
+                        timing,
+                        InputTiming::Timed {
+                            typo_correction: Some(true),
+                            ..
+                        }
+                    ),
+                    deadline,
+                )?;
+            }
+        }
         let path = if action == "drag" {
             parse_drag_path(args)?
         } else {
@@ -1482,23 +1636,34 @@ impl AtspiProvider {
         };
         let modifiers = parse_modifiers(args.get("modifiers"))?;
         let hold_ms = parse_hold_ms(args.get("hold_ms"))?;
-        let timing = args
-            .get("input_timing")
-            .map(TimedClickOptions::parse)
-            .transpose()?;
         if timing.is_some() {
-            if gesture
-                != Some(Gesture::Click {
+            match gesture {
+                Some(Gesture::Click {
                     button: 1,
                     count: 1,
-                })
-                || !modifiers.is_empty()
-            {
-                return Err(invalid(
-                    "input_timing requires a single unmodified left click",
-                ));
+                }) if modifiers.is_empty() => {
+                    self.backend.check_timed_click_support(deadline)?;
+                }
+                Some(Gesture::Wheel { .. }) => self.backend.check_timed_scroll_support(deadline)?,
+                _ => {
+                    return Err(invalid(
+                        "input_timing requires a single unmodified left click or scroll",
+                    ))
+                }
             }
-            self.backend.check_timed_click_support(deadline)?;
+        }
+        if drag_timing.is_some() {
+            if !path.is_empty() {
+                return Err(invalid("input_timing cannot be combined with drag.path"));
+            }
+            if !matches!(
+                args.get("button").and_then(Value::as_str),
+                None | Some("left")
+            ) || !modifiers.is_empty()
+            {
+                return Err(invalid("input_timing requires an unmodified left drag"));
+            }
+            self.backend.check_timed_drag_support(deadline)?;
         }
         if hold_ms.is_some()
             && gesture.is_some_and(|gesture| !matches!(gesture, Gesture::Click { count: 1, .. }))
@@ -1590,6 +1755,7 @@ impl AtspiProvider {
         // The destination of a drag is re-verified exactly like the source.
         let mut qt_drop = None;
         let mut destination_window = None;
+        let mut destination_id = None;
         let destination = if action == "drag" {
             let mut to_args = Map::new();
             to_args.insert(
@@ -1607,6 +1773,7 @@ impl AtspiProvider {
                 Self::revalidate_target(&to_args, observed, &fresh, deadline)?;
             revalidate_x11_window(observed, &observed_to_id, &fresh, &to_id)?;
             destination_window = input_window(&fresh, &to_id);
+            destination_id = Some(to_id.clone());
             if node["provenance"]["wayland_input_window"].is_string() {
                 if !path.is_empty() || hold_ms.is_some() {
                     return Err(driver_error(
@@ -1720,12 +1887,21 @@ impl AtspiProvider {
                     .as_ref()
                     .map(|(record, id)| (record, id.as_str()))
                     .unwrap_or((&now, id.as_str()));
+                // After the press the toolkit's feedback icon can cover the
+                // path; the X11 helper has proven top-level stacking for those
+                // segments, so AT-SPI only checks inside the bound window. The
+                // index-0 preflight keeps the whole-tree check.
+                let hit_window = if index >= 1 {
+                    expected_window.as_ref().map(|window| &window.native)
+                } else {
+                    None
+                };
                 for point in checked {
                     validator.validate_path_point(
                         visibility,
                         visibility_id,
                         *point,
-                        None,
+                        hit_window,
                         deadline,
                     )?;
                 }
@@ -1752,9 +1928,9 @@ impl AtspiProvider {
             }
         };
         let result = (|| {
-            // Timed clicks report the helper's actual dispatch boundary.
+            // Timed actions report the helper's actual dispatch boundary.
             // Their planning and deadline checks can still refuse all input.
-            dispatched = timing.is_none();
+            dispatched = timing.is_none() && drag_timing.is_none();
             match action {
                 "focus" => self.backend.focus(&native, window.as_ref(), deadline),
                 "invoke" => match node["provenance"]["native_invoke_name"].as_str() {
@@ -1768,6 +1944,29 @@ impl AtspiProvider {
                 "type_text" => {
                     let text = ordinary_text(args.get("text"))?;
                     let process = process_id(&node, &fresh)?;
+                    let interval = match type_timing {
+                        None => None,
+                        Some(InputTiming::Fixed { interval_ms }) => {
+                            Some(Duration::from_millis(interval_ms.into()))
+                        }
+                        Some(InputTiming::Timed {
+                            seed,
+                            speed,
+                            typo_correction,
+                        }) => {
+                            return self.backend.type_text_timed(TimedTextRequest {
+                                target: &native,
+                                window: window.as_ref(),
+                                text,
+                                keys: type_keys,
+                                process_id: process,
+                                deadline,
+                                seed,
+                                speed: speed.unwrap_or(1.0),
+                                typo_correction: typo_correction.unwrap_or(false),
+                            });
+                        }
+                    };
                     if type_keys {
                         self.backend.type_text_keys(
                             &native,
@@ -1775,10 +1974,17 @@ impl AtspiProvider {
                             text,
                             process,
                             deadline,
+                            interval,
                         )
                     } else {
-                        self.backend
-                            .type_text(&native, window.as_ref(), text, process, deadline)
+                        self.backend.type_text(
+                            &native,
+                            window.as_ref(),
+                            text,
+                            process,
+                            deadline,
+                            interval,
+                        )
                     }
                 }
                 "pointer_click" => {
@@ -1803,7 +2009,7 @@ impl AtspiProvider {
                     click(point)
                 }
                 "pointer_gesture" if let Some(timing) = timing => {
-                    self.dispatch_timed_click(timed_click::ObservedClick {
+                    let observed = timed_click::ObservedClick {
                         args,
                         fresh: &fresh,
                         id: &fresh_id,
@@ -1814,7 +2020,12 @@ impl AtspiProvider {
                         hold_ms,
                         timing,
                         deadline,
-                    })
+                    };
+                    if let Some(Gesture::Wheel { button, notches }) = gesture {
+                        self.dispatch_timed_scroll(observed, button, notches)
+                    } else {
+                        self.dispatch_timed_click(observed)
+                    }
                 }
                 "pointer_gesture"
                     if gtk_pointer && matches!(gesture, Some(Gesture::Click { .. })) =>
@@ -1854,6 +2065,26 @@ impl AtspiProvider {
                             return Err(invalid("drag.button must be left, middle or right"));
                         }
                     };
+                    if let Some(timing) = drag_timing {
+                        let destination_id = destination_id
+                            .clone()
+                            .ok_or_else(|| stale("missing drag destination"))?;
+                        return self.dispatch_timed_drag(timed_drag::ObservedDrag {
+                            args,
+                            fresh: &fresh,
+                            id: &fresh_id,
+                            node: &node,
+                            target: &native,
+                            window: window.as_ref(),
+                            destination_window: destination_window.as_ref(),
+                            destination_id: &destination_id,
+                            source: pointer.expect("drag source"),
+                            destination: destination.expect("drag destination"),
+                            hold_ms,
+                            timing,
+                            deadline,
+                        });
+                    }
                     if let Some((points, validate)) = path_plan {
                         return self.backend.drag_path(
                             DragPathRequest {
@@ -2825,9 +3056,13 @@ fn parse_locator(value: Option<&Value>) -> Result<Map<String, Value>, Automation
         "states",
         "actions",
         "match",
+        "within",
     ];
     only_keys(object, &allowed)?;
-    if object.keys().all(|key| key == "match") {
+    if object
+        .keys()
+        .all(|key| matches!(key.as_str(), "match" | "within"))
+    {
         return Err(invalid("locator requires at least one selection condition"));
     }
     if object.get("match").is_some_and(|value| value != "exact") {
@@ -2899,7 +3134,56 @@ fn parse_locator(value: Option<&Value>) -> Result<Map<String, Value>, Automation
         }
         result.insert("actions".into(), value.clone());
     }
+    if let Some(value) = object.get("within") {
+        result.insert("within".into(), parse_within(value)?);
+    }
     Ok(result)
+}
+
+/// A container filter: `{name, role?}`, or 1..8 of them that must all hold.
+/// Normalized to an array either way so matching has one shape to read.
+fn parse_within(value: &Value) -> Result<Value, AutomationError> {
+    let conditions: Vec<&Value> = match value {
+        Value::Object(_) => vec![value],
+        Value::Array(items) if (1..=MAX_WITHIN_CONTAINERS).contains(&items.len()) => {
+            items.iter().collect()
+        }
+        Value::Array(_) => {
+            return Err(invalid(
+                "locator.within must hold between 1 and 8 containers",
+            ))
+        }
+        _ => {
+            return Err(invalid(
+                "locator.within must be a container object or an array of them",
+            ))
+        }
+    };
+    let mut parsed = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        let condition = condition
+            .as_object()
+            .ok_or_else(|| invalid("locator.within must describe a container"))?;
+        only_keys(condition, &["name", "role"])?;
+        let mut container = Map::new();
+        container.insert(
+            "name".into(),
+            json!(required_string(
+                condition
+                    .get("name")
+                    .ok_or_else(|| invalid("locator.within.name is required"))?,
+                "locator.within.name"
+            )?),
+        );
+        if let Some(role) = condition.get("role") {
+            container.insert(
+                "role".into(),
+                json!(required_string(role, "locator.within.role")?),
+            );
+        }
+        parsed.push(Value::Object(container));
+    }
+    Ok(Value::Array(parsed))
 }
 
 fn node_matches(node: &Value, locator: &Map<String, Value>) -> bool {
@@ -2953,42 +3237,185 @@ fn resolve(
     locator: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, AutomationError> {
+    let containers = resolve_within(record, locator, deadline)?;
+    let scoped = if containers.is_empty() {
+        None
+    } else {
+        let mut allowed: Option<BTreeSet<String>> = None;
+        for container in &containers {
+            let id = container["node_id"].as_str().expect("normalized node id");
+            let subtree = descendants(record, id);
+            allowed = Some(match allowed {
+                None => subtree,
+                Some(current) => current.intersection(&subtree).cloned().collect(),
+            });
+        }
+        let mut allowed = allowed.expect("at least one container");
+        // A container is not its own descendant, even if it also matches the
+        // leaf conditions.
+        for container in &containers {
+            allowed.remove(container["node_id"].as_str().expect("normalized node id"));
+        }
+        Some(allowed)
+    };
     let mut candidates = Vec::new();
     for node in record.public["nodes"].as_array().expect("normalized nodes") {
         remaining(deadline, false)?;
-        if record
-            .members
-            .contains(node["node_id"].as_str().expect("normalized node id"))
-            && node_matches(node, locator)
-        {
-            // Multiple tree paths can expose the same accessible. Collapse only
-            // identical native identities with identical identity fingerprints.
+        let id = node["node_id"].as_str().expect("normalized node id");
+        if !record.members.contains(id) || !node_matches(node, locator) {
+            continue;
+        }
+        if scoped.as_ref().is_some_and(|allowed| !allowed.contains(id)) {
+            continue;
+        }
+        // Multiple tree paths can expose the same accessible. Collapse only
+        // identical native identities with identical identity fingerprints.
+        if candidates.iter().any(|candidate: &Value| {
+            let other = candidate["node_id"].as_str().expect("normalized node id");
+            record.handles.get(id) == record.handles.get(other)
+                && record.fingerprints.get(id) == record.fingerprints.get(other)
+        }) {
+            continue;
+        }
+        candidates.push(node.clone());
+    }
+    match candidates.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => {
+            let mut failure = driver_error("DRIVER.NOT_FOUND", "locator matched no node");
+            if scoped.is_some() {
+                failure = failure.with_detail("layer", json!("target"));
+                if let Some(within) = within_detail(locator) {
+                    failure = failure.with_detail("within", within);
+                }
+            }
+            Err(failure)
+        }
+        many => Err(ambiguous_error(
+            record,
+            many,
+            "target",
+            within_detail(locator),
+        )),
+    }
+}
+
+/// The failing container as a caller wrote it, not the normalized array.
+fn within_detail(locator: &Map<String, Value>) -> Option<Value> {
+    locator.get("within").map(|within| match within.as_array() {
+        Some(items) if items.len() == 1 => items[0].clone(),
+        _ => within.clone(),
+    })
+}
+
+/// Each `within` condition must name exactly one container among the observed
+/// scope members. The leaf is then searched only in the intersection of their
+/// subtrees.
+fn resolve_within(
+    record: &Record,
+    locator: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Vec<Value>, AutomationError> {
+    let Some(conditions) = locator.get("within").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut containers = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        remaining(deadline, false)?;
+        let wanted = condition.as_object().expect("normalized within condition");
+        let mut matching: Vec<Value> = Vec::new();
+        for node in record.public["nodes"].as_array().expect("normalized nodes") {
             let id = node["node_id"].as_str().expect("normalized node id");
-            if candidates.iter().any(|candidate: &Value| {
-                let other = candidate["node_id"].as_str().expect("normalized node id");
+            if !record.members.contains(id) || !node_matches(node, wanted) {
+                continue;
+            }
+            if matching.iter().any(|other| {
+                let other = other["node_id"].as_str().expect("normalized node id");
                 record.handles.get(id) == record.handles.get(other)
                     && record.fingerprints.get(id) == record.fingerprints.get(other)
             }) {
                 continue;
             }
-            candidates.push(node.clone());
+            matching.push(node.clone());
+        }
+        match matching.as_slice() {
+            [only] => containers.push(only.clone()),
+            [] => {
+                return Err(driver_error(
+                    "DRIVER.NOT_FOUND",
+                    "the container named by within matched no node",
+                )
+                .with_detail("layer", json!("container"))
+                .with_detail("within", condition.clone()))
+            }
+            many => {
+                return Err(ambiguous_error(
+                    record,
+                    many,
+                    "container",
+                    Some(condition.clone()),
+                ))
+            }
         }
     }
-    match candidates.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(driver_error("DRIVER.NOT_FOUND", "locator matched no node")),
-        many => Err(
-            driver_error("DRIVER.AMBIGUOUS", "locator matched multiple nodes")
-                .with_detail("candidate_count", json!(many.len()))
-                .with_detail(
-                    "candidates",
-                    json!(many
-                        .iter()
-                        .take(MAX_CANDIDATE_SUMMARIES)
-                        .collect::<Vec<_>>()),
-                ),
+    Ok(containers)
+}
+
+fn ambiguous_error(
+    record: &Record,
+    matches: &[Value],
+    layer: &str,
+    within: Option<Value>,
+) -> AutomationError {
+    let mut failure = driver_error(
+        "DRIVER.AMBIGUOUS",
+        format!(
+            "locator matched {} nodes at the {layer} layer",
+            matches.len()
         ),
+    )
+    .with_detail("layer", json!(layer))
+    .with_detail("candidate_count", json!(matches.len()))
+    .with_detail(
+        "candidates",
+        json!(matches
+            .iter()
+            .take(MAX_CANDIDATE_SUMMARIES)
+            .map(|node| candidate_summary(record, node))
+            .collect::<Vec<_>>()),
+    );
+    if let Some(within) = within {
+        failure = failure.with_detail("within", within);
     }
+    failure
+}
+
+/// A candidate with the nearest named ancestor, so a caller can copy a
+/// container selector without reading the whole tree.
+fn candidate_summary(record: &Record, node: &Value) -> Value {
+    let mut summary = node.clone();
+    let ancestor = nearest_named_ancestor(
+        record,
+        node["node_id"].as_str().expect("normalized node id"),
+    );
+    if let Some(object) = summary.as_object_mut() {
+        object.insert("ancestor".into(), ancestor);
+    }
+    summary
+}
+
+fn nearest_named_ancestor(record: &Record, node_id: &str) -> Value {
+    let nodes = record.public["nodes"].as_array().expect("normalized nodes");
+    for id in ancestor_chain(record, node_id).into_iter().skip(1) {
+        let Some(node) = nodes.iter().find(|node| node["node_id"] == id) else {
+            continue;
+        };
+        let name = node["name"].as_str().unwrap_or_default();
+        if !name.is_empty() {
+            return json!({"node_id": id, "role": node["role"], "name": name});
+        }
+    }
+    Value::Null
 }
 
 fn target(record: &Record, node_id: &str) -> Value {
@@ -3412,8 +3839,16 @@ fn locator_schema() -> Value {
         "toolkit_name": {"type": "string", "maxLength": MAX_FIELD_CHARS},
         "attributes": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string", "maxLength": MAX_FIELD_CHARS}},
         "states": {"type": "object", "minProperties": 1, "properties": STATE_NAMES.iter().map(|name| ((*name).to_string(), json!({"type": ["boolean", "null"]}))).collect::<Map<_,_>>(), "additionalProperties": false},
-        "actions": {"type": "array", "minItems": 1, "items": {"enum": WRITE_ACTIONS}, "uniqueItems": true}, "match": {"const": "exact"}
+        "actions": {"type": "array", "minItems": 1, "items": {"enum": WRITE_ACTIONS}, "uniqueItems": true}, "match": {"const": "exact"},
+        "within": {"oneOf": [within_schema(), {"type": "array", "minItems": 1, "maxItems": MAX_WITHIN_CONTAINERS, "items": within_schema()}]}
     }, "additionalProperties": false, "minProperties": 1})
+}
+
+fn within_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": MAX_FIELD_CHARS},
+        "role": {"type": "string", "minLength": 1, "maxLength": 256}
+    }, "required": ["name"], "additionalProperties": false})
 }
 
 fn application_schema() -> Value {
@@ -3671,6 +4106,7 @@ fn manifest_document() -> Value {
         } else {
             actions[name]["input_schema"]["properties"]["mode"] =
                 json!({"type": ["string", "null"], "enum": ["unicode", "keys", null]});
+            actions[name]["input_schema"]["properties"]["input_timing"] = typing_options_schema();
             actions[name]["description"] = json!(
                 "重新验证并聚焦目标后输入；unicode 为默认普通文本路径，keys 使用现有布局键位参与输入法组合，不保证提交文本等于键串。"
             );
@@ -3701,10 +4137,22 @@ fn manifest_document() -> Value {
     actions["pointer_gesture"]["input_schema"]["properties"]["input_timing"] = json!({
         "type":"object","additionalProperties":false,"properties":{
             "seed":{"type":"integer","minimum":0,"maximum":u32::MAX},
-            "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1}
+            "speed":{"type":"number","minimum":aad_platform::input_timing::MIN_CLICK_SPEED,"maximum":aad_platform::input_timing::MAX_CLICK_SPEED,"default":1}
         }
     });
     actions.insert("drag".into(), contract("分别重新验证起点与终点后执行拖拽。KDE/X11 使用 XTest helper；Wayland Qt Widgets 要求两个端点和直线路径均命中同一控件。", "non_idempotent", "modify", "high", &["desktop.observe", "desktop.input"], point_input(json!({"to": target_schema(), "to_locator": locator_schema(), "button": button, "fraction": fraction, "to_fraction": fraction}), &["to", "to_locator"]), write_output(), true, true));
+    // Human-like drag timing shares the click timing object. It only applies to
+    // one unmodified left drag whose endpoints are in the same window, and it
+    // cannot be combined with an explicit path (the curve replaces the path).
+    actions["drag"]["input_schema"]["properties"]["input_timing"] = json!({
+        "type":"object","additionalProperties":false,"properties":{
+            "seed":{"type":"integer","minimum":0,"maximum":u32::MAX},
+            "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1}
+        }
+    });
+    actions["drag"]["description"] = json!(
+        "分别重新验证起点与终点后执行拖拽。KDE/X11 使用 XTest helper；Wayland Qt Widgets 要求两个端点和直线路径均命中同一控件。input_timing 仅用于同一窗口内、无修饰的左键拖拽，不能与 path 同时使用。"
+    );
     actions.insert("key_chord".into(), contract("重新验证元素后向其发送组合键；KDE/X11 验证原生焦点，Wayland Qt Widgets 需要已聚焦的元素和显式启用的窗口定向输入。", "non_idempotent", "input", "high", &["desktop.observe", "desktop.input"], point_input(json!({"keys": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string", "minLength": 1, "maxLength": 32}}}), &["keys"]), write_output(), true, true));
     for name in ["pointer_gesture", "drag"] {
         actions[name]["input_schema"]["properties"]["modifiers"] = json!({"type": "array", "maxItems": 4, "uniqueItems": true, "items": {"enum": ["ctrl", "shift", "alt", "meta"]}});
@@ -3853,7 +4301,10 @@ pub(crate) use linux::gtk4_picker::Gtk4Picker;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::kde_picker::KdeDialog;
 #[cfg(target_os = "linux")]
-pub use linux::{check_x11_timed_click_support, require_x11_keyboard_features};
+pub use linux::{
+    check_x11_timed_click_support, check_x11_timed_drag_support, check_x11_timed_scroll_support,
+    require_x11_keyboard_features, require_x11_timed_typing_features,
+};
 
 #[cfg(test)]
 mod tests {
@@ -3888,15 +4339,27 @@ mod tests {
         secret_failure: bool,
         hit_chain: u8,
         path_supported: bool,
+        scroll_supported: bool,
+        scroll_failure: u8,
+        scroll_metadata: Option<(Option<String>, Option<String>)>,
+        scroll_metadata_changed: bool,
+        scroll_proof_purposes: Arc<Mutex<Vec<CapturePurpose>>>,
         path_changed_after: usize,
         path_window_visibility: u8,
         drag_windows: bool,
+        /// One bound frame with a draggable source row and destination slot.
+        timed_drag_windows: bool,
+        timed_drag_supported: bool,
         move_drag_destination: bool,
         capture_only_target: bool,
         cancel_in_window_capture: bool,
         cross_supported: bool,
         /// Containers above the target, which is then `n{depth}`.
         depth: usize,
+        /// Two named panels, each holding a button with the same name.
+        panels: bool,
+        /// How the panel fixture changes after its first capture.
+        panels_change: Option<&'static str>,
     }
 
     impl FakeBackend {
@@ -3913,7 +4376,7 @@ mod tests {
 
         fn node(&self, object_path: &str) -> BackendNode {
             let changed = self.changed && self.captures.load(Ordering::SeqCst) > 1;
-            BackendNode {
+            let mut node = BackendNode {
                 native: NativeRef {
                     bus_name: ":1.42".into(),
                     object_path: object_path.into(),
@@ -3941,8 +4404,11 @@ mod tests {
                     ("editable".into(), Some(self.secret_editable)),
                 ]),
                 bounds: Some(Bounds {
-                    x: if self.path_changed_after > 0
-                        && self.captures.load(Ordering::SeqCst) >= self.path_changed_after
+                    x: if (self.scroll_failure == 1
+                        && self.writes.load(Ordering::SeqCst) > 0
+                        && object_path == "/org/a11y/save")
+                        || (self.path_changed_after > 0
+                            && self.captures.load(Ordering::SeqCst) >= self.path_changed_after)
                     {
                         11
                     } else {
@@ -3986,6 +4452,101 @@ mod tests {
                     ("value_redacted".into(), json!(false)),
                     ("coordinate_space".into(), json!("screen")),
                 ]),
+            };
+            if object_path == "/org/a11y/save" {
+                if let Some((description, value)) = &self.scroll_metadata {
+                    node.description = description.clone();
+                    node.value = value.clone();
+                }
+                if self.scroll_metadata_changed && self.writes.load(Ordering::SeqCst) > 0 {
+                    node.description = Some("Changed description".into());
+                    node.value = Some("Changed value".into());
+                    node.actions.retain(|action| action != "invoke");
+                }
+            }
+            if self.writes.load(Ordering::SeqCst) > 0 && object_path == "/org/a11y/save" {
+                match self.scroll_failure {
+                    4 => {
+                        node.states.insert("protected".into(), Some(true));
+                    }
+                    5 => {
+                        node.actions.retain(|action| action != "pointer_gesture");
+                    }
+                    6 => {
+                        node.states.insert("enabled".into(), Some(false));
+                    }
+                    _ => {}
+                }
+            }
+            node
+        }
+
+        /// Two named panels with a same-named button in each. Later captures
+        /// can rename a panel, move a button out of its panel, replace the
+        /// panel's native object or add a second same-named container/leaf.
+        fn panel_snapshot(&self) -> BackendSnapshot {
+            let changed = self.captures.load(Ordering::SeqCst) > 1;
+            let panel = |path: &str, role: &str, name: &str, parent: Option<usize>| {
+                let mut node = self.node(path);
+                node.role = role.into();
+                node.name = Some(name.into());
+                node.description = None;
+                node.attributes.clear();
+                node.parent_index = parent;
+                node.provenance.insert("accessible_id".into(), json!(path));
+                node
+            };
+            let mut application = self.node("/panels/app");
+            application.role = "application".into();
+            application.name = Some("Fixture".into());
+            application.bounds = None;
+            application.parent_index = None;
+            application
+                .provenance
+                .insert("accessible_id".into(), json!("/panels/app"));
+            let filler = panel("/panels/filler", "filler", "Fixture", Some(0));
+            let sales = panel("/panels/sales", "panel", "销售面板", Some(1));
+            let mut stock = panel("/panels/stock", "panel", "库存面板", Some(1));
+            let sales_button = panel("/panels/sales/detail", "push button", "详情", Some(2));
+            let mut stock_button = panel("/panels/stock/detail", "push button", "详情", Some(3));
+            if changed {
+                match self.panels_change {
+                    Some("rename") => stock.name = Some("库存面板（改）".into()),
+                    Some("move") => stock_button.parent_index = Some(2),
+                    Some("replace") => {
+                        stock.native.object_path = "/panels/stock-2".into();
+                        stock
+                            .provenance
+                            .insert("object_path".into(), json!("/panels/stock-2"));
+                    }
+                    _ => {}
+                }
+            }
+            let mut nodes = vec![
+                application,
+                filler,
+                sales,
+                stock,
+                sales_button,
+                stock_button,
+            ];
+            if changed && self.panels_change == Some("extra_container") {
+                nodes.push(panel("/panels/stock-2", "panel", "库存面板", Some(1)));
+            }
+            if changed && self.panels_change == Some("extra_leaf") {
+                nodes.push(panel(
+                    "/panels/stock/detail-2",
+                    "push button",
+                    "详情",
+                    Some(3),
+                ));
+            }
+            BackendSnapshot {
+                application: Self::application(),
+                nodes,
+                truncated: false,
+                truncation_reasons: vec![],
+                qt_x11_windows: None,
             }
         }
     }
@@ -3996,6 +4557,24 @@ mod tests {
             snapshot: &mut BackendSnapshot,
             _deadline: Instant,
         ) -> BTreeMap<usize, X11WindowBinding> {
+            if self.timed_drag_windows {
+                return BTreeMap::from_iter([(
+                    1,
+                    X11WindowBinding {
+                        client: 1,
+                        proof: json!({"client_bounds": snapshot.nodes[1].bounds.unwrap().to_json()}),
+                    },
+                )]);
+            }
+            if self.scroll_supported {
+                return BTreeMap::from([(
+                    1,
+                    X11WindowBinding {
+                        client: 42,
+                        proof: json!({"client_bounds":snapshot.nodes[1].bounds.unwrap().to_json()}),
+                    },
+                )]);
+            }
             if !self.drag_windows {
                 return BTreeMap::new();
             }
@@ -4061,6 +4640,55 @@ mod tests {
                     token.check()?;
                 }
             }
+            if self.timed_drag_windows {
+                let mut app = self.node("/app");
+                app.role = "application".into();
+                app.bounds = None;
+                let mut frame = self.node("/window");
+                frame.role = "frame".into();
+                frame.parent_index = Some(0);
+                frame.name = Some("Drag Window".into());
+                frame.bounds = Some(Bounds {
+                    x: 10,
+                    y: 20,
+                    width: 200,
+                    height: 100,
+                });
+                let mut source = self.node("/source");
+                source.role = "list item".into();
+                source.parent_index = Some(1);
+                source.name = Some("Source Row".into());
+                source.attributes =
+                    BTreeMap::from_iter([("automation-id".into(), "source-row".into())]);
+                source.bounds = Some(Bounds {
+                    x: 20,
+                    y: 30,
+                    width: 40,
+                    height: 20,
+                });
+                let mut destination = self.node("/destination");
+                destination.role = "list item".into();
+                destination.parent_index = Some(1);
+                destination.name = Some("Destination Slot".into());
+                destination.attributes =
+                    BTreeMap::from_iter([("automation-id".into(), "destination-slot".into())]);
+                destination.bounds = Some(Bounds {
+                    x: 140,
+                    y: 30,
+                    width: 40,
+                    height: 20,
+                });
+                return Ok(BackendSnapshot {
+                    application: Self::application(),
+                    nodes: vec![app, frame, source, destination],
+                    truncated: false,
+                    truncation_reasons: vec![],
+                    qt_x11_windows: None,
+                });
+            }
+            if self.panels {
+                return Ok(self.panel_snapshot());
+            }
             if self.drag_windows {
                 let mut app = self.node("/app");
                 app.role = "application".into();
@@ -4118,6 +4746,12 @@ mod tests {
             }
             target.parent_index = self.depth.checked_sub(1);
             nodes.push(target);
+            if self.scroll_failure == 2 && self.writes.load(Ordering::SeqCst) > 0 {
+                let mut overlay = self.node("/window/scroll-overlay");
+                overlay.parent_index = Some(1);
+                overlay.name = Some("Cover".into());
+                nodes.push(overlay);
+            }
             if self.alias {
                 nodes.push(self.node(path));
             }
@@ -4285,9 +4919,10 @@ mod tests {
             _text: &str,
             _process_id: u32,
             _deadline: Instant,
+            interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"mode": "unicode"}))
+            Ok(json!({"mode": "unicode", "interval_ms":interval.map(|value| value.as_millis())}))
         }
         fn type_text_keys(
             &self,
@@ -4296,9 +4931,10 @@ mod tests {
             _text: &str,
             _process_id: u32,
             _deadline: Instant,
+            interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"mode": "keys"}))
+            Ok(json!({"mode": "keys", "interval_ms":interval.map(|value| value.as_millis())}))
         }
         fn named_action(
             &self,
@@ -4337,6 +4973,56 @@ mod tests {
             }
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"point": {"x": point.0, "y": point.1}, "gesture": format!("{gesture:?}")}))
+        }
+        fn capture_scroll_proof(
+            &self,
+            application: &Map<String, Value>,
+            root: &NativeRef,
+            max_depth: u32,
+            max_nodes: usize,
+            deadline: Instant,
+            purpose: CapturePurpose,
+        ) -> Result<BackendSnapshot, AutomationError> {
+            self.scroll_proof_purposes.lock().unwrap().push(purpose);
+            let mut snapshot =
+                self.capture_scope(application, root, max_depth, max_nodes, deadline)?;
+            if purpose == CapturePurpose::ScrollProof {
+                for node in &mut snapshot.nodes {
+                    node.description = None;
+                    node.value = None;
+                    node.actions.retain(|action| action != "invoke");
+                }
+            }
+            Ok(snapshot)
+        }
+        fn check_timed_scroll_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+            if self.scroll_supported {
+                Ok(())
+            } else {
+                Err(timed_scroll::unsupported())
+            }
+        }
+        fn timed_scroll(&self, request: TimedScrollRequest<'_>) -> Result<Value, AutomationError> {
+            (request.validate)(0)?;
+            for index in 0..request.notches {
+                (request.validate)(usize::from(index) + 1).map_err(|error| {
+                    error
+                        .with_effect(if index > 0 { "unknown" } else { "not_applied" })
+                        .with_detail(
+                            "input_progress",
+                            json!({"unit":"wheel_detent","delivered":index,
+                            "total":request.notches,"released":true}),
+                        )
+                })?;
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                if self.scroll_failure == 3 {
+                    self.cancellation.as_ref().unwrap().cancel();
+                }
+            }
+            Ok(
+                json!({"button":request.button,"point":request.point,"seed":request.timing.seed,
+                "input_progress":{"unit":"wheel_detent","delivered":request.notches,"total":request.notches,"released":true}}),
+            )
         }
         fn key_chord(
             &self,
@@ -4457,6 +5143,28 @@ mod tests {
             }
             Ok(json!({"points": request.points, "validated": request.points.len() + 1}))
         }
+        fn check_timed_drag_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+            if self.timed_drag_supported {
+                Ok(())
+            } else {
+                Err(timed_drag::unsupported())
+            }
+        }
+        fn timed_drag(&self, request: TimedDragRequest<'_>) -> Result<Value, AutomationError> {
+            // Mirror the helper's handshake order so the provider's phase
+            // revalidation chain runs against a fresh snapshot.
+            let source = request.source;
+            let destination = request.destination;
+            (request.validate)(timed_drag::TimedDragPhase::PreMove, &[source, destination])?;
+            (request.validate)(timed_drag::TimedDragPhase::PrePress, &[source, destination])?;
+            (request.validate)(timed_drag::TimedDragPhase::PreRelease, &[destination])?;
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "phases": ["PreMove", "PrePress", "PreRelease"],
+                "source": source,
+                "destination": destination
+            }))
+        }
         fn start_recording(
             &self,
             application: &Map<String, Value>,
@@ -4477,9 +5185,31 @@ mod tests {
         fn accessible_at_point(
             &self,
             root: &NativeRef,
-            _point: (i32, i32),
+            point: (i32, i32),
             _deadline: Instant,
         ) -> Result<Option<NativeRef>, AutomationError> {
+            if self.timed_drag_windows {
+                let path = match root.object_path.as_str() {
+                    "/source" | "/destination" => root.object_path.clone(),
+                    "/window" => {
+                        let inside = |x: i32, y: i32, w: i32, h: i32| {
+                            point.0 >= x && point.0 < x + w && point.1 >= y && point.1 < y + h
+                        };
+                        if inside(140, 30, 40, 20) {
+                            "/destination".into()
+                        } else if inside(20, 30, 40, 20) {
+                            "/source".into()
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    _ => return Ok(None),
+                };
+                return Ok(Some(NativeRef {
+                    bus_name: root.bus_name.clone(),
+                    object_path: path,
+                }));
+            }
             if let Some(level) = root.object_path.strip_prefix("/chain/") {
                 // 5: a popup covers the window; 6: nothing does.
                 let level: usize = level.parse().unwrap();
@@ -4731,6 +5461,93 @@ mod tests {
                 );
                 assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
             }
+        }
+    }
+
+    #[test]
+    fn native_timed_typing_rejects_bad_options_and_missing_helper_before_capture() {
+        let backend = Arc::new(FakeBackend::default());
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let observed = take_snapshot(&provider);
+        for (timing, code) in [
+            (json!({"interval_ms":50,"seed":1}), "DRIVER.INVALID_REQUEST"),
+            (json!({"typo_correction":true}), "DRIVER.INVALID_REQUEST"),
+            (json!({}), "DRIVER.ACTION_UNSUPPORTED"),
+        ] {
+            let error = provider.invoke(
+                "desktop.linux_atspi.type_text@1",
+                json!({
+                    "target":{"snapshot_id":observed["snapshot_id"],"revision":observed["revision"],"node_id":"n0"},
+                    "locator":locator(), "text":"nihao", "input_timing":timing,
+                }),
+                Some(Duration::from_secs(1)),
+            ).unwrap_err();
+            assert_eq!(error.code, code);
+            if code == "DRIVER.ACTION_UNSUPPORTED" {
+                assert_eq!(error.details["required_feature"], "timed-typing-v1");
+            }
+        }
+        assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn input_timing_options_are_parsed_by_their_action() {
+        for mode in ["unicode", "keys"] {
+            for interval in [None, Some(50)] {
+                let backend = Arc::new(FakeBackend::default());
+                let provider = AtspiProvider::new(backend.clone()).unwrap();
+                let observed = take_snapshot(&provider);
+                let mut args = json!({"target":{"snapshot_id":observed["snapshot_id"],
+                    "revision":observed["revision"],"node_id":"n0"},
+                    "locator":locator(),"text":"abc","mode":mode});
+                if let Some(interval) = interval {
+                    args["input_timing"] = json!({"interval_ms":interval});
+                }
+                let result = provider
+                    .invoke(
+                        "desktop.linux_atspi.type_text@1",
+                        args,
+                        Some(Duration::from_secs(1)),
+                    )
+                    .unwrap();
+                assert_eq!(result["backend_result"]["mode"], mode);
+                assert_eq!(result["backend_result"]["interval_ms"], json!(interval));
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+            }
+        }
+        for (action, timing, code) in [
+            (
+                "pointer_gesture",
+                json!({"seed":42,"speed":1.0}),
+                "DRIVER.ACTION_UNSUPPORTED",
+            ),
+            (
+                "pointer_gesture",
+                json!({"interval_ms":50}),
+                "DRIVER.INVALID_REQUEST",
+            ),
+            ("type_text", json!({"seed":42}), "DRIVER.ACTION_UNSUPPORTED"),
+        ] {
+            let backend = Arc::new(FakeBackend::default());
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let observed = take_snapshot(&provider);
+            let mut args = json!({"target":{"snapshot_id":observed["snapshot_id"],
+                "revision":observed["revision"],"node_id":"n0"},
+                "locator":locator(),"input_timing":timing});
+            if action == "type_text" {
+                args["text"] = json!("abc");
+            }
+            let error = provider
+                .invoke(
+                    &format!("desktop.linux_atspi.{action}@1"),
+                    args,
+                    Some(Duration::from_secs(1)),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
         }
     }
 
@@ -4991,6 +5808,146 @@ mod tests {
                 assert_eq!(result.unwrap()["backend_result"]["to"], json!([130, 30]));
             }
             assert_eq!(backend.writes.load(Ordering::SeqCst), usize::from(!moved));
+        }
+    }
+
+    #[test]
+    fn timed_drag_reobserves_both_endpoints_from_the_fresh_snapshot() {
+        let backend = Arc::new(FakeBackend {
+            timed_drag_windows: true,
+            timed_drag_supported: true,
+            ..Default::default()
+        });
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let observed = take_snapshot(&provider);
+        assert_eq!(observed["revision"], json!(1));
+        let target = |node_id| {
+            json!({"snapshot_id": observed["snapshot_id"],
+            "revision": observed["revision"], "node_id": node_id})
+        };
+        // The caller's observation is revision 1; the provider refreshes the
+        // tree to revision 2 before any input. Both endpoints must be rebuilt
+        // from that fresh tree or the destination check rejects PreMove.
+        let result = provider.invoke(
+            "desktop.linux_atspi.drag@1",
+            json!({
+                "target": target("n2"), "locator": {"name": "Source Row"},
+                "to": target("n3"), "to_locator": {"name": "Destination Slot"},
+                "input_timing": {"seed": 7, "speed": 1.0}
+            }),
+            Some(Duration::from_secs(2)),
+        );
+        let result = result.unwrap();
+        assert_eq!(
+            result["backend_result"]["phases"],
+            json!(["PreMove", "PrePress", "PreRelease"])
+        );
+        assert_eq!(result["backend_result"]["source"], json!([40, 40]));
+        assert_eq!(result["backend_result"]["destination"], json!([160, 40]));
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+    }
+
+    fn timed_drag_args(observed: &Value) -> Value {
+        let endpoint = |node_id: &str| {
+            json!({"snapshot_id": observed["snapshot_id"],
+            "revision": observed["revision"], "node_id": node_id})
+        };
+        json!({
+            "target": endpoint("n2"), "locator": {"name": "Source Row"},
+            "to": endpoint("n3"), "to_locator": {"name": "Destination Slot"},
+            "input_timing": {"seed": 42, "speed": 1.0}
+        })
+    }
+
+    #[test]
+    fn drag_manifest_and_native_entry_accept_strict_input_timing() {
+        // The published drag contract must accept the `with` object the workflow
+        // engine validates before the provider runs, or the native entry can
+        // never reach the timing parser.
+        let document = manifest_document();
+        let schema = &document["actions"]["drag"]["input_schema"];
+        let compiled = jsonschema::JSONSchema::compile(schema).expect("drag schema compiles");
+        let valid = json!({
+            "target": {"snapshot_id": "snap", "revision": 1, "node_id": "n2"},
+            "locator": {"name": "Source Row"},
+            "to": {"snapshot_id": "snap", "revision": 1, "node_id": "n3"},
+            "to_locator": {"name": "Destination Slot"},
+            "input_timing": {"seed": 42, "speed": 1.0}
+        });
+        assert!(compiled.validate(&valid).is_ok(), "{valid}");
+        let mutators: [fn(&mut Value); 3] = [
+            |v| v["input_timing"]["speed"] = json!(0.4),
+            |v| v["input_timing"]["seed"] = json!(-1),
+            |v| v["input_timing"]["unexpected"] = json!(true),
+        ];
+        for mutate in mutators {
+            let mut candidate = valid.clone();
+            mutate(&mut candidate);
+            assert!(
+                compiled.validate(&candidate).is_err(),
+                "strict schema must reject {candidate}"
+            );
+        }
+        // Cross-resource drag copies the drag contract but stays on the straight
+        // path, so timing must be absent there and rejected if supplied.
+        let cross = cross_resource::enabled_manifest();
+        let cross_schema = &cross["actions"]["drag_between"]["input_schema"];
+        assert!(cross_schema["properties"].get("input_timing").is_none());
+        let cross_compiled = jsonschema::JSONSchema::compile(cross_schema).unwrap();
+        assert!(cross_compiled.validate(&valid).is_err());
+    }
+
+    #[test]
+    fn native_drag_input_timing_reaches_the_provider_and_rejects_bad_options() {
+        // Valid native parameters dispatch the timed drag once.
+        let backend = Arc::new(FakeBackend {
+            timed_drag_windows: true,
+            timed_drag_supported: true,
+            ..Default::default()
+        });
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let observed = take_snapshot(&provider);
+        provider
+            .invoke(
+                "desktop.linux_atspi.drag@1",
+                timed_drag_args(&observed),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+
+        // Bad speed, bad seed, and path+timing are rejected before any input.
+        let mutators: [fn(&mut Value); 3] = [
+            |v| v["input_timing"]["speed"] = json!(0.4),
+            |v| v["input_timing"]["seed"] = json!(-1),
+            |v| {
+                v["to"] = v["target"].clone();
+                v["to_locator"] = v["locator"].clone();
+                v["fraction"] = json!({"fx": 0.2, "fy": 0.5});
+                v["to_fraction"] = json!({"fx": 0.8, "fy": 0.5});
+                v["path"] =
+                    json!([{"target": v["target"].clone(), "fraction": {"fx": 0.5, "fy": 0.5}}]);
+            },
+        ];
+        for mutate in mutators {
+            let backend = Arc::new(FakeBackend {
+                timed_drag_windows: true,
+                timed_drag_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let observed = take_snapshot(&provider);
+            let mut args = timed_drag_args(&observed);
+            mutate(&mut args);
+            let error = provider
+                .invoke(
+                    "desktop.linux_atspi.drag@1",
+                    args.clone(),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "DRIVER.INVALID_REQUEST", "{args}");
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0, "{args}");
         }
     }
 
@@ -5921,6 +6878,163 @@ mod tests {
     }
 
     #[test]
+    fn timed_scroll_rechecks_group_starts_and_cancels_between_them() {
+        for failure in 0..=6 {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                scroll_failure: failure,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let token = CancellationToken::new();
+            let result = provider.invoke_cancellable(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":locator(),"scroll":{"direction":"left","notches":7},
+                    "fraction":{"fx":0.25,"fy":0.5},"input_timing":{"seed":42,"speed":2}}),
+                Some(Duration::from_secs(2)), &token,
+            );
+            if failure == 0 {
+                let result = result.unwrap();
+                assert_eq!(result["backend_result"]["button"], 6);
+                assert_eq!(result["backend_result"]["point"], json!([20, 30]));
+                assert_eq!(result["backend_result"]["seed"], 42);
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 7);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.effect, "unknown", "{error:?}");
+                let delivered = if failure == 3 { 1 } else { 3 };
+                assert_eq!(
+                    error.details["input_progress"]["delivered"], delivered,
+                    "{error:?}"
+                );
+                assert_eq!(error.details["input_progress"]["released"], true);
+                assert_eq!(backend.writes.load(Ordering::SeqCst), delivered);
+            }
+            // The action refreshes publicly once; phase reads stay private.
+            assert_eq!(provider.state.lock().unwrap().revision, 2);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_collects_only_before_moving_and_at_group_starts() {
+        for notches in [1usize, 2, 3, 4, 7, 30] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            provider.invoke(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":locator(),"scroll":{"direction":"down","notches":notches},
+                    "input_timing":{"seed":42,"speed":1}}),
+                Some(Duration::from_secs(2)),
+            ).unwrap();
+            assert_eq!(backend.writes.load(Ordering::SeqCst), notches);
+            // Public observe + initial action refresh + pre-motion proof + groups.
+            assert_eq!(
+                backend.captures.load(Ordering::SeqCst),
+                3 + notches.div_ceil(3)
+            );
+            assert_eq!(provider.state.lock().unwrap().revision, 2);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_metadata_locators_keep_full_reads_even_for_null() {
+        for condition in [
+            json!({"description":"Save the document"}),
+            json!({"description":null}),
+            json!({"value":"original"}),
+            json!({"value":null}),
+            json!({"actions":["invoke"]}),
+        ] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                scroll_metadata: Some((
+                    (condition.get("description") != Some(&Value::Null))
+                        .then(|| "Save the document".into()),
+                    (condition["value"] == "original").then(|| "original".into()),
+                )),
+                scroll_metadata_changed: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let mut selected = locator();
+            selected
+                .as_object_mut()
+                .unwrap()
+                .extend(condition.as_object().unwrap().clone());
+            let error = provider.invoke(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":selected,"scroll":{"direction":"down","notches":7},
+                    "input_timing":{"seed":42,"speed":1}}),
+                Some(Duration::from_secs(2)),
+            ).unwrap_err();
+            assert_eq!(
+                error.code, "DRIVER.STALE_SNAPSHOT",
+                "{condition}: {error:?}"
+            );
+            assert_eq!(error.details["input_progress"]["delivered"], 3);
+            let purposes = backend.scroll_proof_purposes.lock().unwrap();
+            assert_eq!(*purposes, vec![CapturePurpose::Observation; 3]);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_scoped_proof_keeps_authorization_and_full_window_visibility() {
+        for mode in [1, 2, 3, 6, 7] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: mode,
+                scroll_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let scoped = provider.invoke("desktop.linux_atspi.snapshot_scope@1", json!({
+                "target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                "locator":locator()
+            }), Some(Duration::from_secs(2))).unwrap();
+            let result = provider.invoke("desktop.linux_atspi.pointer_gesture@1", json!({
+                "target":{"snapshot_id":scoped["snapshot_id"],"revision":scoped["revision"],"node_id":"n2"},
+                "locator":locator(),"scroll":{"direction":"down","notches":3},
+                "input_timing":{"seed":42,"speed":1}
+            }), Some(Duration::from_secs(2)));
+            if matches!(mode, 1 | 6) {
+                result.unwrap();
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 3);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.code,
+                    match mode {
+                        2 => "DRIVER.POINT_NOT_PROVEN",
+                        3 => "DRIVER.SNAPSHOT_TRUNCATED",
+                        _ => "DRIVER.STALE_SNAPSHOT",
+                    },
+                    "mode {mode}: {error:?}"
+                );
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+            }
+            let current = provider.state.lock().unwrap().current.clone().unwrap();
+            assert!(current.scope.is_some());
+            assert_eq!(current.members.len(), 1);
+        }
+    }
+
+    #[test]
     fn watching_is_routed_to_the_backend_and_validated() {
         let provider = AtspiProvider::new(Arc::new(FakeBackend::default())).unwrap();
         let call = |action: &str, args: Value| {
@@ -6173,5 +7287,181 @@ mod tests {
                 Some(Duration::from_secs(2)),
             )
             .is_err());
+    }
+
+    fn detail_locator(within: Value) -> Value {
+        json!({"role": "push_button", "name": "详情", "within": within})
+    }
+
+    fn panel_provider(change: Option<&'static str>) -> AtspiProvider {
+        AtspiProvider::new(Arc::new(FakeBackend {
+            panels: true,
+            panels_change: change,
+            ..Default::default()
+        }))
+        .unwrap()
+    }
+
+    fn find(
+        provider: &AtspiProvider,
+        snapshot: &Value,
+        locator: Value,
+    ) -> Result<Value, AutomationError> {
+        provider.invoke(
+            "desktop.linux_atspi.find@1",
+            json!({
+                "snapshot_id": snapshot["snapshot_id"],
+                "revision": snapshot["revision"],
+                "locator": locator,
+            }),
+            Some(Duration::from_secs(2)),
+        )
+    }
+
+    #[test]
+    fn find_within_resolves_a_unique_container_then_a_unique_leaf() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        for within in [
+            json!({"name": "库存面板"}),
+            json!({"name": "库存面板", "role": "panel"}),
+            json!([{"name": "库存面板"}, {"role": "panel", "name": "库存面板"}]),
+        ] {
+            let found = find(&provider, &snapshot, detail_locator(within.clone()))
+                .unwrap_or_else(|error| panic!("{within}: {error:?}"));
+            assert_eq!(found["node"]["node_id"], "n5", "{within}");
+        }
+    }
+
+    #[test]
+    fn find_without_within_names_the_target_layer_and_readable_ancestors() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        let error = find(
+            &provider,
+            &snapshot,
+            json!({"role": "push_button", "name": "详情"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.AMBIGUOUS");
+        assert_eq!(error.details["layer"], "target");
+        assert_eq!(error.details["candidate_count"], 2);
+        let candidates = error.details["candidates"].as_array().unwrap();
+        for panel in ["销售面板", "库存面板"] {
+            assert!(
+                candidates
+                    .iter()
+                    .any(|candidate| candidate["ancestor"]["name"] == panel),
+                "{panel}: {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_within_names_the_container_layer_and_missing_conditions() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        // The application and its filler share a name: the container is not unique.
+        let error = find(
+            &provider,
+            &snapshot,
+            detail_locator(json!({"name": "Fixture"})),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.AMBIGUOUS");
+        assert_eq!(error.details["layer"], "container");
+        assert_eq!(error.details["candidate_count"], 2);
+        // Narrowing the role leaves one container, but two leaves inside it.
+        let error = find(
+            &provider,
+            &snapshot,
+            detail_locator(json!({"name": "Fixture", "role": "filler"})),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.AMBIGUOUS");
+        assert_eq!(error.details["layer"], "target");
+
+        let error = find(
+            &provider,
+            &snapshot,
+            detail_locator(json!({"name": "不存在的面板"})),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.NOT_FOUND");
+        assert_eq!(error.details["layer"], "container");
+
+        let error = find(
+            &provider,
+            &snapshot,
+            json!({"role": "push_button", "name": "不存在", "within": {"name": "库存面板"}}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.NOT_FOUND");
+        assert_eq!(error.details["layer"], "target");
+        assert_eq!(error.details["within"], json!({"name": "库存面板"}));
+    }
+
+    #[test]
+    fn find_within_requires_a_leaf_condition_and_bounded_containers() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        for locator in [
+            json!({"within": {"name": "库存面板"}}),
+            json!({"name": "详情", "within": {"role": "panel"}}),
+            json!({"name": "详情", "within": {"name": ""}}),
+            json!({"name": "详情", "within": {"name": "库存面板", "extra": true}}),
+            json!({"name": "详情", "within": [{"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}]}),
+            json!({"name": "详情", "within": "库存面板"}),
+        ] {
+            let error = find(&provider, &snapshot, locator.clone())
+                .expect_err(&format!("{locator} must be refused"));
+            assert_eq!(error.code, "DRIVER.INVALID_REQUEST", "{locator}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn actions_refuse_a_container_that_renamed_moved_or_changed_identity() {
+        for change in ["rename", "move", "replace", "extra_container", "extra_leaf"] {
+            let backend = Arc::new(FakeBackend {
+                panels: true,
+                panels_change: Some(change),
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let error = provider
+                .invoke(
+                    "desktop.linux_atspi.invoke@1",
+                    json!({
+                        "target": {"snapshot_id": snapshot["snapshot_id"], "revision": snapshot["revision"], "node_id": "n5"},
+                        "locator": detail_locator(json!({"name": "库存面板"})),
+                    }),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "DRIVER.STALE_SNAPSHOT", "{change}: {error:?}");
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0, "{change}");
+        }
+    }
+
+    #[test]
+    fn actions_revalidate_an_unchanged_container_and_leaf() {
+        let backend = Arc::new(FakeBackend {
+            panels: true,
+            ..Default::default()
+        });
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let snapshot = take_snapshot(&provider);
+        provider
+            .invoke(
+                "desktop.linux_atspi.invoke@1",
+                json!({
+                    "target": {"snapshot_id": snapshot["snapshot_id"], "revision": snapshot["revision"], "node_id": "n5"},
+                    "locator": detail_locator(json!({"name": "库存面板"})),
+                }),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
     }
 }

@@ -108,6 +108,11 @@ fn respond(mut stream: std::net::TcpStream, page: &str) {
         }
     }
     let request = String::from_utf8_lossy(&bytes);
+    let cors_probe = request
+        .split_ascii_whitespace()
+        .nth(1)
+        .is_some_and(|path| path.split('?').next() == Some("/cors-probe"));
+    let mut status = "200 OK";
     let mut headers = "Content-Type: text/html; charset=utf-8";
     let body = if request.starts_with("GET /download") {
         headers = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"report.txt\"";
@@ -119,13 +124,20 @@ fn respond(mut stream: std::net::TcpStream, page: &str) {
     } else if request.starts_with("GET /api") {
         headers = "Content-Type: application/json";
         r#"{"ok":true,"password":"hunter2"}"#
+    } else if cors_probe && request.starts_with("OPTIONS ") {
+        status = "204 No Content";
+        headers = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-Aad-Probe\r\nAccess-Control-Allow-Methods: GET";
+        ""
+    } else if cors_probe && request.starts_with("GET ") {
+        headers = "Access-Control-Allow-Origin: *\r\nContent-Type: application/json";
+        r#"{"ok":true}"#
     } else if request.starts_with("GET /second") {
         "<!doctype html><title>Second</title><body><p aria-label='Second marker'>second</p></body>"
     } else {
         page
     };
     let response = format!(
-        "HTTP/1.1 200 OK\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -419,6 +431,18 @@ fn session_for(fixture: &Fixture) -> (Session, Arc<BrowserBackend>) {
     );
     (session, backend)
 }
+/// A session restricted to the server's resource allowlist, still allowed to
+/// drive input so a fixture dialog can be opened.
+fn granted_session(fixture: &Fixture, resources: impl IntoIterator<Item = String>) -> Session {
+    Session::new(
+        vec![Arc::new(BrowserBackend::new(fixture.port))],
+        Policy {
+            allow_input: true,
+            resources: Some(resources.into_iter().collect()),
+            ..Default::default()
+        },
+    )
+}
 /// The resources listed now, after control_targets.
 fn targets(session: &Session) -> Vec<Value> {
     let response = call(session, Operation::Targets { provider: None });
@@ -490,6 +514,7 @@ fn type_text(text: &str, mode: Option<TypeMode>) -> Action {
     Action::TypeText {
         text: text.into(),
         mode,
+        input_timing: None,
     }
 }
 
@@ -578,6 +603,7 @@ fn a_recorded_browser_task_replays_as_saved_steps() {
         body_limit: 0,
         max_bytes: 1 << 20,
         follow_popups: false,
+        checkpoints: false,
     })
     .unwrap();
     let finish = Arc::new(AtomicBool::new(false));
@@ -593,7 +619,7 @@ fn a_recorded_browser_task_replays_as_saved_steps() {
     recording.join().unwrap().unwrap();
 
     let recorded = std::fs::read_to_string(out.join("steps.jsonl")).unwrap();
-    let batch = recording::from_browser_steps(&recorded, &mut 1);
+    let batch = recording::from_browser_steps(&recorded, &mut 1).unwrap();
     let summary: Vec<(String, Value)> = batch
         .steps
         .iter()
@@ -1052,6 +1078,7 @@ fn closed_shadow_hosts_are_observed_visual_surfaces_with_trusted_pointer_input()
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: Vec::new(),
             hold_ms: None,
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -1073,6 +1100,7 @@ fn closed_shadow_hosts_are_observed_visual_surfaces_with_trusted_pointer_input()
             direction: Direction::Down,
             notches: Some(1),
             fraction: None,
+            input_timing: None,
         },
     );
     assert!(scrolled.error.is_none(), "{scrolled:?}");
@@ -1374,6 +1402,7 @@ fn fractions_stay_relative_to_the_full_element_when_the_viewport_clips_it() {
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: Vec::new(),
             hold_ms: None,
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -1469,6 +1498,7 @@ fn bounded_holds_have_real_durations_and_release_on_focus_occlusion_and_cancel()
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: Vec::new(),
             hold_ms: Some(180),
+            input_timing: None,
         },
     );
     assert!(result.error.is_none(), "{result:?}");
@@ -1581,6 +1611,7 @@ fn drag_to(session: &Session, main: &str, from: &str, (role, to): (&str, &str)) 
             button: None,
             fraction: None,
             to_fraction: Some(Fraction { fx: 0.5, fy: 0.8 }),
+            input_timing: None,
         },
     )
 }
@@ -1600,6 +1631,7 @@ fn surface_path(target: &Target, points: &[(f64, f64)], hold_ms: Option<u64>) ->
                 fraction: Fraction { fx, fy },
             })
             .collect(),
+        input_timing: None,
     }
 }
 
@@ -1968,6 +2000,7 @@ fn canvas_surfaces_take_trusted_clicks_wheels_and_drags_inside_the_same_element(
             button: None,
             fraction: Some(Fraction { fx: 0.2, fy: 0.5 }),
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -1992,6 +2025,7 @@ fn canvas_surfaces_take_trusted_clicks_wheels_and_drags_inside_the_same_element(
             direction: Direction::Down,
             notches: Some(1),
             fraction: None,
+            input_timing: None,
         },
     );
     assert!(wheeled.error.is_none(), "{wheeled:?}");
@@ -2218,6 +2252,7 @@ fn pointer_modifiers_reach_click_drag_and_drop_without_keyboard_state() {
             fraction: Some(Fraction { fx: 0.2, fy: 0.5 }),
             to_fraction: Some(Fraction { fx: 0.8, fy: 0.5 }),
             modifiers: vec![PointerModifier::Ctrl, PointerModifier::Shift],
+            input_timing: None,
         },
     );
     assert!(dragged.error.is_none(), "{dragged:?}");
@@ -2247,6 +2282,7 @@ fn pointer_modifiers_reach_click_drag_and_drop_without_keyboard_state() {
             fraction: None,
             to_fraction: None,
             modifiers: vec![PointerModifier::Alt, PointerModifier::Ctrl],
+            input_timing: None,
         },
     );
     assert!(dropped.error.is_none(), "{dropped:?}");
@@ -2314,6 +2350,7 @@ fn drags_move_pointer_sortables_and_html5_draggables() {
             button: None,
             fraction: None,
             to_fraction: None,
+            input_timing: None,
         },
     );
     assert!(dropped.error.is_none(), "{dropped:?}");
@@ -3049,6 +3086,7 @@ fn secret_input_revalidates_passwords_and_keeps_revealed_fields_redacted() {
         Action::TypeText {
             text: "ordinary".into(),
             mode: None,
+            input_timing: None,
         },
         Action::Paste {
             text: "ordinary".into(),
@@ -3218,6 +3256,672 @@ fn secret_child_fields_block_capture_only_while_they_remain_visible() {
     );
     let recovered = capture_document(&session, &main);
     assert!(recovered.error.is_none(), "{recovered:?}");
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn targets_keep_ready_pages_when_another_tab_has_not_committed() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (session, _) = session_for(&fixture);
+    let main = main_of(&session, &fixture.page_id);
+    let iframe = frame_of(&session, |meta| {
+        meta["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/frame"))
+    });
+    // Keep the HTTP connection open without answering it so the new tab's
+    // pending URL is discoverable while its main document stays uncommitted.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/pending-document", listener.local_addr().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut browser = aad_browser::cdp::Client::browser_until(fixture.port, deadline).unwrap();
+    let slow = browser
+        .command("Target.createTarget", json!({"url":url}))
+        .unwrap();
+    let target = loop {
+        if let Some(target) = aad_browser::cdp::Client::list_targets(fixture.port)
+            .unwrap()
+            .into_iter()
+            .find(|target| target.id == slow["targetId"] && target.url == url)
+        {
+            break target;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the pending navigation was not listed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut cdp = aad_browser::cdp::Client::attach_bare_until(&target, deadline).unwrap();
+    let tree = cdp.command("Page.getFrameTree", json!({})).unwrap();
+    assert_eq!(tree["frameTree"]["frame"]["url"], "", "{tree}");
+
+    let resources = targets(&session);
+    assert!(resources.iter().any(|item| item["resource_id"] == main));
+    assert!(resources
+        .iter()
+        .any(|item| item["resource_id"] == iframe["resource_id"]));
+    let pending = resources
+        .iter()
+        .find(|item| item["metadata"]["page_id"] == slow["targetId"])
+        .expect("the pending tab should still be listed");
+    assert_eq!(pending["metadata"]["url"], "", "{pending}");
+    assert_eq!(pending["capabilities"], json!([]), "{pending}");
+    assert_eq!(
+        session
+            .browser_network(&main, 1, false, Duration::from_secs(5))
+            .unwrap()["scope"],
+        "page"
+    );
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (session, _) = session_for(&fixture);
+    let main = main_of(&session, &fixture.page_id);
+    let same = frame_of(&session, |meta| {
+        meta["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/frame"))
+    });
+    let cross = frame_of(&session, |meta| meta["out_of_process"] == true);
+    let same_id = same["metadata"]["frame_id"].as_str().unwrap();
+    let cross_id = cross["metadata"]["frame_id"].as_str().unwrap();
+    let timeout = Duration::from_secs(5);
+    let read = |resource, limit| session.browser_network(resource, limit, false, timeout);
+
+    // The independent CDP connection identifies the renderer that emitted each request.
+    let mut cdp = fixture.client();
+    cdp.command(
+        "Target.setAutoAttach",
+        json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}),
+    )
+    .unwrap();
+    cdp.command("Network.enable", json!({})).unwrap();
+    let child = cdp
+        .drain_events()
+        .events
+        .into_iter()
+        .find(|event| {
+            event["method"] == "Target.attachedToTarget"
+                && event["params"]["targetInfo"]["targetId"] == cross_id
+        })
+        .unwrap();
+    let child_session = child["params"]["sessionId"].as_str().unwrap();
+    cdp.session_command(Some(child_session), "Network.enable", json!({}))
+        .unwrap();
+    let evaluate = |cdp: &mut aad_browser::cdp::Client, session, expression| {
+        let result = cdp
+            .session_command(
+                session,
+                "Runtime.evaluate",
+                json!({"expression":expression,"awaitPromise":true,"returnByValue":true}),
+            )
+            .unwrap();
+        assert_eq!(result["result"]["value"], 200, "{expression}: {result}");
+    };
+    evaluate(
+        &mut cdp,
+        None,
+        "frames[0].fetch('/api?scope=same').then(async r => { await r.text(); return r.status })",
+    );
+    evaluate(
+        &mut cdp,
+        Some(child_session),
+        "fetch('/api?scope=cross').then(async r => { await r.text(); return r.status })",
+    );
+    evaluate(
+        &mut cdp,
+        None,
+        "fetch('/api?scope=main').then(async r => { await r.text(); return r.status })",
+    );
+    let events = cdp.drain_events().events;
+    let probes = |url: &str| url.contains("/api?scope=");
+    let page = read(&main, 50).unwrap();
+    assert_eq!(page["scope"], "page");
+    assert!(page["frame_id"].is_null());
+    assert_eq!(page["summary"]["scope"], "returned requests only");
+    assert_eq!(page["summary"]["counts_over"], page["summary"]["scope"]);
+    let requests = page["requests"].as_array().unwrap();
+    let samples: Vec<_> = requests
+        .iter()
+        .filter(|row| probes(row["url"].as_str().unwrap()))
+        .collect();
+    assert_eq!(samples.len(), 3, "{page}");
+    for sample in samples {
+        let sent = events
+            .iter()
+            .find(|event| {
+                event["method"] == "Network.requestWillBeSent"
+                    && event["params"]["request"]["url"] == sample["url"]
+            })
+            .unwrap();
+        assert_eq!(sample["frame_id"], sent["params"]["frameId"]);
+        assert_eq!(sample["request_id"], sent["params"]["requestId"]);
+        assert_eq!(sample["frame_state"], "live");
+        assert_eq!(sample["status"], 200);
+        assert_eq!(sample["state"], "finished");
+        assert!(sample.get("body").is_none());
+    }
+    for (resource, id, marker) in [(&same, same_id, "same"), (&cross, cross_id, "cross")] {
+        let resource = resource["resource_id"].as_str().unwrap();
+        let response = read(resource, 1).unwrap();
+        assert_eq!(response["scope"], "frame");
+        assert_eq!(response["summary"]["scope"], page["summary"]["scope"]);
+        assert_eq!(response["frame_id"], id);
+        assert_eq!(response["held"], page["held"]);
+        let rows = response["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["frame_id"], id);
+        assert!(
+            rows[0]["url"].as_str().unwrap().ends_with(marker),
+            "{response}"
+        );
+    }
+    let last = read(&main, 1).unwrap();
+    assert!(last["requests"][0]["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("scope=main"));
+    assert_eq!(last["omitted_by_limit"], requests.len() - 1);
+    let cross_resource = cross["resource_id"].as_str().unwrap();
+    let bodies = session
+        .browser_network(cross_resource, 1, true, timeout)
+        .unwrap();
+    let body = &bodies["requests"][0]["body"];
+    let text = body["text"].as_str().expect("OOPIF response body");
+    assert!(
+        text.contains("\"ok\":true") && !text.contains("hunter2"),
+        "{body}"
+    );
+
+    let cors_url = format!("{}cors-probe", fixture.url);
+    let expression = format!(
+        "fetch('{cors_url}', {{headers:{{'X-Aad-Probe':'preflight'}}}}).then(async r => {{ await r.text(); return r.status }})"
+    );
+    evaluate(&mut cdp, Some(child_session), &expression);
+    let events = cdp.drain_events().events;
+    let preflight = events
+        .iter()
+        .find(|event| {
+            event["method"] == "Network.requestWillBeSent"
+                && event["sessionId"] == child_session
+                && event["params"]["request"]["url"] == cors_url
+                && event["params"]["request"]["method"] == "OPTIONS"
+        })
+        .unwrap();
+    assert!(preflight["params"]["frameId"].is_null(), "{preflight}");
+    let page = read(&main, 50).unwrap();
+    let options = page["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["url"] == cors_url && row["method"] == "OPTIONS")
+        .unwrap();
+    assert_eq!(options["request_id"], preflight["params"]["requestId"]);
+    assert_eq!(options["status"], 204);
+    assert!(options["frame_id"].is_null(), "{options}");
+    assert_eq!(options["frame_state"], "unknown");
+    let frame = read(cross_resource, 1).unwrap();
+    let get = &frame["requests"][0];
+    assert_eq!(get["url"], cors_url, "{frame}");
+    assert_eq!(get["method"], "GET", "{frame}");
+    assert_eq!(get["frame_id"], cross_id);
+    assert_eq!(get["status"], 200);
+
+    let prompt = find(&session, &observe(&session, &main), "button", "Ask");
+    let clicked = act(&session, prompt, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    let blocked_page = read(&main, 50).unwrap();
+    assert_eq!(blocked_page["scope"], "page");
+    assert_eq!(blocked_page["frame_access_checked"], false);
+    assert!(blocked_page["frame_scope_unavailable"].is_null());
+    let blocked_frame = read(cross["resource_id"].as_str().unwrap(), 50).unwrap();
+    assert_eq!(blocked_frame["scope"], "page");
+    assert_eq!(blocked_frame["requests"], blocked_page["requests"]);
+    assert!(blocked_frame["frame_scope_unavailable"].is_string());
+    let dialog = find(
+        &session,
+        &observe(&session, &main),
+        "alertdialog",
+        "Your name?",
+    );
+    let dismissed = act(&session, dialog, Action::Dismiss {});
+    assert!(dismissed.error.is_none(), "{dismissed:?}");
+
+    assert_eq!(
+        page_value(
+            &fixture,
+            "document.querySelectorAll('iframe')[1].src = '/frame?scope=returned'; true",
+        ),
+        true
+    );
+    let deadline = Instant::now() + timeout;
+    while !cdp.drain_events().events.iter().any(|event| {
+        event["method"] == "Target.detachedFromTarget"
+            && event["params"]["sessionId"] == child_session
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the original OOPIF session is still attached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let returned = frame_of(&session, |meta| {
+        meta["out_of_process"] == false
+            && meta["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/frame?scope=returned"))
+    });
+    assert_eq!(returned["resource_id"], cross_resource);
+    let bodies = session
+        .browser_network(cross_resource, 50, true, timeout)
+        .unwrap();
+    let old_cross_request = bodies["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["url"].as_str().unwrap().ends_with("scope=cross"))
+        .unwrap();
+    assert_eq!(
+        old_cross_request["frame_state"], "live",
+        "{old_cross_request}"
+    );
+    assert!(old_cross_request["body"].is_null(), "{old_cross_request}");
+    assert_eq!(
+        old_cross_request["body_unavailable"], "request session ended",
+        "{old_cross_request}"
+    );
+
+    page_value(
+        &fixture,
+        "document.querySelectorAll('iframe').forEach(f => f.remove())",
+    );
+    assert_eq!(
+        read(same["resource_id"].as_str().unwrap(), 50)
+            .unwrap_err()
+            .code,
+        "CONTROL.STALE_TARGET",
+    );
+    let page = read(&main, 50).unwrap();
+    for frame in [same_id, cross_id] {
+        assert!(
+            page["requests"].as_array().unwrap().iter().any(|row| {
+                row["frame_id"] == frame
+                    && row["frame_state"] == "detached"
+                    && probes(row["url"].as_str().unwrap())
+            }),
+            "{page}"
+        );
+    }
+    let bodies = session.browser_network(&main, 50, true, timeout).unwrap();
+    let detached = bodies["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["frame_id"] == cross_id && row["url"].as_str().unwrap().ends_with("scope=cross")
+        })
+        .unwrap();
+    assert!(detached["body"].is_null());
+    assert_eq!(detached["body_unavailable"], "frame detached");
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn network_page_summary_keeps_granted_frames_across_a_dialog_relisting() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (discovery, _) = session_for(&fixture);
+    let main = main_of(&discovery, &fixture.page_id);
+    let same = frame_of(&discovery, |meta| {
+        meta["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/frame"))
+    });
+    let same_resource = same["resource_id"].as_str().unwrap().to_string();
+    let same_frame = same["metadata"]["frame_id"].as_str().unwrap().to_string();
+    discovery.close();
+
+    // The server grants the page and the iframe. Both must stay readable in
+    // the network summary even when a dialog degrades the next listing.
+    let session = granted_session(&fixture, [main.clone(), same_resource.clone()]);
+    let listed = targets(&session);
+    assert!(listed.iter().any(|item| item["resource_id"] == main));
+    assert!(listed
+        .iter()
+        .any(|item| item["resource_id"] == same_resource));
+
+    let timeout = Duration::from_secs(5);
+    let marker = "scope=before-dialog";
+    assert_eq!(
+        page_value(
+            &fixture,
+            &format!(
+                "document.querySelectorAll('iframe')[0].contentWindow.fetch('/api?{marker}').then(async r => {{ await r.text(); return r.status }})"
+            ),
+        ),
+        200
+    );
+    // Let collection observe the iframe request before the page blocks.
+    let deadline = Instant::now() + timeout;
+    loop {
+        let page = session.browser_network(&main, 50, false, timeout).unwrap();
+        let collected = page["requests"].as_array().unwrap().iter().any(|row| {
+            row["url"].as_str().is_some_and(|url| url.ends_with(marker))
+                && row["frame_id"] == same_frame
+                && row["state"] == "finished"
+        });
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the iframe request was not collected: {page}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let prompt = find(&session, &observe(&session, &main), "button", "Ask");
+    let clicked = act(&session, prompt, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    let before = session.browser_network(&main, 50, false, timeout).unwrap();
+    assert_eq!(before["scope"], "page");
+    assert_eq!(before["frame_access_checked"], false);
+    assert_eq!(before["withheld_by_grant"], 0, "{before}");
+    assert!(
+        before["requests"].as_array().unwrap().iter().any(|row| {
+            row["url"].as_str().is_some_and(|url| url.ends_with(marker))
+                && row["frame_id"] == same_frame
+        }),
+        "{before}"
+    );
+
+    // A dialog lists only the page's main frame; the operable resources shrink
+    // but the server's iframe grant does not.
+    let relisted = targets(&session);
+    assert!(
+        !relisted
+            .iter()
+            .any(|item| item["resource_id"] == same_resource),
+        "the dialog should list only the main page resource: {relisted:?}"
+    );
+    let after = session.browser_network(&main, 50, false, timeout).unwrap();
+    assert_eq!(after["withheld_by_grant"], 0, "{after}");
+    assert!(
+        after["requests"].as_array().unwrap().iter().any(|row| {
+            row["url"].as_str().is_some_and(|url| url.ends_with(marker))
+                && row["frame_id"] == same_frame
+        }),
+        "{after}"
+    );
+    // Scope filtering happens before the limit, so the newest iframe request
+    // survives limit=1 instead of yielding an older main-frame row.
+    let latest = session.browser_network(&main, 1, false, timeout).unwrap();
+    assert!(
+        latest["requests"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(marker),
+        "{latest}"
+    );
+    assert_eq!(latest["requests"][0]["frame_id"], same_frame);
+
+    let dialog = find(
+        &session,
+        &observe(&session, &main),
+        "alertdialog",
+        "Your name?",
+    );
+    let dismissed = act(&session, dialog, Action::Dismiss {});
+    assert!(dismissed.error.is_none(), "{dismissed:?}");
+}
+
+fn restricted_ndjson(
+    fixture: &Fixture,
+    resources: impl IntoIterator<Item = String>,
+) -> (
+    transport::RemoteClient,
+    std::thread::JoinHandle<std::io::Result<()>>,
+) {
+    let restricted = Arc::new(Session::new(
+        vec![Arc::new(BrowserBackend::new(fixture.port))],
+        Policy {
+            resources: Some(resources.into_iter().collect()),
+            ..Default::default()
+        },
+    ));
+    // A loopback socket pair: `std::io::pipe` is newer than the crate's MSRV.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client_stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server_stream, _) = listener.accept().unwrap();
+    let server_in = server_stream.try_clone().unwrap();
+    let server = std::thread::spawn(move || transport::serve(server_in, server_stream, restricted));
+    let client_in = client_stream.try_clone().unwrap();
+    let client = transport::RemoteClient::from_streams(client_in, client_stream).unwrap();
+    (client, server)
+}
+
+fn ndjson_call(client: &transport::RemoteClient, operation: Operation) -> Value {
+    use aad_control::transport::Endpoint;
+
+    let response = client.request(&Request::new(Some(client.session_id().into()), operation));
+    assert!(response.error.is_none(), "{response:?}");
+    response.data.unwrap()
+}
+
+fn attach_network_probe(cdp: &mut aad_browser::cdp::Client, frame: &str) -> String {
+    cdp.command(
+        "Target.setAutoAttach",
+        json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}),
+    )
+    .unwrap();
+    let child = cdp
+        .drain_events()
+        .events
+        .into_iter()
+        .find(|event| {
+            event["method"] == "Target.attachedToTarget"
+                && event["params"]["targetInfo"]["targetId"] == frame
+        })
+        .unwrap();
+    child["params"]["sessionId"].as_str().unwrap().into()
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn ndjson_network_page_summary_respects_the_resource_allowlist_before_limiting() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (discovery, _) = session_for(&fixture);
+    let main = main_of(&discovery, &fixture.page_id);
+    let cross = frame_of(&discovery, |meta| meta["out_of_process"] == true);
+    let cross_frame = cross["metadata"]["frame_id"].as_str().unwrap();
+    discovery.close();
+    let (client, server) = restricted_ndjson(&fixture, [main.clone()]);
+    let listed = ndjson_call(&client, Operation::Targets { provider: None });
+    let resources = listed["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 1, "{listed}");
+    assert_eq!(resources[0]["resource_id"], main);
+    let read = |limit| {
+        ndjson_call(
+            &client,
+            Operation::BrowserNetwork {
+                resource_id: main.clone(),
+                limit,
+            },
+        )
+    };
+
+    let mut cdp = fixture.client();
+    let child = attach_network_probe(&mut cdp, cross_frame);
+    let cors = format!(
+        "fetch('{}cors-probe', {{headers:{{'X-Aad-Probe':'restricted'}}}})",
+        fixture.url
+    );
+    for (session, fetch) in [
+        (None, "fetch('/api?scope=allowed')"),
+        (Some(child.as_str()), cors.as_str()),
+    ] {
+        let expression = format!("{fetch}.then(async r => {{ await r.text(); return r.status }})");
+        let result = cdp
+            .session_command(
+                session,
+                "Runtime.evaluate",
+                json!({"expression":expression,"awaitPromise":true,"returnByValue":true}),
+            )
+            .unwrap();
+        assert_eq!(result["result"]["value"], 200, "{result}");
+    }
+    let page = read(500);
+    assert_eq!(page["scope"], "page");
+    assert!(
+        page["requests"].as_array().unwrap().iter().all(|row| {
+            row["frame_id"] != cross_frame && !row["url"].as_str().unwrap().ends_with("/cors-probe")
+        }),
+        "{page}"
+    );
+    assert!(page["withheld_by_grant"].as_u64().unwrap() >= 2, "{page}");
+    let latest = read(1);
+    assert!(
+        latest["requests"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("scope=allowed"),
+        "{latest}"
+    );
+    ndjson_call(&client, Operation::Close {});
+    server.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn ndjson_network_preflight_uses_the_initiating_nested_frame_grant() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (discovery, _) = session_for(&fixture);
+    let main = main_of(&discovery, &fixture.page_id);
+    let outer = frame_of(&discovery, |meta| {
+        meta["out_of_process"] == true
+            && meta["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/xframe"))
+    });
+    let outer_frame = outer["metadata"]["frame_id"].as_str().unwrap();
+    let outer_resource = outer["resource_id"].as_str().unwrap();
+    let mut cdp = fixture.client();
+    let child = attach_network_probe(&mut cdp, outer_frame);
+    cdp.session_command(Some(&child), "Network.enable", json!({}))
+        .unwrap();
+    cdp.session_command(
+        Some(&child),
+        "Runtime.evaluate",
+        json!({"expression":"const iframe = document.createElement('iframe'); iframe.src = '/xframe?role=inner'; document.body.append(iframe)"}),
+    ).unwrap();
+    let inner = frame_of(&discovery, |meta| {
+        meta["parent_frame_id"] == outer_frame
+            && meta["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/xframe?role=inner"))
+    });
+    let inner_frame = inner["metadata"]["frame_id"].as_str().unwrap();
+    discovery.close();
+
+    let (client, server) = restricted_ndjson(&fixture, [main.clone(), outer_resource.into()]);
+    let listed = ndjson_call(&client, Operation::Targets { provider: None });
+    let ids: std::collections::BTreeSet<_> = listed["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| resource["resource_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [main.as_str(), outer_resource].into());
+    let read = |limit| {
+        ndjson_call(
+            &client,
+            Operation::BrowserNetwork {
+                resource_id: main.clone(),
+                limit,
+            },
+        )
+    };
+
+    for (marker, frame) in [("outer", outer_frame), ("inner", inner_frame)] {
+        let url = format!("{}cors-probe?source={marker}", fixture.url);
+        let world = cdp
+            .session_command(
+                Some(&child),
+                "Page.createIsolatedWorld",
+                json!({"frameId":frame}),
+            )
+            .unwrap();
+        let result = cdp.session_command(
+            Some(&child),
+            "Runtime.evaluate",
+            json!({
+                "contextId": world["executionContextId"],
+                "expression": format!("fetch('{url}', {{headers:{{'X-Aad-Probe':'nested'}}}}).then(async r => {{await r.text(); return r.status}})"),
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+        ).unwrap();
+        assert_eq!(result["result"]["value"], 200, "{marker}: {result}");
+        let events = cdp.drain_events().events;
+        let sent = |method| {
+            events
+                .iter()
+                .find(|event| {
+                    event["method"] == "Network.requestWillBeSent"
+                        && event["sessionId"] == child
+                        && event["params"]["request"]["url"] == url
+                        && event["params"]["request"]["method"] == method
+                })
+                .unwrap()
+        };
+        let get = sent("GET");
+        let options = sent("OPTIONS");
+        assert_eq!(get["params"]["frameId"], frame);
+        assert!(options["params"]["frameId"].is_null(), "{options}");
+        assert_eq!(
+            options["params"]["initiator"]["requestId"],
+            get["params"]["requestId"]
+        );
+    }
+    let full = read(500);
+    let latest = read(1);
+    let rows = full["requests"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| !row["url"].as_str().unwrap().ends_with("source=inner")),
+        "limit=500: {full}\nlimit=1: {latest}"
+    );
+    assert!(full["withheld_by_grant"].as_u64().unwrap() >= 2, "{full}");
+    for (method, status) in [("GET", 200), ("OPTIONS", 204)] {
+        let row = rows
+            .iter()
+            .find(|row| {
+                row["method"] == method && row["url"].as_str().unwrap().ends_with("source=outer")
+            })
+            .unwrap();
+        assert_eq!(row["status"], status);
+        if method == "OPTIONS" {
+            assert!(row["frame_id"].is_null(), "{row}");
+            assert!(row.get("initiator_request_id").is_none(), "{row}");
+        }
+    }
+    assert!(
+        latest["requests"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("source=outer"),
+        "{latest}"
+    );
+    ndjson_call(&client, Operation::Close {});
+    server.join().unwrap().unwrap();
 }
 
 #[test]
@@ -4164,6 +4868,7 @@ fn browser_actions_are_observed_document_bound_and_have_real_page_effects() {
             direction: Direction::Down,
             notches: Some(2),
             fraction: None,
+            input_timing: None,
         },
     );
     assert!(wheel.error.is_none(), "{wheel:?}");

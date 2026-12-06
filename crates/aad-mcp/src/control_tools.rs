@@ -112,7 +112,7 @@ fn action_schema() -> Value {
                 "type":"object", "additionalProperties":false,
                 "description":"Enable a timed physical single unmodified left click on an observed X11 button only. Omit to use the default dispatch.",
                 "properties":{
-                    "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
+                    "speed":{"type":"number","minimum":aad_control::ClickTiming::MIN_SPEED,"maximum":aad_control::ClickTiming::MAX_SPEED,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
                     "seed":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Reproduce the timing plan for the same start, geometry and planner version. If omitted, the reply reports the generated seed."}
                 }
             }
@@ -136,7 +136,8 @@ fn action_schema() -> Value {
     input to the focused field, one character at a time: unicode inserts text (input events, \
     no key events); keys sends keydown/keypress/keyup with key and code on a US layout and \
     rejects other characters. Typing stops with CONTROL.FOCUS_LOST if focus moves away."
-            }
+            },
+            "input_timing": aad_control::typing_options_schema()
         }), &["text"]),
         variant("key", "Press a key combination on the element after focusing it: \
     shortcuts and keys no text can express, such as Ctrl+Z, F5, Tab or Escape. Modifiers \
@@ -153,7 +154,15 @@ fn action_schema() -> Value {
     page body and on scrollable containers, in any frame.", json!({
             "direction": {"enum": ["up", "down", "left", "right"]},
             "notches": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Wheel detents. Defaults to 3."},
-            "fraction": fraction_schema("Where inside the element to scroll")
+            "fraction": fraction_schema("Where inside the element to scroll"),
+            "input_timing": {
+                "type":"object", "additionalProperties":false,
+                "description":"Enable individually revalidated X11 wheel detents. Omit for the existing wheel path. Other providers reject before dispatch.",
+                "properties":{
+                    "speed":{"type":"number","minimum":aad_control::ClickTiming::MIN_SPEED,"maximum":aad_control::ClickTiming::MAX_SPEED,"default":1,"description":"Divide the seeded 25–45 ms detent intervals by this speed."},
+                    "seed":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Optional reproducible seed. The reply reports the actual seed and planner version."}
+                }
+            }
         }), &["direction"]),
         variant("hover", "Move onto the element and dwell, e.g. to raise a tooltip or a \
     menu.", json!({
@@ -173,6 +182,14 @@ fn action_schema() -> Value {
             "to_fraction": fraction_schema("Where inside the destination element to release"),
             "modifiers": pointer_modifiers_schema(),
             "hold_ms": hold_schema("Wait at the source with the button held, before the first drag movement, in milliseconds."),
+            "input_timing": {
+                "type":"object", "additionalProperties":false,
+                "description":"Enable a human-like physical drag on an observed X11 window: the pointer glides to the source, presses, follows a generated curve while held and releases on the destination. Both endpoints must be observed in one window. Omit to use the default dispatch.",
+                "properties":{
+                    "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
+                    "seed":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Reproduce the timing plan for the same start, geometry and planner version. If omitted, the reply reports the generated seed."}
+                }
+            },
             "path": {
                 "type":"array", "maxItems":32,
                 "description":"Intermediate anchors to visit in order while holding the button. Every anchor and both endpoints must be the same observed surface, with explicit source and destination fractions. Only immediate actions; saved workflows do not accept these session-bound anchors. Unsupported providers refuse before input.",
@@ -402,7 +419,7 @@ input attempt, invalidates earlier targets.",
             "Find exactly one node in an existing observation and return its target. \
 Several matches fail with the candidates listed so the locator can be narrowed; never \
 the first one. To ask whether something has gone away, pass expect: optional and read \
-`found`.",
+`found`. On Linux AT-SPI, locator.within names the unique container the target sits in.",
             json!({
                 "observation_id": {"type": "string"},
                 "locator": locator_schema(),
@@ -704,7 +721,7 @@ pub fn prepare(name: &str, arguments: &Value, endpoint: &dyn Endpoint) -> Result
 }
 
 /// The recovery that actually works for a failure, by error code.
-fn hint(code: &str) -> Option<&'static str> {
+fn hint(code: &str, details: &Value) -> Option<&'static str> {
     Some(match code {
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {
             "The interface changed since it was observed, or a newer observation or an \
@@ -723,11 +740,32 @@ the node_id of the right candidate."
         }
         // Browser and AX share CONTROL.AMBIGUOUS. With no provider context,
         // the portable locator fields are the recovery that works for both.
-        code if aad_control::is_ambiguous(code) => {
-            "The locator matched several elements, listed in details.candidates. Use exact \
+        // A Linux AT-SPI reply also names the failing layer, so it can point
+        // at `within` with the candidate's nearest named ancestor.
+        code if aad_control::is_ambiguous(code) => match details["layer"].as_str() {
+            // The leaf repeated inside the container the caller already named.
+            Some("target") if !details["within"].is_null() => {
+                "The named container still holds several matching elements. Use exact \
+role/name fields, or pass the wanted candidate's node_id in the locator with the \
+observation that supplied it."
+            }
+            Some("target") => {
+                "The locator matched several elements, listed in details.candidates with \
+their nearest named ancestor. Pass locator.within {\"name\": <ancestor.name>, \
+\"role\": <ancestor.role>} to keep the search inside that container, or pick the \
+wanted candidate's node_id from the same observation."
+            }
+            Some("container") => {
+                "The container named by within matched several elements. Add within.role \
+or choose a more specific container name, or pick the wanted candidate's node_id from \
+the same observation."
+            }
+            _ => {
+                "The locator matched several elements, listed in details.candidates. Use exact \
 role/name fields to distinguish them, or pass the wanted candidate's node_id in the locator. \
 Use node_id only with the observation that supplied the candidates."
-        }
+            }
+        },
         "CONTROL.NOT_FOUND" | "DRIVER.NOT_FOUND" => {
             "No element matched. Read an outline with control_observe to see what is \
 present, or observe again if it may still be appearing. To ask whether something is \
@@ -743,7 +781,8 @@ max_nodes (up to 2000) or observe a smaller window."
         }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
             "This provider does not evaluate one of the locator's fields (the message names \
-it). Drop it, narrow with the fields it does take, or take the node_id from an outline."
+it). Linux AT-SPI accepts role, name and within. Drop the other fields, narrow with the \
+ones it takes, or take the node_id from an outline."
         }
         "CONTROL.VIEW_UNSUPPORTED" => {
             "Regions are computed for Windows windows and browser pages, and the text view for \
@@ -860,6 +899,36 @@ files; check the name, or ask the person where the file is."
     })
 }
 
+fn typing_timeout_hint(details: &Value) -> Option<String> {
+    let started =
+        details["dispatch_started"]
+            .as_bool()
+            .or_else(|| match details["phase"].as_str() {
+                Some("before_dispatch") => Some(false),
+                Some("post_dispatch") => Some(true),
+                _ => None,
+            });
+    let has_progress = details["input_progress"]["unit"] == "codepoint";
+    match started {
+        Some(false) => match (
+            details["required_ms"].as_u64(),
+            details["remaining_ms"].as_u64(),
+        ) {
+            (Some(required), Some(remaining)) => Some(format!(
+                "Typing did not start. The typing plan requires {required} ms, and {remaining} ms remained."
+            )),
+            _ if has_progress => Some("The deadline elapsed before typing started.".into()),
+            _ => None,
+        },
+        Some(true) if has_progress => Some(
+            "The deadline elapsed while typing. Check details.input_progress.delivered \
+and observe the field before continuing. On X11, increase timeout_ms up to 30000 or use fill."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
 pub fn payload(response: Response) -> Value {
     let point_failure_stage = response.point_failure_stage();
     let mut value = serde_json::to_value(response).unwrap();
@@ -870,23 +939,23 @@ pub fn payload(response: Response) -> Value {
             "The drag stopped after input dispatch started because an endpoint could no \
 longer be confirmed. Check details.input_progress.delivered and details.input_progress.released \
 when present. Call control_observe again for the drag source and target and verify the result \
-before retrying.",
+before retrying."
+                .into(),
         ),
         (Some(PointFailureStage::BeforeDispatch), _) => Some(
             "The center-point hit could not be confirmed inside the target; no input was sent. \
 Call control_observe again and select a specific leaf node, or scroll and retry. \
-Use a keyboard action only if the target's capabilities offer it.",
+Use a keyboard action only if the target's capabilities offer it."
+                .into(),
         ),
         (_, Some("DRIVER.UNKNOWN_EFFECT")) if details["cause"] == "focused_element_changed" => {
             Some(
                 "Keyboard focus moved to another control. Check details.input_progress.delivered \
-and observe the field's current value before continuing with fill or type_text.",
+and observe the field's current value before continuing with fill or type_text."
+                    .into(),
             )
         }
-        (_, Some("DRIVER.TIMEOUT")) if details["input_progress"]["unit"] == "codepoint" => Some(
-            "The deadline elapsed while typing. Check details.input_progress.delivered \
-and observe the field before continuing. On X11, increase timeout_ms up to 30000 or use fill.",
-        ),
+        (_, Some("DRIVER.TIMEOUT")) => typing_timeout_hint(details),
         (_, Some("DRIVER.CLIPBOARD_BUSY"))
             if matches!(
                 details["helper_code"].as_str(),
@@ -898,9 +967,9 @@ and observe the field before continuing. On X11, increase timeout_ms up to 30000
                 )
             ) =>
         {
-            Some("Use fill or type_text to enter the text without replacing the clipboard.")
+            Some("Use fill or type_text to enter the text without replacing the clipboard.".into())
         }
-        (_, code) => code.and_then(hint),
+        (_, code) => code.and_then(|code| hint(code, details)).map(str::to_owned),
     };
     if let Some(guidance) = guidance {
         value["error"]["hint"] = json!(guidance);
@@ -1011,6 +1080,40 @@ mod tests {
         for kind in ["scroll", "hover"] {
             assert!(variant(kind)["properties"].get("modifiers").is_none());
         }
+    }
+
+    #[test]
+    fn timed_scroll_schema_and_typed_action_share_speed_seed_and_defaults() {
+        let schema = variant("scroll");
+        let timing = &schema["properties"]["input_timing"];
+        assert_eq!(timing["additionalProperties"], false);
+        assert_eq!(
+            timing["properties"]["speed"]["minimum"],
+            aad_control::ClickTiming::MIN_SPEED
+        );
+        assert_eq!(
+            timing["properties"]["speed"]["maximum"],
+            aad_control::ClickTiming::MAX_SPEED
+        );
+        assert_eq!(timing["properties"]["seed"]["maximum"], u32::MAX);
+        assert_eq!(schema["properties"]["notches"]["maximum"], 30);
+        for speed in [0.5, 1.0, 2.0] {
+            let action: aad_control::Action =
+                serde_json::from_value(json!({"type":"scroll","direction":"up",
+                "input_timing":{"speed":speed,"seed":u32::MAX}}))
+                .unwrap();
+            assert!(action.has_input_timing());
+        }
+        for seed in [json!(-1), json!(4294967296u64), json!(1.5)] {
+            assert!(serde_json::from_value::<aad_control::Action>(
+                json!({"type":"scroll","direction":"up","input_timing":{"seed":seed}})
+            )
+            .is_err());
+        }
+        assert!(serde_json::from_value::<aad_control::Action>(
+            json!({"type":"scroll","direction":"up","input_timing":{"point":{"x":0,"y":0}}})
+        )
+        .is_err());
     }
 
     #[test]
@@ -1230,6 +1333,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn type_interval_contract_matches_immediate_and_saved_action_schemas() {
+        let immediate = variant("type_text");
+        let saved = saved_action_schema();
+        let saved_type = saved["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["type"]["const"] == "type_text")
+            .unwrap();
+        let timing = &immediate["properties"]["input_timing"];
+        assert_eq!(timing, &saved_type["properties"]["input_timing"]);
+        let fixed = &timing["oneOf"][0];
+        let human = &timing["oneOf"][1];
+        assert_eq!(fixed["required"], json!(["interval_ms"]));
+        assert_eq!(fixed["additionalProperties"], false);
+        assert_eq!(fixed["properties"]["interval_ms"]["minimum"], 1);
+        assert_eq!(fixed["properties"]["interval_ms"]["maximum"], 2000);
+        assert_eq!(human["additionalProperties"], false);
+        assert_eq!(human["properties"]["speed"]["minimum"], 0.5);
+        assert_eq!(human["properties"]["speed"]["maximum"], 2.0);
+        assert_eq!(human["properties"]["seed"]["maximum"], u32::MAX);
+        for options in [
+            json!({"interval_ms":1}),
+            json!({"interval_ms":2000}),
+            json!({}),
+            json!({"speed":0.5, "seed":0}),
+            json!({"speed":2.0, "seed":u32::MAX, "typo_correction":true}),
+        ] {
+            let value =
+                json!({"type":"type_text", "mode":"keys", "text":"abc", "input_timing":options});
+            let action: aad_control::Action = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), value);
+        }
+        for options in [
+            Value::Null,
+            json!([]),
+            json!({"interval_ms":0}),
+            json!({"interval_ms":2001}),
+            json!({"interval_ms":1.5}),
+            json!({"interval_ms":50,"seed":42}),
+            json!({"speed":0.49}),
+            json!({"speed":2.01}),
+            json!({"speed":null}),
+            json!({"seed":-1}),
+            json!({"seed":u64::from(u32::MAX)+1}),
+            json!({"typo_correction":1}),
+            json!({"unexpected":false}),
+        ] {
+            assert!(serde_json::from_value::<aad_control::Action>(
+                json!({"type":"type_text", "text":"abc", "input_timing":options})
+            )
+            .is_err());
+        }
+        assert!(serde_json::from_value::<aad_control::Action>(
+            json!({"type":"click", "input_timing":{"interval_ms":50}})
+        )
+        .is_err());
+        let default = json!({"type":"type_text", "text":"abc"});
+        let action: aad_control::Action = serde_json::from_value(default.clone()).unwrap();
+        assert_eq!(serde_json::to_value(action).unwrap(), default);
+    }
+
     fn failure_response(code: &str) -> Response {
         Response {
             protocol_version: "aad-control/1".into(),
@@ -1273,6 +1439,29 @@ mod tests {
         assert!(payload(failure_response("CONTROL.SOMETHING_ELSE"))["error"]
             .get("hint")
             .is_none());
+    }
+
+    #[test]
+    fn ambiguous_hint_uses_the_failing_layer() {
+        let with_details = |details: Value| {
+            let mut response = failure_response("DRIVER.AMBIGUOUS");
+            response.error.as_mut().unwrap()["details"] = details;
+            payload(response)
+        };
+        // A leaf repeated across the scope: point at within with the ancestor.
+        let scope = with_details(json!({"layer": "target"}));
+        let hint = scope["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("within"), "{hint}");
+        assert!(hint.contains("ancestor"), "{hint}");
+        // The leaf still repeated inside a named container: role/name or node_id.
+        let inside = with_details(json!({"layer": "target", "within": {"name": "Stock panel"}}));
+        let hint = inside["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("role/name"), "{hint}");
+        assert!(!hint.contains("ancestor"), "{hint}");
+        // The container itself repeated: within.role.
+        let container = with_details(json!({"layer": "container"}));
+        let hint = container["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("within.role"), "{hint}");
     }
 
     #[test]

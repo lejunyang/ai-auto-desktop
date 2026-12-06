@@ -7,8 +7,8 @@ const FEATURE: &str = "timed-click-v1";
 const CLEANUP: Duration = Duration::from_millis(250);
 const HOLD_RECHECK_MS: u32 = 125;
 
-fn require_features(has: impl Fn(&str) -> bool) -> Result<(), AutomationError> {
-    [FEATURE, GEOMETRY_FEATURE, "cooperative-cancel"]
+fn require_features(feature: &str, has: impl Fn(&str) -> bool) -> Result<(), AutomationError> {
+    [feature, GEOMETRY_FEATURE, "cooperative-cancel"]
         .into_iter()
         .find(|feature| !has(feature))
         .map_or(Ok(()), |feature| Err(missing_helper_feature(feature)))
@@ -16,9 +16,16 @@ fn require_features(has: impl Fn(&str) -> bool) -> Result<(), AutomationError> {
 
 /// Apply the same capability rules to the observation Control will dispatch.
 pub fn check_x11_timed_click_support(helper: &Value) -> Result<(), AutomationError> {
+    check_x11_timing_support(helper, FEATURE)
+}
+
+pub(super) fn check_x11_timing_support(
+    helper: &Value,
+    feature: &str,
+) -> Result<(), AutomationError> {
     if helper["ready"] == true {
         let features = helper["features"].as_array();
-        return require_features(|name| {
+        return require_features(feature, |name| {
             features.is_some_and(|list| list.iter().any(|f| f == name))
         });
     }
@@ -29,16 +36,27 @@ pub fn check_x11_timed_click_support(helper: &Value) -> Result<(), AutomationErr
         }
         return Err(error);
     }
-    Err(unsupported())
+    Err(driver_error(
+        "DRIVER.ACTION_UNSUPPORTED",
+        "timed input requires the Linux AT-SPI X11 backend",
+    ))
 }
 
 impl LinuxBackend {
     pub(super) fn timed_click_helper(&self, deadline: Instant) -> Result<PathBuf, AutomationError> {
+        self.timing_helper(FEATURE, deadline)
+    }
+
+    pub(super) fn timing_helper(
+        &self,
+        feature: &str,
+        deadline: Instant,
+    ) -> Result<PathBuf, AutomationError> {
         if crate::wayland_portal::is_wayland_session() {
             return Err(unsupported());
         }
         let support = self.probe_input(deadline)?;
-        require_features(|feature| support.has(feature))?;
+        require_features(feature, |feature| support.has(feature))?;
         Ok(support.path)
     }
 
@@ -185,15 +203,18 @@ impl LinuxBackend {
             args: &args,
             nonce: &nonce,
             payload: Some(payload.as_bytes()),
+            plan: None,
             handshakes,
             poll: Duration::from_millis(1),
             cleanup_grace: CLEANUP,
             deadline: dispatch_deadline,
             token: self.cancellation.as_ref(),
+            timing: None,
             validation: anchored_helper::Validation::Worker {
                 busy: self.path_validation_busy.clone(),
                 validate: validate_phase,
             },
+            timed: None,
         })
         .and_then(|output| {
             parse_input_helper(
