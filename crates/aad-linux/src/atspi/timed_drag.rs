@@ -215,8 +215,8 @@ impl AtspiProvider {
             let source_visible = source_id
                 .as_ref()
                 .and_then(|id| now.handles.get(id))
-                .and_then(|native| visible(native));
-            let destination_visible = now.handles.get(&to_id).and_then(|native| visible(native));
+                .and_then(&visible);
+            let destination_visible = now.handles.get(&to_id).and_then(visible);
             // Once the button is down the toolkit's drag feedback icon can sit
             // over the path. The X11 helper has already proven top-level
             // stacking for the held moves, so AT-SPI only has to reject
