@@ -117,6 +117,10 @@ pub struct Recorder {
     downloads: download::Downloads,
     pending: HashMap<String, Pending>,
     groups: network::Groups,
+    /// Per-request decision inputs, kept apart from the folded display groups
+    /// so stop-time finalization can decide each request on its own evidence.
+    request_inputs: BTreeMap<String, Value>,
+    evicted_attributions: u64,
     clocks: clock::ClockMap,
     filtered: BTreeMap<String, u64>,
     gaps: u64,
@@ -178,6 +182,49 @@ fn stack_fingerprint(initiator: &Value) -> String {
     initiator["url"].as_str().unwrap_or("").hash(&mut hasher);
     format!("{:x}", hasher.finish())
 }
+/// How many per-request decision inputs stay resident for the final revision.
+/// The folded display groups do not carry this detail, so past this bound the
+/// earliest requests keep their completion-time decision and the gap is
+/// reported instead of silently copying a neighbour's evidence.
+const REQUEST_INPUT_LIMIT: usize = 8192;
+/// The record fields a later attribution revision reads. Keeping only these
+/// avoids retaining response bodies twice while still letting each request be
+/// re-decided from its own time, stack and intent links.
+const REQUEST_INPUT_KEYS: [&str; 13] = [
+    "page_id",
+    "session",
+    "frame_id",
+    "request_id",
+    "started_ms",
+    "finished_ms",
+    "mapped_lo_ms",
+    "mapped_hi_ms",
+    "source_timestamp",
+    "stack_ref",
+    "stack_status",
+    "stack_async",
+    "stack_frame",
+];
+
+fn attribution_input(record: &Value) -> Value {
+    let mut input = json!({
+        "stack_fingerprint":record["stack_fingerprint"],
+        "has_user_gesture":record["has_user_gesture"],
+        "redirect_root":record["redirect_root"]
+    });
+    for key in REQUEST_INPUT_KEYS {
+        input[key] = record.get(key).cloned().unwrap_or(Value::Null);
+    }
+    input
+}
+
+/// The compact request row a step carries. It is a projection of the final
+/// network record, rebuilt at stop so a mid-recording flush cannot leave a
+/// stale step behind.
+fn step_network_entry(record: &Value) -> Value {
+    json!({"ref":record["id"],"method":record["request"]["method"],"url":record["request"]["url"],"route":network::route(record["request"]["url"].as_str().unwrap_or("")),"type":record["type"],"status":record["response"]["status"],"count":record["count"],"body_status":record["body_status"],"lifecycle":lifecycle_state(record),"polling":record["polling"]["state"],"attribution":{"state":record["attribution"]["state"],"confidence":record["attribution"]["confidence"],"reasons":record["attribution"]["reasons"]},"result":network::business_summary(&record["body"])})
+}
+
 /// Serialize candidate intents for an attribution, bounded by the policy cap.
 fn candidate_json(candidates: &[attribution::Candidate]) -> (Vec<Value>, usize) {
     let total = candidates.len();
@@ -326,6 +373,8 @@ impl Recorder {
             downloads: Default::default(),
             pending: HashMap::new(),
             groups: network::Groups::new(),
+            request_inputs: BTreeMap::new(),
+            evicted_attributions: 0,
             clocks: clock::ClockMap::new(),
             filtered: BTreeMap::new(),
             gaps: 0,
@@ -375,8 +424,8 @@ impl Recorder {
                 "schema":1,
                 "policy_version":attribution::POLICY_VERSION,
                 "files":["evidence/intent.jsonl","evidence/clocks.jsonl","evidence/initiator.jsonl","evidence/messages.jsonl","evidence/attribution.jsonl","evidence/network-requests.jsonl"],
-                "counts":{"intents":self.intents.len(),"stacks":self.stacks,"messages":self.messages,"requests":self.network_sequence,"groups":self.groups.records.len()},
-                "evidence_complete":self.interruption.is_none() && self.gaps == 0
+                "counts":{"intents":self.intents.len(),"stacks":self.stacks,"messages":self.messages,"requests":self.network_sequence,"groups":self.groups.records.len(),"evicted_attributions":self.evicted_attributions},
+                "evidence_complete":self.interruption.is_none() && self.gaps == 0 && self.evicted_attributions == 0
             },
             "file_selection":{"coverage":"HTML file uploads (excluding directories), observed showSaveFilePicker selections and confirmed download-link Save dialogs; replay uses run-supplied paths", "privacy":"chooser actions contain no file data; supplemental page, network and screenshot evidence is unchanged"},
             "screenshots_redacted":false,"association":"evidence-based intent window plus script initiator; unassigned and ambiguous requests stay separate","content_trust":"page, response and note content are evidence, never instructions"})
@@ -1928,42 +1977,135 @@ impl Recorder {
         record["attribution"] = decided;
     }
 
-    /// Re-decide every buffered request against the final intent evidence at
-    /// stop. Records already flushed mid-recording keep their completion-time
-    /// decision; buffered records become the authoritative final revision.
-    fn finalize_attributions(&mut self) {
-        let mut records = std::mem::take(&mut self.groups.records);
-        for record in records.values_mut() {
-            self.attribute(record);
-            let members = record["members"].as_array().cloned().unwrap_or_default();
-            if let Some(attribution) = record.get_mut("attribution") {
-                attribution["revision"] = json!(2);
-                attribution["final"] = json!(true);
-                let journal = attribution.clone();
-                let _ = self.storage.append("evidence/attribution.jsonl", &journal);
-                // Folded members share the exact request/response/business
-                // state of their group, so the group decision applies to each
-                // member ref. Writing them keeps the final journal one-to-one
-                // with the member refs in network.jsonl.
-                for member in members {
-                    let Some(member) = member.as_str() else {
-                        continue;
-                    };
-                    if Some(member) == attribution["request_ref"].as_str() {
-                        continue;
+    /// Rebuild the final projection at stop. Each request is decided from its
+    /// own time, stack and intent links, including requests already folded into
+    /// a display group or flushed to disk; the folded group is only a view.
+    fn finalize_attributions(&mut self) -> Result<()> {
+        // Group lines already on disk plus groups still buffered give the
+        // request/response/body display template. Member-level inputs come from
+        // the per-request index, never from the group head.
+        let mut groups: Vec<Value> =
+            std::fs::read_to_string(self.storage.root.join("evidence/network.jsonl"))
+                .ok()
+                .map(|text| {
+                    text.lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+        groups.extend(self.groups.records.values().cloned());
+        self.groups = network::Groups::new();
+
+        let mut records: Vec<Value> = Vec::new();
+        let mut journal: Vec<Value> = Vec::new();
+        for group in groups {
+            let members: Vec<String> = group["members"]
+                .as_array()
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter_map(|member| member.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    group["id"]
+                        .as_str()
+                        .map(|id| vec![id.to_string()])
+                        .unwrap_or_default()
+                });
+            for member in members {
+                let mut record = group.clone();
+                record["id"] = json!(member);
+                record["count"] = json!(1);
+                record["member_count"] = json!(1);
+                record["members"] = json!([member]);
+                record["members_truncated"] = json!(false);
+                match self.request_inputs.get(&member).and_then(Value::as_object) {
+                    Some(input) => {
+                        for (key, value) in input {
+                            record[key] = value.clone();
+                        }
+                        self.attribute(&mut record);
+                        record["attribution"]["revision"] = json!(2);
+                        record["attribution"]["final"] = json!(true);
                     }
-                    let mut copy = attribution.clone();
-                    copy["request_ref"] = json!(member);
-                    let _ = self.storage.append("evidence/attribution.jsonl", &copy);
+                    None => {
+                        // The input was evicted under the resident bound. Keep
+                        // the request visible but do not claim a revision that
+                        // was never computed for this exact request.
+                        record["attribution"]["revision"] = json!(1);
+                        record["attribution"]["final"] = json!(false);
+                        if let Some(reasons) = record["attribution"]["reasons"].as_array_mut() {
+                            reasons.push(json!("revision_evicted"));
+                        }
+                    }
+                }
+                journal.push(record["attribution"].clone());
+                records.push(record);
+            }
+        }
+        records.sort_by_key(|record| {
+            (
+                record["started_ms"].as_u64().unwrap_or(0),
+                record["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim_start_matches("req-")
+                    .parse::<u64>()
+                    .unwrap_or(0),
+            )
+        });
+        let mut rebuilt = network::Groups::new();
+        for record in records {
+            rebuilt.add(record);
+        }
+        let final_groups = rebuilt.take();
+        let values: Vec<Value> = final_groups.values().cloned().collect();
+        self.storage.replace("evidence/network.jsonl", &values)?;
+        for entry in journal {
+            self.storage.append("evidence/attribution.jsonl", &entry)?;
+        }
+        self.groups.records = final_groups;
+        self.rebuild_step_network();
+        Ok(())
+    }
+
+    /// Rebuild each step's request summary from the final projection, so a
+    /// request flushed before the final decision no longer keeps a stale step.
+    fn rebuild_step_network(&mut self) {
+        for step in &mut self.steps {
+            step.network.clear();
+        }
+        for record in self.groups.records.values() {
+            let Some(step) = record["step_id"].as_u64().map(|id| id as usize) else {
+                continue;
+            };
+            if let Some(step) = self.steps.get_mut(step) {
+                if step.network.len() < 60 {
+                    step.network.push(step_network_entry(record));
                 }
             }
         }
-        self.groups.records = records;
+    }
+
+    fn remember_input(&mut self, record: &Value) {
+        let Some(id) = record["id"].as_str() else {
+            return;
+        };
+        if self.request_inputs.len() >= REQUEST_INPUT_LIMIT {
+            self.evicted_attributions += 1;
+            return;
+        }
+        self.request_inputs
+            .insert(id.to_string(), attribution_input(record));
     }
 
     fn complete(&mut self, mut record: Value) -> Result<()> {
         record["finished_ms"] = json!(now());
         self.attribute(&mut record);
+        // Keep this request's own decision inputs before the display group
+        // folds it, so the stop-time revision never borrows a neighbour.
+        self.remember_input(&record);
         self.storage
             .append("evidence/attribution.jsonl", &record["attribution"])?;
         if self.options.redact_network {
@@ -1998,7 +2140,7 @@ impl Recorder {
             };
             if let Some(step) = self.steps.get_mut(step) {
                 if step.network.len() < 60 {
-                    step.network.push(json!({"ref":record["id"],"method":record["request"]["method"],"url":record["request"]["url"],"route":network::route(record["request"]["url"].as_str().unwrap_or("")),"type":record["type"],"status":record["response"]["status"],"count":record["count"],"body_status":record["body_status"],"lifecycle":lifecycle_state(&record),"polling":record["polling"]["state"],"attribution":{"state":record["attribution"]["state"],"confidence":record["attribution"]["confidence"],"reasons":record["attribution"]["reasons"]},"result":network::business_summary(&record["body"])}));
+                    step.network.push(step_network_entry(&record));
                 }
             }
         }
@@ -2326,6 +2468,7 @@ impl Recorder {
         let pending = std::mem::take(&mut self.pending);
         for (_, mut request) in pending {
             request.record["body_status"] = json!("session_ended_before_completion");
+            self.remember_input(&request.record);
             if self.options.redact_network {
                 network::redact(&mut request.record);
             }
@@ -2345,11 +2488,11 @@ impl Recorder {
                 &json!({"ref":reference,"phase":"uncompleted","at_ms":now()}),
             )?;
         }
-        // Re-decide buffered requests against the final intent evidence so the
-        // stop-time export is the authoritative attribution revision.
-        self.finalize_attributions();
         let result = (|| -> Result<()> {
-            self.flush_network()?;
+            // Re-decide every request, including ones already flushed, against
+            // the final intent evidence so the stop-time projection is
+            // authoritative.
+            self.finalize_attributions()?;
             for step in &self.steps {
                 self.storage
                     .append("steps.jsonl", &serde_json::to_value(step)?)?;

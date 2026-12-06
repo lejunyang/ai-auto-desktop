@@ -53,6 +53,30 @@ impl Storage {
         }
         Ok(name)
     }
+    /// Replace a whole evidence file atomically. Only the growth over the
+    /// previous content is charged, so a stop-time rewrite of the final
+    /// projection does not double-count bytes already spent on it.
+    pub fn replace(&mut self, name: &str, values: &[Value]) -> Result<()> {
+        let path = self.root.join(name);
+        let old = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend(serde_json::to_vec(value)?);
+            bytes.push(b'\n');
+        }
+        let new = bytes.len() as u64;
+        if new > old && self.bytes.saturating_add(new - old) > self.limit {
+            return Err("recording storage budget reached".into());
+        }
+        self.bytes = self.bytes.saturating_sub(old).saturating_add(new);
+        let temporary = self.root.join(format!("{name}.tmp"));
+        let mut file = File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(temporary, path)?;
+        Ok(())
+    }
+
     // Final metadata is small and must remain writable after a budget stop.
     pub fn manifest(&self, value: &Value) -> Result<()> {
         let path = self.root.join("manifest.json");
