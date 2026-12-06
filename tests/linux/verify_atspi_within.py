@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Accept a Linux AT-SPI `within` locator through the real public entry points.
+
+Every phase runs in its own private D-Bus session and private Xvfb, never on
+DISPLAY=:10.  The outer process builds the helpers and fixtures, then runs each
+phase inside `dbus-run-session -- xvfb-run` sequentially:
+
+    OMEM_ARTIFACTS=/path/to/T7 /usr/bin/python3 tests/linux/verify_atspi_within.py
+
+Requires /usr/bin/python3 with Pillow, Qt5Widgets (pkg-config), g++,
+xfwm4, xvfb-run, dbus-run-session, dbus-send and xprop.  The built `aad` must
+be at target/debug/aad or passed with AAD_BIN.  Artifacts (raw replies, PNGs,
+fixture truth) are written under $OMEM_ARTIFACTS.
+"""
+import base64
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+AAD = Path(os.environ.get("AAD_BIN", REPO / "target/debug/aad")).resolve()
+OUT = Path(os.environ.get("OMEM_ARTIFACTS", "/tmp/aad-atspi-within")).resolve()
+PROVIDER = "desktop.linux_atspi"
+LOCATOR = {"role": "push_button", "name": "详情"}
+STOCK, SALES = "库存面板", "销售面板"
+STOCK_RGB = (21, 108, 219)   # #156cdb
+SALES_RGB = (223, 33, 52)    # #df2134
+# The reorder fixture paints 甲/乙 instead of 销售/库存.
+A_RGB = (210, 55, 82)        # 甲面板
+B_RGB = (22, 140, 83)        # 乙面板
+
+
+# ---------------------------------------------------------------- utilities
+def save(name, data):
+    (OUT / name).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def add_record(name, data):
+    with (OUT / name).open("a") as handle:
+        handle.write(json.dumps(data, ensure_ascii=False) + "\n")
+
+
+def run_cli(label, args, timeout=40):
+    argv = [str(AAD), *map(str, args)]
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    payload = None
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        pass
+    save(f"{label}.json", {
+        "command": shlex.join(argv), "exit": result.returncode,
+        "stdout": result.stdout, "stderr": result.stderr,
+    })
+    return result.returncode, payload
+
+
+def pixel_counts(path):
+    from PIL import Image
+
+    with Image.open(path) as image:
+        image.load()
+        counts = {color: n for n, color in image.convert("RGB").getcolors(image.width * image.height)}
+        return {
+            "dimensions": list(image.size),
+            "stock_pixels": counts.get(STOCK_RGB, 0),
+            "sales_pixels": counts.get(SALES_RGB, 0),
+            "a_pixels": counts.get(A_RGB, 0),
+            "b_pixels": counts.get(B_RGB, 0),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+
+
+def decode_capture(result, path):
+    if not isinstance(result.get("data"), str):
+        raise ValueError(f"capture returned no inline data: {list(result)}")
+    path.write_bytes(base64.b64decode(result["data"], validate=True))
+    pixels = pixel_counts(path)
+    assert hashlib.sha256(result["data"].encode("ascii")).hexdigest() == result["digest"], result
+    assert pixels["dimensions"] == [result["width"], result["height"]], pixels
+    return pixels
+
+
+def error_code(payload):
+    return ((payload or {}).get("error") or {}).get("code")
+
+
+def error_details(payload):
+    return ((payload or {}).get("error") or {}).get("details") or {}
+
+
+def wait_for(check, tries=80, delay=0.125):
+    for _ in range(tries):
+        if check():
+            return
+        time.sleep(delay)
+    raise RuntimeError("condition did not become true")
+
+
+@contextmanager
+def background(argv, log_path, **kwargs):
+    with open(log_path, "wb") as log:
+        process = subprocess.Popen(argv, stderr=log, **kwargs)
+        try:
+            yield process
+        finally:
+            if process.stdin:
+                process.stdin.close()
+            try:
+                process.wait(0.5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+# ------------------------------------------------------------ session setup
+def enable_accessibility():
+    env = os.environ
+    assert env.get("DISPLAY") and env.get("DBUS_SESSION_BUS_ADDRESS"), env
+    status = subprocess.run([
+        "dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus",
+        "/org/a11y/bus", "org.freedesktop.DBus.Properties.Set",
+        "string:org.a11y.Status", "string:ScreenReaderEnabled", "variant:boolean:true",
+    ], capture_output=True, text=True)
+    save("accessibility-enable.json", {"exit": status.returncode,
+                                       "stdout": status.stdout, "stderr": status.stderr})
+    status.check_returncode()
+    reply = subprocess.run([
+        "dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus",
+        "/org/a11y/bus", "org.a11y.Bus.GetAddress",
+    ], capture_output=True, text=True, check=True).stdout
+    address = reply.split('"')[1]
+    subprocess.run(["xprop", "-root", "-f", "AT_SPI_BUS", "8s", "-set", "AT_SPI_BUS", address],
+                   check=True)
+    save("accessibility-bus.json", {"display": os.environ["DISPLAY"], "address": address})
+
+
+def start_window_manager():
+    context = background(["xfwm4", "--compositor=off"], OUT / "xfwm4.log", stdout=subprocess.DEVNULL)
+    manager = context.__enter__()
+    wait_for(lambda: "window id #" in subprocess.run(
+        ["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], capture_output=True, text=True).stdout)
+    return context, manager
+
+
+def list_fixture(pid):
+    for _ in range(40):
+        code, payload = run_cli("cli-apps", ["apps"])
+        matches = [r for r in (payload or {}).get("apps", [])
+                   if r.get("metadata", {}).get("process_id") == pid]
+        if code == 0 and len(matches) == 1:
+            return matches[0]
+        time.sleep(0.15)
+    raise RuntimeError("AAD did not see exactly one resource for the fixture")
+
+
+# ------------------------------------------------------------------ clients
+class Control:
+    """NDJSON `aad control serve` client."""
+
+    def __init__(self, process, logfile):
+        self.process = process
+        self.logfile = logfile
+        self.index = 0
+        self.session_id = None
+
+    def send(self, request, reply=True):
+        add_record(self.logfile, {"sent": request})
+        self.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+        self.process.stdin.flush()
+        if not reply:
+            return None
+        readable, _, _ = select.select([self.process.stdout], [], [], 40)
+        if not readable:
+            raise TimeoutError(f"no reply to {request}")
+        response = json.loads(self.process.stdout.readline())
+        add_record(self.logfile, {"received": response})
+        return response
+
+    def tool(self, method, **args):
+        self.index += 1
+        request_id = f"t7-{self.index}"
+        response = self.send({
+            "request_id": request_id, "session_id": self.session_id,
+            "operation": {"method": method, **args},
+        })
+        assert response["request_id"] == request_id, response
+        self.session_id = response["session_id"]
+        return response
+
+    def data(self, method, **args):
+        response = self.tool(method, **args)
+        assert "error" not in response, response
+        return response.get("data", response)
+
+
+class Mcp:
+    """MCP stdio client."""
+
+    def __init__(self, process, logfile):
+        self.process = process
+        self.logfile = logfile
+        self.index = 0
+
+    def rpc(self, method, params=None):
+        request = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            request["params"] = params
+        notification = method.startswith("notifications/")
+        if not notification:
+            self.index += 1
+            request["id"] = self.index
+        add_record(self.logfile, {"sent": request})
+        self.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+        self.process.stdin.flush()
+        if notification:
+            return None
+        readable, _, _ = select.select([self.process.stdout], [], [], 40)
+        if not readable:
+            raise TimeoutError(f"no reply to {request}")
+        response = json.loads(self.process.stdout.readline())
+        add_record(self.logfile, {"received": response})
+        assert response.get("id") == request["id"], response
+        return response
+
+    def call(self, name, arguments):
+        response = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        result = response["result"]
+        payload = json.loads(next(item["text"] for item in result["content"]
+                                  if item["type"] == "text"))
+        images = [item for item in result["content"] if item["type"] == "image"]
+        if result.get("isError"):
+            return payload["error"], images
+        if "structuredContent" in result:
+            return result["structuredContent"], images
+        if images:
+            payload["data"]["data"] = images[0]["data"]
+        return payload["data"], images
+
+
+# ------------------------------------------------------------------ phases
+def tree_by_id(nodes):
+    return {node["node_id"]: node for node in nodes}
+
+
+def stock_node(nodes):
+    by_id = tree_by_id(nodes)
+    for node in nodes:
+        if node.get("role") != "push_button" or node.get("name") != "详情":
+            continue
+        parent = by_id.get(node.get("parent_id"), {})
+        if parent.get("name") == STOCK:
+            return node
+    raise AssertionError("stock button not found in the observed tree")
+
+
+def phase_original(out, fixture):
+    enable_accessibility()
+    wm_context, _ = start_window_manager()
+    try:
+        truth_path = out / "fixture-truth.json"
+        picture = out / "fixture-window.png"
+        with truth_path.open("wb") as truth_file, background(
+            [str(fixture), str(picture)], out / "fixture.stderr", stdout=truth_file
+        ) as fixture_process:
+            wait_for(lambda: truth_path.stat().st_size > 2)
+            truth = json.loads(truth_path.read_text())
+            save("fixture-truth.json", truth)
+            truth_pixels = pixel_counts(picture)
+            save("fixture-window-pixels.json", truth_pixels)
+            assert truth_pixels["stock_pixels"] > 0 and truth_pixels["sales_pixels"] > 0, truth_pixels
+
+            app = list_fixture(fixture_process.pid)
+            resource = app["resource_id"]
+            summary = {"resource_id": resource, "cli": {}, "control": {}, "mcp": {}}
+            save("cli-resource.json", app)
+
+            code, describe = run_cli("cli-describe", ["describe", resource])
+            assert code == 0, describe
+            nodes = describe["nodes"]
+            by_id = tree_by_id(nodes)
+            roles = {node["role"] for node in nodes if node.get("name") == "AAD Two Details Trial"}
+            assert {"application", "filler"} <= roles, roles
+            stock = stock_node(nodes)
+            summary["tree"] = {
+                "node_count": describe["node_count"],
+                "truncated": describe["truncated"],
+                "nodes": [[n["node_id"], n["parent_id"], n["role"], n["name"]] for n in nodes],
+                "title_roles": sorted(roles),
+            }
+
+            flags = [resource, "--role", LOCATOR["role"], "--name", LOCATOR["name"]]
+            ambiguous_capture = out / "cli-ambiguous.png"
+            checks = [
+                ("find", ["find", *flags]),
+                ("find-optional", ["find", *flags, "--optional"]),
+                ("capture", ["capture", *flags, "--out", ambiguous_capture]),
+                ("find-in-stock", ["find", *flags, "--in", STOCK]),
+                ("find-in-stock-role", ["find", *flags, "--in", STOCK, "--in-role", "panel"]),
+                ("find-in-sales-role", ["find", *flags, "--in", SALES, "--in-role", "panel"]),
+                ("find-in-missing", ["find", *flags, "--in", "不存在的面板"]),
+                ("find-in-missing-optional", ["find", *flags, "--in", "不存在的面板", "--optional"]),
+                ("find-in-title", ["find", *flags, "--in", "AAD Two Details Trial"]),
+                ("find-in-title-filler", ["find", *flags, "--in", "AAD Two Details Trial",
+                                          "--in-role", "filler"]),
+                ("find-truncated", ["find", *flags, "--in", STOCK, "--max-nodes", "2"]),
+            ]
+            for label, arguments in checks:
+                exit_code, payload = run_cli(f"cli-{label}", arguments)
+                summary["cli"][label] = {
+                    "exit": exit_code,
+                    "code": error_code(payload),
+                    "layer": error_details(payload).get("layer"),
+                    "candidate_count": error_details(payload).get("candidate_count"),
+                    "found": (payload or {}).get("found"),
+                    "hint": ((payload or {}).get("error") or {}).get("hint"),
+                }
+                if label == "find-in-stock":
+                    assert exit_code == 0 and payload["found"] is True, payload
+                    assert payload["node"]["name"] == "详情", payload
+                if label == "find-in-stock-role":
+                    assert exit_code == 0 and payload["found"] is True, payload
+                if label == "find-in-sales-role":
+                    assert exit_code == 0 and payload["found"] is True, payload
+                if label in ("find", "find-optional"):
+                    assert exit_code == 1 and error_code(payload) == "DRIVER.AMBIGUOUS", payload
+                    details = error_details(payload)
+                    assert details["layer"] == "target", details
+                    assert details["candidate_count"] == 2, details
+                    ancestors = {c.get("ancestor", {}).get("name") for c in details["candidates"]}
+                    assert ancestors == {SALES, STOCK}, ancestors
+                if label == "capture":
+                    assert exit_code == 1 and error_code(payload) == "DRIVER.AMBIGUOUS", payload
+                if label == "find-in-missing":
+                    assert exit_code == 1 and error_code(payload) == "DRIVER.NOT_FOUND", payload
+                    assert error_details(payload)["layer"] == "container", payload
+                if label == "find-in-missing-optional":
+                    assert exit_code == 0 and payload["found"] is False, payload
+                if label == "find-in-title":
+                    assert exit_code == 1 and error_code(payload) == "DRIVER.AMBIGUOUS", payload
+                    assert error_details(payload)["layer"] == "container", payload
+                    assert error_details(payload)["candidate_count"] == 2, payload
+                if label == "find-in-title-filler":
+                    assert exit_code == 1 and error_code(payload) == "DRIVER.AMBIGUOUS", payload
+                    assert error_details(payload)["layer"] == "target", payload
+                    assert error_details(payload)["candidate_count"] == 2, payload
+                if label == "find-truncated":
+                    assert exit_code == 1 and error_code(payload) == "CONTROL.OBSERVATION_TRUNCATED", payload
+            summary["cli"]["ambiguous_capture_png_count"] = int(ambiguous_capture.is_file())
+            assert not ambiguous_capture.is_file(), "ambiguous capture must not write a PNG"
+
+            stock_png = out / "cli-stock.png"
+            code, payload = run_cli("cli-capture-stock",
+                                    ["capture", *flags, "--in", STOCK, "--out", stock_png])
+            assert code == 0 and stock_png.is_file(), payload
+            summary["cli"]["capture-stock"] = pixel_counts(stock_png)
+            assert summary["cli"]["capture-stock"]["stock_pixels"] > 0, summary["cli"]["capture-stock"]
+            assert summary["cli"]["capture-stock"]["sales_pixels"] == 0, summary["cli"]["capture-stock"]
+
+            sales_png = out / "cli-sales.png"
+            code, payload = run_cli("cli-capture-sales",
+                                    ["capture", *flags, "--in", SALES, "--out", sales_png])
+            assert code == 0 and sales_png.is_file(), payload
+            summary["cli"]["capture-sales"] = pixel_counts(sales_png)
+            assert summary["cli"]["capture-sales"]["sales_pixels"] > 0, summary["cli"]["capture-sales"]
+            assert summary["cli"]["capture-sales"]["stock_pixels"] == 0, summary["cli"]["capture-sales"]
+
+            # ---- NDJSON control session
+            with background([str(AAD), "control", "serve"], out / "control.stderr",
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, encoding="utf-8") as process:
+                (out / "control-transcript.jsonl").write_text("")
+                client = Control(process, "control-transcript.jsonl")
+                client.data("capabilities")
+                resources = client.data("targets", provider=PROVIDER)["resources"]
+                assert sum(r["resource_id"] == resource for r in resources) == 1, resources
+                outline = client.data("observe", resource_id=resource, view={"mode": "outline"})
+                observation_id = outline["observation_id"]
+                summary["control"]["outline"] = {
+                    "observation_id": observation_id,
+                    "node_count": outline["node_count"],
+                    "truncated": outline["truncated"],
+                }
+                selected = stock_node(outline["nodes"])
+                summary["control"]["stock_node"] = selected["node_id"]
+
+                bare = client.tool("find", observation_id=observation_id, locator=LOCATOR)
+                assert "error" in bare and bare["error"]["code"] == "DRIVER.AMBIGUOUS", bare
+                assert bare["error"]["details"]["layer"] == "target", bare
+                summary["control"]["bare_find"] = bare["error"]
+
+                found = client.data("find", observation_id=observation_id,
+                                    locator={**LOCATOR, "within": {"name": STOCK}})
+                target = found["target"]
+                summary["control"]["find_within"] = found
+                png = out / "control-stock.png"
+                summary["control"]["capture_within"] = decode_capture(
+                    client.data("capture", target=target), png)
+                assert summary["control"]["capture_within"]["stock_pixels"] > 0
+                assert summary["control"]["capture_within"]["sales_pixels"] == 0
+
+                found_role = client.data("find", observation_id=observation_id,
+                                         locator={**LOCATOR, "within": {"name": STOCK, "role": "panel"}})
+                summary["control"]["find_within_role"] = found_role
+                assert found_role["target"]["node_id"] == target["node_id"], found_role
+
+                missing = client.tool("find", observation_id=observation_id,
+                                      locator={**LOCATOR, "within": {"name": "不存在的面板"}})
+                assert missing["error"]["code"] == "DRIVER.NOT_FOUND", missing
+                assert missing["error"]["details"]["layer"] == "container", missing
+                summary["control"]["missing_container"] = missing["error"]
+
+                container = client.tool("find", observation_id=observation_id,
+                                        locator={**LOCATOR, "within": {"name": "AAD Two Details Trial"}})
+                assert container["error"]["code"] == "DRIVER.AMBIGUOUS", container
+                assert container["error"]["details"]["layer"] == "container", container
+                summary["control"]["ambiguous_container"] = container["error"]
+
+                inner = client.tool("find", observation_id=observation_id,
+                                    locator={**LOCATOR, "within": {"name": "AAD Two Details Trial",
+                                                                   "role": "filler"}})
+                assert inner["error"]["code"] == "DRIVER.AMBIGUOUS", inner
+                assert inner["error"]["details"]["layer"] == "target", inner
+                summary["control"]["ambiguous_inner_leaf"] = inner["error"]
+
+                mixed = client.tool("find", observation_id=observation_id,
+                                    locator={"node_id": selected["node_id"], "within": {"name": STOCK}})
+                assert mixed["error"]["code"] == "CONTROL.LOCATOR_UNSUPPORTED", mixed
+                summary["control"]["node_id_within"] = mixed["error"]
+
+                truncated = client.data("observe", resource_id=resource, max_nodes=2)
+                assert truncated["truncated"] is True, truncated
+                blocked = client.tool("find", observation_id=truncated["observation_id"],
+                                      locator={**LOCATOR, "within": {"name": STOCK}})
+                assert blocked["error"]["code"] == "CONTROL.OBSERVATION_TRUNCATED", blocked
+                summary["control"]["truncated_find"] = blocked["error"]
+
+                # A new observation replaces the old one: the old target is stale.
+                fresh = client.data("observe", resource_id=resource)
+                stale = client.tool("capture", target=target)
+                assert stale["error"]["code"] in ("CONTROL.STALE_TARGET", "DRIVER.STALE_SNAPSHOT"), stale
+                summary["control"]["old_target_after_new_observation"] = stale["error"]
+
+                # Default outline + same-observation node_id still resolves.
+                selected_fresh = stock_node(fresh["nodes"])
+                by_node = client.data("find", observation_id=fresh["observation_id"],
+                                      locator={"node_id": selected_fresh["node_id"]})
+                png = out / "control-node-id-stock.png"
+                summary["control"]["node_id_capture"] = decode_capture(
+                    client.data("capture", target=by_node["target"]), png)
+                assert summary["control"]["node_id_capture"]["stock_pixels"] > 0
+                assert summary["control"]["node_id_capture"]["sales_pixels"] == 0
+                save("phase-original-control.json", summary["control"])
+
+            # ---- MCP session
+            with background([str(AAD), "mcp"], out / "mcp.stderr",
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, encoding="utf-8") as process:
+                (out / "mcp-transcript.jsonl").write_text("")
+                client = Mcp(process, "mcp-transcript.jsonl")
+                client.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                          "clientInfo": {"name": "t7-within", "version": "1"}})
+                client.rpc("notifications/initialized")
+                listed = client.rpc("tools/list", {})["result"]
+                names = {tool["name"] for tool in listed["tools"]}
+                assert {"control_targets", "control_observe", "control_find", "control_capture"} <= names
+                save("mcp-tools-list.json", listed)
+                targets, _ = client.call("control_targets", {})
+                assert sum(r["resource_id"] == resource for r in targets["resources"]) == 1, targets
+                outline, _ = client.call("control_observe", {"resource_id": resource})
+                observation_id = outline["observation_id"]
+                selected = stock_node(outline["nodes"])
+                summary["mcp"]["outline"] = {
+                    "observation_id": observation_id,
+                    "node_count": len(outline["nodes"]),
+                    "outline_truncated": outline.get("outline_truncated"),
+                }
+                found, _ = client.call("control_find", {
+                    "observation_id": observation_id,
+                    "locator": {**LOCATOR, "within": {"name": STOCK}},
+                })
+                target = found["target"]
+                summary["mcp"]["find_within"] = found
+                capture, images = client.call("control_capture", {"target": target})
+                image, = images
+                png = out / "mcp-stock.png"
+                png.write_bytes(base64.b64decode(image["data"], validate=True))
+                summary["mcp"]["capture_within"] = pixel_counts(png)
+                assert summary["mcp"]["capture_within"]["stock_pixels"] > 0
+                assert summary["mcp"]["capture_within"]["sales_pixels"] == 0
+
+                found_role, _ = client.call("control_find", {
+                    "observation_id": observation_id,
+                    "locator": {**LOCATOR, "within": {"name": STOCK, "role": "panel"}},
+                })
+                assert found_role["target"]["node_id"] == target["node_id"], found_role
+                summary["mcp"]["find_within_role"] = found_role
+
+                bare, _ = client.call("control_find", {
+                    "observation_id": observation_id, "locator": LOCATOR})
+                assert bare["code"] == "DRIVER.AMBIGUOUS", bare
+                assert bare["details"]["layer"] == "target", bare
+                assert "within" in (bare.get("hint") or ""), bare
+                summary["mcp"]["bare_find"] = bare
+
+                by_node, _ = client.call("control_find", {
+                    "observation_id": observation_id,
+                    "locator": {"node_id": selected["node_id"]},
+                })
+                capture, images = client.call("control_capture", {"target": by_node["target"]})
+                png = out / "mcp-node-id-stock.png"
+                png.write_bytes(base64.b64decode(images[0]["data"], validate=True))
+                summary["mcp"]["node_id_capture"] = pixel_counts(png)
+                assert summary["mcp"]["node_id_capture"]["stock_pixels"] > 0
+                assert summary["mcp"]["node_id_capture"]["sales_pixels"] == 0
+                save("phase-original-mcp.json", summary["mcp"])
+
+            save("phase-original-summary.json", summary)
+            return summary
+    finally:
+        wm_context.__exit__(None, None, None)
+
+
+def phase_cases(out, fixture):
+    """Stale, duplicate, missing and truncation cases on the cases fixture."""
+    enable_accessibility()
+    wm_context, _ = start_window_manager()
+    summary = {"cases": {}}
+    try:
+        def launch(mode):
+            truth = out / f"cases-{mode}-truth.json"
+            truth.write_text("")
+            process = subprocess.Popen(
+                [str(fixture), str(out), mode],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=open(out / f"cases-{mode}.stderr", "wb"),
+                text=True, encoding="utf-8")
+            line = process.stdout.readline()
+            if not line:
+                raise RuntimeError(f"{mode} fixture produced no truth line")
+            before = json.loads(line)
+            assert before["phase"] == "before", before
+            return process, truth
+
+        def mutate(process, mode):
+            process.stdin.write("go\n")
+            process.stdin.flush()
+            line = process.stdout.readline()
+            if not line:
+                raise RuntimeError(f"{mode} fixture produced no post-mutation line")
+            after = json.loads(line)
+            assert after["phase"] == "after", after
+            return after
+
+        def start_control():
+            process = subprocess.Popen(
+                [str(AAD), "control", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=open(out / "cases-control.stderr", "ab"), text=True, encoding="utf-8")
+            log = "cases-control-transcript.jsonl"
+            client = Control(process, log)
+            client.data("capabilities")
+            return process, client
+
+        def stop(process):
+            if process.stdin:
+                process.stdin.close()
+            try:
+                process.wait(0.5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+        # ---- stale cases: observe, find within, mutate, capture must refuse
+        for mode, expected_change in [("rename", "container renamed"),
+                                      ("move", "leaf moved out"),
+                                      ("replace", "container replaced")]:
+            process, _ = launch(mode)
+            control, client = start_control()
+            try:
+                app = list_fixture(process.pid)
+                resource = app["resource_id"]
+                outline = client.data("observe", resource_id=resource)
+                found = client.data("find", observation_id=outline["observation_id"],
+                                    locator={**LOCATOR, "within": {"name": STOCK}})
+                target = found["target"]
+                assert stock_node(outline["nodes"])["node_id"] == target["node_id"], found
+                after = mutate(process, mode)
+                time.sleep(0.7)
+                stale = client.tool("capture", target=target)
+                assert "error" in stale, stale
+                assert stale["error"]["code"] == "DRIVER.STALE_SNAPSHOT", stale
+                assert stale["effect"] == "not_applied", stale
+                summary["cases"][mode] = {
+                    "expected": expected_change,
+                    "truth_after": after,
+                    "capture_error": stale["error"],
+                }
+            finally:
+                stop(control)
+                stop(process)
+
+        # ---- duplicate container / duplicate leaf / missing container
+        for mode in ("dup-container", "dup-leaf", "missing-container"):
+            process, _ = launch(mode)
+            control, client = start_control()
+            try:
+                app = list_fixture(process.pid)
+                resource = app["resource_id"]
+                outline = client.data("observe", resource_id=resource)
+                found = client.tool("find", observation_id=outline["observation_id"],
+                                    locator={**LOCATOR, "within": {"name": STOCK}})
+                record = {"node_count": outline["node_count"],
+                          "truncated": outline["truncated"],
+                          "code": found.get("error", {}).get("code")}
+                if mode == "dup-container":
+                    assert found["error"]["code"] == "DRIVER.AMBIGUOUS", found
+                    assert found["error"]["details"]["layer"] == "container", found
+                    assert found["error"]["details"]["candidate_count"] == 2, found
+                elif mode == "dup-leaf":
+                    assert found["error"]["code"] == "DRIVER.AMBIGUOUS", found
+                    assert found["error"]["details"]["layer"] == "target", found
+                    assert found["error"]["details"]["candidate_count"] == 2, found
+                else:
+                    assert found["error"]["code"] == "DRIVER.NOT_FOUND", found
+                    assert found["error"]["details"]["layer"] == "container", found
+                    optional = client.tool("find", observation_id=outline["observation_id"],
+                                           locator={**LOCATOR, "within": {"name": STOCK}},
+                                           expect="optional")
+                    record["optional"] = optional.get("data", optional)
+                    assert optional.get("data", {}).get("found") is False, optional
+                record["error"] = found.get("error")
+                summary["cases"][mode] = record
+            finally:
+                stop(control)
+                stop(process)
+
+        save("phase-cases-summary.json", summary)
+        return summary
+    finally:
+        wm_context.__exit__(None, None, None)
+
+
+def phase_reorder(out, fixture):
+    """The order fixture: the same within selector must follow the panel."""
+    enable_accessibility()
+    wm_context, _ = start_window_manager()
+    summary = {"phases": []}
+    try:
+        process = subprocess.Popen(
+            [str(fixture), str(out)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=open(out / "reorder-fixture.stderr", "wb"), text=True, encoding="utf-8")
+        try:
+            before = json.loads(process.stdout.readline())
+            assert before["phase"] == "before" and before["left_to_right"] == ["甲面板", "乙面板"], before
+            app = list_fixture(process.pid)
+            resource = app["resource_id"]
+            summary["resource_id"] = resource
+            summary["fixture"] = before
+
+            # CLI before the swap.
+            code, payload = run_cli("reorder-cli-before", [
+                "find", resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel"])
+            assert code == 0 and payload["found"] is True, payload
+            png = out / "reorder-cli-before.png"
+            code, payload = run_cli("reorder-cli-before-capture", [
+                "capture", resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel", "--out", png])
+            assert code == 0 and png.is_file(), payload
+            summary["cli_before"] = pixel_counts(png)
+            assert summary["cli_before"]["b_pixels"] > 0
+            assert summary["cli_before"]["a_pixels"] == 0
+
+            with background([str(AAD), "mcp"], out / "reorder-mcp.stderr",
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, encoding="utf-8") as server:
+                (out / "reorder-mcp-transcript.jsonl").write_text("")
+                client = Mcp(server, "reorder-mcp-transcript.jsonl")
+                client.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                          "clientInfo": {"name": "t7-reorder", "version": "1"}})
+                client.rpc("notifications/initialized")
+                client.rpc("tools/list", {})
+
+                def select_and_capture(label):
+                    outline, _ = client.call("control_observe", {"resource_id": resource})
+                    panels = [n for n in outline["nodes"] if n.get("name") in ("甲面板", "乙面板")]
+                    buttons = [n for n in outline["nodes"] if n.get("name") == "详情"]
+                    assert len(panels) == 2 and len(buttons) == 2, outline
+                    found, _ = client.call("control_find", {
+                        "observation_id": outline["observation_id"],
+                        "locator": {"role": "push_button", "name": "详情",
+                                    "within": {"name": "乙面板", "role": "panel"}},
+                    })
+                    target = found["target"]
+                    capture, images = client.call("control_capture", {"target": target})
+                    png = out / f"reorder-{label}.png"
+                    png.write_bytes(base64.b64decode(images[0]["data"], validate=True))
+                    pixels = pixel_counts(png)
+                    assert pixels["b_pixels"] > 0 and pixels["a_pixels"] == 0, pixels
+                    return {
+                        "observation_id": outline["observation_id"],
+                        "panel_order": [p["name"] for p in panels],
+                        "target": target,
+                        "pixels": pixels,
+                        "node_id": target["node_id"],
+                    }
+
+                first = select_and_capture("before")
+                summary["phases"].append({"phase": "before", **first})
+                process.stdin.write("swap\n")
+                process.stdin.flush()
+                after = json.loads(process.stdout.readline())
+                assert after["phase"] == "after" and after["left_to_right"] == ["乙面板", "甲面板"], after
+                summary["fixture_after"] = after
+                time.sleep(0.6)
+                second = select_and_capture("after")
+                summary["phases"].append({"phase": "after", **second})
+                assert first["observation_id"] != second["observation_id"]
+                assert first["panel_order"] != second["panel_order"]
+
+            # CLI after the swap: the same selector still reaches the stock panel.
+            code, payload = run_cli("reorder-cli-after", [
+                "find", resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel"])
+            assert code == 0 and payload["found"] is True, payload
+            png = out / "reorder-cli-after.png"
+            code, payload = run_cli("reorder-cli-after-capture", [
+                "capture", resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel", "--out", png])
+            assert code == 0 and png.is_file(), payload
+            summary["cli_after"] = pixel_counts(png)
+            assert summary["cli_after"]["b_pixels"] > 0
+            assert summary["cli_after"]["a_pixels"] == 0
+            save("phase-reorder-summary.json", summary)
+            return summary
+        finally:
+            stop = process
+            if stop.stdin:
+                stop.stdin.close()
+            try:
+                stop.wait(0.5)
+            except subprocess.TimeoutExpired:
+                stop.terminate()
+                try:
+                    stop.wait(2)
+                except subprocess.TimeoutExpired:
+                    stop.kill()
+                    stop.wait()
+    finally:
+        wm_context.__exit__(None, None, None)
+
+
+# -------------------------------------------------------------------- outer
+def build_fixtures(work):
+    flags = shlex.split(subprocess.check_output(
+        ["pkg-config", "--cflags", "--libs", "Qt5Widgets"], text=True))
+    built = {}
+    for name, source in [
+        ("two-details", HERE / "qt_two_details_fixture.cpp"),
+        ("within-cases", HERE / "qt_within_cases_fixture.cpp"),
+        ("order", HERE / "qt_order_fixture.cpp"),
+    ]:
+        target = work / name
+        subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
+                        "-no-pie", str(source), "-o", str(target), *flags], check=True)
+        built[name] = target
+    return built
+
+
+def build_helpers(work):
+    helpers = work / "helpers"
+    env = {**os.environ, "AI_AUTO_DESKTOP_LINUX_ATSPI_BUILD_DIR": str(helpers)}
+    for script in ("build_x11_capture_helper.sh", "build_x11_xtest_helper.sh"):
+        subprocess.run(["sh", f"plugins/linux_atspi/{script}"], cwd=REPO, env=env, check=True)
+    return helpers / "x11_capture_helper", helpers / "x11_xtest_helper"
+
+
+def outer():
+    assert AAD.is_file(), AAD
+    OUT.mkdir(parents=True, exist_ok=True)
+    # Keep the compiled fixtures under the artifact dir so the KWin read-only
+    # script can reuse the same within-cases binary.
+    fixture_dir = OUT / "fixtures"
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+    fixtures = build_fixtures(fixture_dir)
+    with tempfile.TemporaryDirectory(prefix="aad-t7-") as temp:
+        work = Path(temp)
+        capture_helper, xtest_helper = build_helpers(work)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("AAD_", "DBUS_", "QT_"))
+               and key not in {"NO_AT_BRIDGE", "AT_SPI_BUS_ADDRESS", "WAYLAND_DISPLAY",
+                               "DISPLAY", "XAUTHORITY", "SESSION_MANAGER"}}
+        env.update({
+            "XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "KDE",
+            "XDG_RUNTIME_DIR": str(work / "runtime"), "XDG_CONFIG_HOME": str(work / "config"),
+            "XDG_CACHE_HOME": str(work / "cache"), "XDG_DATA_HOME": str(work / "data"),
+            "QT_ACCESSIBILITY": "1", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
+            "QT_QPA_PLATFORM": "xcb", "GDK_BACKEND": "x11",
+            "AAD_LINUX_CAPTURE_HELPER": str(capture_helper),
+            "AAD_LINUX_XTEST_HELPER": str(xtest_helper),
+        })
+        for directory in ("runtime", "config", "cache", "data"):
+            (work / directory).mkdir(mode=0o700)
+        plan = [
+            ("original", fixtures["two-details"]),
+            ("cases", fixtures["within-cases"]),
+            ("reorder", fixtures["order"]),
+        ]
+        results = {}
+        for phase, fixture in plan:
+            display = 150 + len(results)
+            command = [
+                "dbus-run-session", "--", "xvfb-run", "-a", "-n", str(display),
+                "-s", "-screen 0 1024x768x24 -nolisten tcp",
+                "/usr/bin/python3", str(Path(__file__).resolve()), "--inside", phase,
+                "--fixture", str(fixture), "--out", str(OUT),
+            ]
+            save(f"launch-{phase}.json", command)
+            subprocess.run(command, env=env, check=True)
+            results[phase] = "ok"
+        save("phases.json", results)
+
+
+def inside(phase, fixture):
+    global OUT
+    OUT = Path(os.environ["T7_OUT"]).resolve() if "T7_OUT" in os.environ else OUT
+    if phase == "original":
+        phase_original(OUT, Path(fixture))
+    elif phase == "cases":
+        phase_cases(OUT, Path(fixture))
+    elif phase == "reorder":
+        phase_reorder(OUT, Path(fixture))
+    else:
+        raise SystemExit(f"unknown phase {phase}")
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "--inside":
+        phase = args[1]
+        fixture = args[args.index("--fixture") + 1]
+        out = args[args.index("--out") + 1]
+        os.environ["T7_OUT"] = out
+        inside(phase, fixture)
+        return
+    outer()
+
+
+if __name__ == "__main__":
+    main()
