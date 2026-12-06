@@ -2305,8 +2305,9 @@ impl Recorder {
         frame: &str,
         lo_ms: f64,
         hi_ms: f64,
-    ) -> Option<Vec<Option<String>>> {
+    ) -> Option<attribution::MessageEvidence> {
         let mut sources: Vec<Option<String>> = Vec::new();
+        let mut at_ms = f64::NEG_INFINITY;
         for message in &self.message_receipts {
             if message["page_id"].as_str() != Some(page) {
                 continue;
@@ -2341,8 +2342,11 @@ impl Recorder {
             if !sources.contains(&source) {
                 sources.push(source);
             }
+            // The latest receipt is the one that could have just triggered the
+            // request; the decision compares it with the newest action.
+            at_ms = at_ms.max(mhi);
         }
-        (!sources.is_empty()).then_some(sources)
+        (!sources.is_empty()).then_some(attribution::MessageEvidence { sources, at_ms })
     }
 
     /// Decide which intent, if any, a request belongs to. The request is only
@@ -2422,9 +2426,7 @@ impl Recorder {
             gesture: record["has_user_gesture"] == true,
             background,
             timer: record["stack_source"] == "timer",
-            message: self
-                .nearby_message(&page, &frame, lo_ms, hi_ms)
-                .map(|sources| attribution::MessageEvidence { sources }),
+            message: self.nearby_message(&page, &frame, lo_ms, hi_ms),
             clock: request_clock(record),
             evidence,
         };
