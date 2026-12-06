@@ -160,7 +160,7 @@ test('an iframe postMessage that makes the main document fetch is attributed to 
   }
 });
 
-test('an OOPIF postMessage that makes the main document fetch is attributed to the iframe click', async () => {
+test('an OOPIF postMessage with no verifiable sender stays ambiguous', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
   await chmod(join(root,'leases'),0o700);
@@ -221,9 +221,11 @@ test('an OOPIF postMessage that makes the main document fetch is attributed to t
     const network=await jsonl(join(out,'evidence','network.jsonl'));
     const request=network.find(r=>r.request?.url?.endsWith('/api/from-oopif'));
     assert.ok(request,'the main-document request must be recorded');
-    assert.equal(request.attribution?.state,'assigned',JSON.stringify(request.attribution));
-    assert.equal(request.attribution?.step_id,iframeStep.id,JSON.stringify(request.attribution));
-    assert.ok(request.attribution?.reasons?.includes('message_receipt'),JSON.stringify(request.attribution));
+    // A cross-origin sender exposes no document identity, so the unique
+    // iframe candidate is not proof that this action sent the message.
+    assert.equal(request.attribution?.state,'ambiguous',JSON.stringify(request.attribution));
+    assert.equal(request.attribution?.step_id,null,JSON.stringify(request.attribution));
+    assert.ok(request.attribution?.reasons?.includes('message_source_unverified'),JSON.stringify(request.attribution));
     const messages=await jsonl(join(out,'evidence','messages.jsonl'));
     // The sender is still recognizable as a child window by WindowProxy
     // identity; its document identity is unreadable across origins.
@@ -232,6 +234,140 @@ test('an OOPIF postMessage that makes the main document fetch is attributed to t
     if(recorder) await recorder;
     await f.close();
     await new Promise(r=>frameServer.close(r));
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('a message from another iframe does not land on the clicked iframe', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Iframe A is clicked but does nothing. Iframe B independently answers a
+  // ping from the parent; its message makes the main document fetch. The
+  // request must not be handed to the only clicked candidate (A).
+  const a=`<!doctype html><meta charset="UTF-8"><button id="ifrA" type="button">A按钮</button>
+<script>document.getElementById('ifrA').addEventListener('click',()=>{});</script>`;
+  const b=`<!doctype html><meta charset="UTF-8">
+<script>window.addEventListener('message',e=>{if(e.data==='ping')parent.postMessage({go:true},'*');});</script>`;
+  const main=`<!doctype html><meta charset="UTF-8"><title>他人消息归属</title>
+<p id="status">idle</p>
+<iframe id="a" src="/a" width="300" height="160"></iframe>
+<iframe id="b" src="/b" width="300" height="160"></iframe>
+<script>
+  window.askB=()=>document.getElementById('b').contentWindow.postMessage('ping','*');
+  window.addEventListener('message',()=>{
+    fetch('/api/from-b',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='fetched';});
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-b'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/a'?a:req.url==='/b'?b:main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'other-iframe-message');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const frame=document.getElementById('a');const fr=frame.getBoundingClientRect();const b=frame.contentDocument.getElementById('ifrA').getBoundingClientRect();return {x:fr.left+b.left+b.width/2,y:fr.top+b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await f.cdp.eval('askB()');
+    await until('message request',()=>requests.some(r=>r.url==='/api/from-b'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    assert.ok(actions.some(s=>s.action?.label==='A按钮'||s.action?.name==='A按钮'),JSON.stringify(actions.map(s=>s.action)));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const request=network.find(r=>r.request?.url?.endsWith('/api/from-b'));
+    assert.ok(request,'the main-document request must be recorded');
+    assert.equal(request.attribution?.state,'ambiguous',JSON.stringify(request.attribution));
+    assert.equal(request.attribution?.step_id,null,JSON.stringify(request.attribution));
+    assert.ok(request.attribution?.reasons?.includes('message_sender_not_an_action'),JSON.stringify(request.attribution));
+    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
+    assert.ok(messages.some(m=>m.source_status==='child_window'&&m.source_document_id),JSON.stringify(messages));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('a recent main-document click does not take a request explained by an iframe message', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // A main-document click is recent and the request runs in the main document,
+  // but the message that triggered it came from iframe B. The time-only
+  // same-frame shortcut must not claim the request for the main click.
+  const b=`<!doctype html><meta charset="UTF-8">
+<script>window.addEventListener('message',e=>{if(e.data==='ping')parent.postMessage({go:true},'*');});</script>`;
+  const main=`<!doctype html><meta charset="UTF-8"><title>主文档点击与消息</title>
+<button id="main" type="button">主按钮</button><p id="status">idle</p>
+<iframe id="b" src="/b" width="300" height="160"></iframe>
+<script>
+  window.askB=()=>document.getElementById('b').contentWindow.postMessage('ping','*');
+  document.getElementById('main').addEventListener('click',()=>{});
+  window.addEventListener('message',()=>{
+    fetch('/api/from-b2',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='fetched';});
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-b2'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/b'?b:main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'main-click-message');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('main').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await f.cdp.eval('askB()');
+    await until('message request',()=>requests.some(r=>r.url==='/api/from-b2'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    assert.ok(actions.some(s=>s.action?.label==='主按钮'||s.action?.name==='主按钮'),JSON.stringify(actions.map(s=>s.action)));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const request=network.find(r=>r.request?.url?.endsWith('/api/from-b2'));
+    assert.ok(request,'the main-document request must be recorded');
+    assert.equal(request.attribution?.state,'ambiguous',JSON.stringify(request.attribution));
+    assert.equal(request.attribution?.step_id,null,JSON.stringify(request.attribution));
+    assert.ok(request.attribution?.reasons?.includes('message_sender_not_an_action'),JSON.stringify(request.attribution));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });

@@ -36,9 +36,17 @@ pub struct Facts<'a> {
     /// The callback's scheduling site does not name which action started the
     /// timer, so a timer is not, by itself, evidence of an action instance.
     pub timer: bool,
-    /// A cross-frame message receipt arrived just before this request.
-    pub message: bool,
+    /// Cross-frame message receipts that arrived just before this request.
+    pub message: Option<MessageEvidence>,
     pub evidence: Vec<String>,
+}
+
+/// The sending side of the cross-window message receipts that could explain a
+/// request. `sources` holds the distinct same-origin sender document ids; a
+/// `None` element means the sender was cross-origin, so its identity could not
+/// be verified.
+pub struct MessageEvidence {
+    pub sources: Vec<Option<String>>,
 }
 
 /// How well an intent's own clock is mapped onto the recorder timeline. An
@@ -73,6 +81,10 @@ pub struct Candidate {
     pub intent_ref: String,
     pub step_id: Option<u64>,
     pub frame_id: String,
+    /// The document that ran the action, when the recorder knows it. A
+    /// cross-frame message can only be matched to a candidate from the sending
+    /// document.
+    pub document_id: Option<String>,
     pub lo_ms: f64,
     pub hi_ms: f64,
     /// Trust in the interval above. Only `Mapped` may support an assignment;
@@ -108,6 +120,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
                 "intent_ref": c.intent_ref,
                 "step_id": c.step_id,
                 "frame_id": c.frame_id,
+                "document_id": c.document_id,
                 "clock": c.clock.as_str(),
                 "reasons": if c.same_frame(facts) { vec!["same_frame"] } else { vec!["cross_frame"] }
             })
@@ -163,6 +176,62 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             "low",
             vec!["timer_initiator".to_string()],
         );
+    }
+    // A cross-frame message receipt names the window that delivered it. Only a
+    // candidate from that exact document can be the action that sent it. A
+    // receipt whose sender is cross-origin has no verifiable identity, so it
+    // must stay ambiguous instead of being handed to the nearest action.
+    if let Some(message) = facts.message.as_ref() {
+        let sender = match message.sources.as_slice() {
+            [Some(document)] => Some(document.as_str()),
+            _ => None,
+        };
+        let Some(sender) = sender else {
+            return build(
+                "ambiguous",
+                None,
+                "low",
+                vec!["message_source_unverified".to_string()],
+            );
+        };
+        let by_sender: Vec<&&Candidate> = matched
+            .iter()
+            .filter(|candidate| candidate.document_id.as_deref() == Some(sender))
+            .collect();
+        return match by_sender.as_slice() {
+            [only] => match only.step_id {
+                Some(step) if only.clock.is_mapped() => {
+                    let mut reasons = vec![
+                        "cross_frame".to_string(),
+                        "message_receipt".to_string(),
+                        "unique_intent".to_string(),
+                    ];
+                    if facts.gesture {
+                        reasons.push("user_gesture".to_string());
+                    }
+                    build("assigned", Some(step), "medium", reasons)
+                }
+                Some(_) => build("unassigned", None, "low", vec![clock_reason(only.clock)]),
+                None => build(
+                    "unassigned",
+                    None,
+                    "low",
+                    vec!["intent_not_completed".to_string()],
+                ),
+            },
+            [] => build(
+                "ambiguous",
+                None,
+                "low",
+                vec!["message_sender_not_an_action".to_string()],
+            ),
+            _ => build(
+                "ambiguous",
+                None,
+                "low",
+                vec!["message_multiple_actions".to_string()],
+            ),
+        };
     }
     // The recorder traced the top script frame to a different document than
     // the request frame. That is direct evidence of which action ran the code,
@@ -250,29 +319,6 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             vec!["time_only_no_stack".to_string()],
         );
     }
-    // Cross-frame needs a verifiable message receipt and a unique intent.
-    if facts.message && matched.len() == 1 {
-        if let Some(step) = matched[0].step_id {
-            if matched[0].clock.is_mapped() {
-                return build(
-                    "assigned",
-                    Some(step),
-                    "medium",
-                    vec![
-                        "cross_frame".to_string(),
-                        "message_receipt".to_string(),
-                        "unique_intent".to_string(),
-                    ],
-                );
-            }
-            return build(
-                "unassigned",
-                None,
-                "low",
-                vec![clock_reason(matched[0].clock)],
-            );
-        }
-    }
     build(
         "ambiguous",
         None,
@@ -319,7 +365,7 @@ mod tests {
             gesture: true,
             background: false,
             timer: false,
-            message: false,
+            message: None,
             evidence: vec!["stack-1".into()],
         }
     }
@@ -328,9 +374,23 @@ mod tests {
             intent_ref: intent.into(),
             step_id: step,
             frame_id: frame.into(),
+            document_id: None,
             lo_ms: lo,
             hi_ms: hi,
             clock: ClockTrust::Mapped,
+        }
+    }
+    fn candidate_in_document(
+        intent: &str,
+        frame: &str,
+        document: &str,
+        lo: f64,
+        hi: f64,
+        step: Option<u64>,
+    ) -> Candidate {
+        Candidate {
+            document_id: Some(document.into()),
+            ..candidate(intent, frame, lo, hi, step)
         }
     }
     fn candidate_with_clock(
@@ -392,14 +452,95 @@ mod tests {
     #[test]
     fn cross_frame_needs_a_message_receipt() {
         let f = facts("main", 1_000.0, 1_010.0);
-        let c = [candidate("intent-1", "iframe", 900.0, 950.0, Some(2))];
+        let c = [candidate_in_document(
+            "intent-1",
+            "iframe",
+            "doc-a",
+            900.0,
+            950.0,
+            Some(2),
+        )];
         let a = decide(&f, &c);
         assert_eq!(a["state"], "ambiguous");
         let mut f = facts("main", 1_000.0, 1_010.0);
-        f.message = true;
+        f.message = Some(MessageEvidence {
+            sources: vec![Some("doc-a".into())],
+        });
         let a = decide(&f, &c);
         assert_eq!(a["state"], "assigned");
         assert_eq!(a["step_id"], 2);
+    }
+
+    #[test]
+    fn a_message_from_an_unverifiable_sender_stays_ambiguous() {
+        // Cross-origin senders cannot expose their document id, so a unique
+        // cross-frame candidate is still not proof that this action sent it.
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message = Some(MessageEvidence {
+            sources: vec![None],
+        });
+        let c = [candidate_in_document(
+            "intent-a",
+            "iframe-a",
+            "doc-a",
+            900.0,
+            950.0,
+            Some(2),
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        assert_eq!(a["step_id"], Value::Null);
+        assert!(a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("message_source_unverified")));
+    }
+
+    #[test]
+    fn a_message_from_another_frame_does_not_land_on_the_unique_candidate() {
+        // A is clicked, but the message that triggered the main-document fetch
+        // came from B. A shared time window must not hand the request to A.
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message = Some(MessageEvidence {
+            sources: vec![Some("doc-b".into())],
+        });
+        let c = [candidate_in_document(
+            "intent-a",
+            "iframe-a",
+            "doc-a",
+            900.0,
+            950.0,
+            Some(2),
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        assert_eq!(a["step_id"], Value::Null);
+        assert!(a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("message_sender_not_an_action")));
+    }
+
+    #[test]
+    fn a_message_does_not_let_the_same_frame_shortcut_steal_the_request() {
+        // The request is in the main document and a main-document click is
+        // recent, but the message that explains it came from an iframe. The
+        // time-only same-frame shortcut must not win over the sender evidence.
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message = Some(MessageEvidence {
+            sources: vec![Some("doc-b".into())],
+        });
+        let c = [candidate_in_document(
+            "intent-main",
+            "main",
+            "doc-main",
+            900.0,
+            950.0,
+            Some(2),
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        assert_eq!(a["step_id"], Value::Null);
     }
 
     #[test]

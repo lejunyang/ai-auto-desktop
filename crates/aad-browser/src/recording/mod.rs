@@ -285,6 +285,7 @@ fn candidate_json(candidates: &[attribution::Candidate]) -> (Vec<Value>, usize) 
                 "intent_ref":candidate.intent_ref,
                 "step_id":candidate.step_id,
                 "frame_id":candidate.frame_id,
+                "document_id":candidate.document_id,
                 "clock":candidate.clock.as_str()
             })
         })
@@ -1957,6 +1958,7 @@ impl Recorder {
                     intent_ref: intent["ref"].as_str().unwrap_or("").to_string(),
                     step_id: intent["step_id"].as_u64(),
                     frame_id: intent["frame_id"].as_str().unwrap_or("").to_string(),
+                    document_id: intent["document_id"].as_str().map(str::to_string),
                     lo_ms,
                     hi_ms,
                     clock,
@@ -1965,21 +1967,30 @@ impl Recorder {
             .collect()
     }
 
-    /// Whether a cross-window message receipt arrived in this request's frame
-    /// just before the request. `message` dispatches to Window, so the receipt
-    /// is recorded in the receiving frame; a request can only be explained by a
-    /// message delivered to the frame that made it. A self-message or an
-    /// unattributable source is not cross-frame evidence. Only the interval
+    /// The cross-window message receipts delivered to this frame just before
+    /// the request, as the distinct sender document ids. `message` dispatches
+    /// to Window, so the receipt is recorded in the receiving frame; a request
+    /// can only be explained by a message delivered to the frame that made it.
+    /// A self-message or an unattributable source is not cross-frame evidence.
+    /// A cross-origin sender exposes no document id; `None` records that the
+    /// sender exists but its identity cannot be verified. Only the interval
     /// captured at receipt is used; a later live mapping is not allowed to
     /// create new evidence.
-    fn nearby_message(&self, page: &str, frame: &str, lo_ms: f64, hi_ms: f64) -> bool {
-        self.message_receipts.iter().any(|message| {
+    fn nearby_message(
+        &self,
+        page: &str,
+        frame: &str,
+        lo_ms: f64,
+        hi_ms: f64,
+    ) -> Option<Vec<Option<String>>> {
+        let mut sources: Vec<Option<String>> = Vec::new();
+        for message in &self.message_receipts {
             if message["page_id"].as_str() != Some(page) {
-                return false;
+                continue;
             }
             // The receipt must belong to the frame that made the request.
             if message["frame_id"].as_str() != Some(frame) {
-                return false;
+                continue;
             }
             // The sender must be a different window: same-window posts and
             // missing sources are not cross-frame support.
@@ -1987,20 +1998,28 @@ impl Recorder {
                 message["source_status"].as_str(),
                 Some("child_window" | "parent_window" | "other_window" | "cross_origin")
             ) {
-                return false;
+                continue;
             }
             let (Some(mlo), Some(mhi)) = (
                 message["mapped_lo_ms"].as_f64(),
                 message["mapped_hi_ms"].as_f64(),
             ) else {
-                return false;
+                continue;
             };
-            mhi >= lo_ms - attribution::ASYNC_WINDOW_MS
+            if !(mhi >= lo_ms - attribution::ASYNC_WINDOW_MS
                 // The page handler and this passive listener run in the same
                 // dispatch, so the receipt can be stamped a hair after the
                 // request started. Allow the clock precision floor, not more.
-                && mlo <= hi_ms + clock::PRECISION_FLOOR_MS
-        })
+                && mlo <= hi_ms + clock::PRECISION_FLOOR_MS)
+            {
+                continue;
+            }
+            let source = message["source_document_id"].as_str().map(str::to_string);
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        (!sources.is_empty()).then_some(sources)
     }
 
     /// Decide which intent, if any, a request belongs to. The request is only
@@ -2084,7 +2103,9 @@ impl Recorder {
             gesture: record["has_user_gesture"] == true,
             background,
             timer: record["stack_source"] == "timer",
-            message: self.nearby_message(&page, &frame, lo_ms, hi_ms),
+            message: self
+                .nearby_message(&page, &frame, lo_ms, hi_ms)
+                .map(|sources| attribution::MessageEvidence { sources }),
             evidence,
         };
         let decided = match record.get("redirect_root").filter(|root| !root.is_null()) {
