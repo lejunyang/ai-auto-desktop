@@ -418,6 +418,21 @@ def elapsed_ms(first, second):
     return (second - first) % (2**32)
 
 
+def after_anchor(time, anchor):
+    """True when a server timestamp is strictly after ``anchor`` (wrap-aware)."""
+    return ((time - anchor + 2**31) % (2**32)) - 2**31 > 0
+
+
+def reply_time(recorder):
+    """Sample the X server clock right after a reply.
+
+    The helper forces the server to process its input before it answers, so
+    every event it dispatched has an earlier server time. Anything later than
+    this anchor was sent after the action had already returned.
+    """
+    return int(run(str(recorder), "--time"))
+
+
 def phases(trace):
     """Split the trace at the real press and release instead of by mask alone."""
     downs = [(index, event) for index, event in enumerate(trace)
@@ -492,8 +507,11 @@ def assert_success_events(trace, source, destination, receipt, progress):
     assert progress["released"] and progress["cleanup_motion"] is False, progress
 
 
-def assert_interrupted_events(trace, destination, expect_down, progress):
+def assert_interrupted_events(trace, destination, expect_down, progress, reply_anchor=None):
     """A refused drag must release where it stopped and then stay silent."""
+    if reply_anchor is not None:
+        late = [event for event in trace if after_anchor(event[5], reply_anchor)]
+        assert not late, ("input after the reply", late)
     downs, ups = phases(trace)
     assert len(downs) == (1 if expect_down else 0), trace
     if not expect_down:
@@ -528,10 +546,11 @@ def verify_success(fixture, trace, source, destination, receipt=None, progress=N
     return state
 
 
-def verify_interrupted(fixture, response, trace, destination, expect_down):
+def verify_interrupted(fixture, response, trace, destination, expect_down, reply_anchor=None):
     assert response["effect"] in ("unknown", "not_applied") and response.get("error"), response
     details = (response.get("error") or {}).get("details") or {}
-    assert_interrupted_events(trace, destination, expect_down, details.get("input_progress"))
+    assert_interrupted_events(trace, destination, expect_down,
+                              details.get("input_progress"), reply_anchor)
     time.sleep(0.2)
     state = fixture.read()
     assert state["drops"] == 0 and state["placements"] == 0 and state["source"] == 1, state
@@ -822,6 +841,28 @@ def probe():
                                                "cleanup_motion": False}),
             "a drag that never released the button")
 
+    # Cancel before the press: input dispatched before the reply is expected,
+    # but anything after the reply boundary must fail (#2974).
+    anchor = 1000
+    early = [(6, 10, 10, 0, 0, 900), (6, 20, 10, 0, 0, 950)]
+    assert_interrupted_events(early, destination, False, None, anchor)
+    rejects(lambda: assert_interrupted_events(early + [(6, 30, 10, 0, 0, 1100)],
+                                              destination, False, None, anchor),
+            "motion after the reply")
+    rejects(lambda: assert_interrupted_events(early + [(4, 30, 10, 1, 0, 1100)],
+                                              destination, False, None, anchor),
+            "a press after the reply")
+    rejects(lambda: assert_interrupted_events(early + [(5, 30, 10, 1, 0, 1100)],
+                                              destination, False, None, anchor),
+            "a release after the reply")
+    # The server clock wraps at 2**32 ms; the comparison must follow it.
+    wrap_anchor = 2**32 - 5
+    assert_interrupted_events([(6, 10, 10, 0, 0, wrap_anchor - 5)], destination,
+                              False, None, wrap_anchor)
+    rejects(lambda: assert_interrupted_events([(6, 10, 10, 0, 0, 10)], destination,
+                                              False, None, wrap_anchor),
+            "a post-wrap motion after the reply")
+
     straight = [(4, 100, 100, 1, 0, 10), (6, 200, 100, 0, BUTTON1_MASK, 20),
                 (6, 300, 100, 0, BUTTON1_MASK, 25), (5, 300, 100, 1, BUTTON1_MASK, 30)]
     assert_old_path_events(straight, source, destination, moves=2)
@@ -967,12 +1008,15 @@ def main():
                     assert control.call("cancel", f"cancel-{phase}",
                                         request_id=ticket)["cancellation_requested"]
                     response = control.read(ticket, f"cancel-{phase}")
+                    # Boundary between dispatched input and anything sent once
+                    # the action had returned; sampled before more events land.
+                    anchor = reply_time(recorder)
                     observer.settle(quiet=0.3)
                     trace = observer.finish()
                 samples.write(json.dumps({"name": f"cancel-{phase}", "reply": response,
-                                          "trace": trace}) + "\n")
+                                          "trace": trace, "reply_anchor": anchor}) + "\n")
                 verify_interrupted(fixture, response, trace, center(slot),
-                                   expect_down=(phase == "after-press"))
+                                   expect_down=(phase == "after-press"), reply_anchor=anchor)
 
         check("cancel-before-press", lambda: cancel("before-press"))
         check("cancel-after-press", lambda: cancel("after-press"))
