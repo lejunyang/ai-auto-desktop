@@ -6,8 +6,10 @@
 本轮补验基线为 `feat/x11-timed-drag@6391da7`。协议与回执字段见
 [control 会话文档](../control-sessions.md#x11-输入时序)。
 
-本轮只补真实 GUI 验收；拟人拖放代码未改。默认直线拖放与 `input_timing` 省略时的旧路径不变。
-本轮接续 `feat/x11-timed-drag@6391da7`，同步 main 后基于合并提交 `9b809c8` 及其后的验收脚本提交。
+本轮补真实 GUI 验收，并修正一处只影响显式 `path` 曲线的判定：拖拽反馈图标已由当前拖拽
+窗口跟踪证明时，不再用持按路径的顶层命中覆盖它（`fd7b895`）。默认直线拖放与 `input_timing`
+省略时的旧路径不变，真实遮挡仍拒绝。本轮接续 `feat/x11-timed-drag@6391da7`，同步 main 后
+基于合并提交 `9b809c8` 及其后的验收脚本提交。
 
 ## 夹具保持原样
 
@@ -82,17 +84,41 @@ curve 5/5（12 段走完、恰好一次放置），distinct 仍以 `CONTROL_INVA
 次序错乱、异地释放、释放后移动和二次按下）。`verify-x11-timed-drag.ps1 -BuildOnly` 编译 C++
 测试并通过探针，`verify-x11-helper-protocol.ps1` 无显示通过，helper 构建通过。
 
-真实 GUI 矩阵等待拟人打字 GUI 实测（运行 `r0mxbe0u3698057ab69e`）清理并交回独占桌面后执行，
-本轮不启动 GUI。**下列结果尚未采集，不能当作已通过：**
+真实 GUI 矩阵已在拟人打字交回独占桌面后串行执行，持有 `/tmp/aad-study-gui.lock`，
+在独立 Xvfb `:118`、私有 D-Bus、xfwm4 和 GTK 3.24.38 上跑完，未触碰 `DISPLAY=:10`。
 
-| 待验证项 | 期望 |
+`verify-x11-timed-drag-gui.ps1 -SampleCount 5` 结果 **34 项检查全部通过、0 失败**
+（`feat/x11-timed-drag@a0b1698`，helper `timed-drag-v1`）：
+
+| 验证项 | 实测结果 |
 | --- | --- |
-| 默认直线 ×5、默认图标显式曲线 ×5 | 5/5 与 5/5 各一次放置，曲线 12 段走完 |
-| 拟人 `speed` 1/2、种子 42 各 ×5 | 10/10 一次放置，计划与持按点序列逐项复现，速度 2 的实际时长更短 |
-| 普通浮层、跨进程遮挡、第二个可输入 DND 窗口 | 均停发、原地释放、零放置，随后恢复成功 |
-| 按下前后取消、按键已按住 | 零放置，释放与清理正确，随后正常拖放成功 |
+| 默认直线 ×5 | 5/5 一次放置，12 段移动，每次一次按下一次释放 |
+| 默认图标显式曲线 ×5 | 5/5 一次放置，11 点 path 的 12 段全部走完；X 服务器时间戳显示移动按 3/46/61/71/82… ms 展开，总跨度约 0.9–1.2 s |
+| `speed` 1/2、种子 42 各 ×5 | 10/10 一次放置，同种子计划与持按点序列逐项复现；实测 speed 1 约 726 ms、speed 2 约 408 ms，事件更少、时长更短 |
+| 普通浮层、跨进程遮挡、第二个可输入 DND 窗口 | 停发、原地释放、零放置，随后恢复拖放成功 |
+| 按下前后取消、按键已按住 | 零放置，回包后零新增输入，随后正常拖放成功 |
 | CLI / control / MCP / 原生工作流 / 移位回放 | 各入口一次放置，回执字段一致 |
-| 原包 full / diagnostic 改前改后 | default 5/5、curve 改前 0/5 改后 5/5、distinct 拒绝 |
+| distinct 异端点 | `CONTROL.INVALID_REQUEST`，零输入 |
+
+原 `drag-evidence.zip` 在工作区外用固定源码目录各跑一份 `run.ps1 -Build`（含 `full`）与
+`run.ps1 diagnostic`，默认图标热点保持原样：
+
+| 组 | 改前 `1733e58c` | 改后 `a0b1698` |
+| --- | --- | --- |
+| default | 5/5，196–198 ms | 5/5，208–211 ms |
+| curve（默认图标） | **0/5**：第三段 `target_point_mismatch` 提前释放，行仍在源列表 (45,169) | **5/5**：12 段走完、一次放置，行移到目标槽 (493,169)，1079–1227 ms |
+| curve_offset（辅助对照） | 5/5 | 5/5 |
+| distinct | `CONTROL.INVALID_REQUEST`，0 按钮 | 同左 |
+| diagnostic curve / curve_offset | 0/1、1/1 | 1/1、1/1 |
+
+改后 curve 的 AT-SPI 回读为 `row_after.bounds.x=493`、`slot_after` 存在；改前 curve 为
+`row_after.bounds.x=45`、`slot_after=null`、`placements=0`。所有 GUI 进程已结束，
+`/tmp/aad-study-gui.lock` 无持有者。
+
+原证据包 `run.ps1` 的 `param([switch]$Build)` 与脚本内 `$build` 变量在 PowerShell 7.6 下
+大小写不敏感地冲突（`$build = (mktemp -d …)` 报 “Cannot convert String to SwitchParameter”）。
+运行副本只把该局部变量改名为 `$buildDir`，构建命令、python 调用和判据不变，改前/改后两份
+副本同一处理。
 
 ## 当前限制
 
