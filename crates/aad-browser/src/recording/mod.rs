@@ -339,9 +339,12 @@ fn intent_key(page: &str, session: &str, document: &str, sequence: u64) -> Strin
 /// requires a `callFrames` array; an object without one is a malformed answer,
 /// not a resolved stack.
 fn parent_trace(response: &Value) -> Option<&Value> {
-    response
-        .get("stackTrace")
-        .filter(|trace| trace.is_object() && trace["callFrames"].is_array())
+    response.get("stackTrace").filter(|trace| {
+        trace.is_object()
+            && trace["callFrames"]
+                .as_array()
+                .is_some_and(|frames| frames.iter().all(valid_call_frame))
+    })
 }
 
 /// The `StackTraceId` sent to `Debugger.getStackTrace`. `debuggerId` is
@@ -376,18 +379,31 @@ fn target_session(
     parent_id: &Value,
 ) -> Option<String> {
     let wanted = match parent_id.get("debuggerId") {
-        // An omitted or null id names the debugger that produced the
-        // reference, i.e. the current session.
-        None | Some(Value::Null) => return Some(current_session.to_string()),
+        // Only a field that is truly absent names the debugger that produced
+        // the reference, i.e. the current session. An explicit null is not a
+        // legal StackTraceId and must not be defaulted.
+        None => return Some(current_session.to_string()),
         Some(Value::String(id)) => id,
-        // A present but wrong-typed id is malformed; do not silently treat it
-        // as absent and ask the current session.
+        // Explicit null or any other wrong-typed id is malformed; keep the
+        // unresolved identity instead of asking the current session.
         Some(_) => return None,
     };
     debugger_ids
         .iter()
         .find(|((owner, _), id)| owner == page && id.as_str() == wanted)
         .map(|((_, session), _)| session.clone())
+}
+
+/// A `Runtime.CallFrame` requires `functionName`, `scriptId`, `url`,
+/// `lineNumber` and `columnNumber`. A frame missing any of them is malformed
+/// protocol data, not a resolved caller.
+fn valid_call_frame(frame: &Value) -> bool {
+    frame.is_object()
+        && frame["functionName"].is_string()
+        && frame["scriptId"].is_string()
+        && frame["url"].is_string()
+        && frame["lineNumber"].is_i64()
+        && frame["columnNumber"].is_i64()
 }
 
 /// The bounded result of walking an initiator's async parent chain.
@@ -436,12 +452,17 @@ where
             break;
         }
         // Every segment is a `Runtime.StackTrace`, which requires a
-        // `callFrames` array. A malformed segment is not a resolved caller.
-        if !current["callFrames"].is_array() {
+        // `callFrames` array whose frames satisfy `Runtime.CallFrame`. A
+        // malformed segment is not a resolved caller.
+        let Some(frames) = current["callFrames"].as_array() else {
+            chain.status = "unresolved";
+            break;
+        };
+        if !frames.iter().all(valid_call_frame) {
             chain.status = "unresolved";
             break;
         }
-        chain.frames += current["callFrames"].as_array().map(Vec::len).unwrap_or(0);
+        chain.frames += frames.len();
         if chain.frames > 64 {
             chain.status = "truncated";
             break;
@@ -537,7 +558,7 @@ where
         let Some(target) = target_session(debugger_ids, page, &active_session, parent_id) else {
             queries.push(json!({
                 "page":page,"session":session,"target_session":Value::Null,
-                "stack_trace_id":stack_trace_id,
+                "stack_trace_id":stack_trace_id,"parent_id":parent_id,
                 "status":"unknown_debugger"
             }));
             return Err("unknown_debugger".to_string());
@@ -4677,6 +4698,15 @@ mod integrity_tests {
 mod checkpoint_export_tests {
     use super::*;
 
+    /// A complete `Runtime.CallFrame`; the chain now rejects frames missing any
+    /// of these required fields.
+    fn frame(script: &str) -> Value {
+        json!({
+            "functionName":"handler","scriptId":script,
+            "url":"https://shop.test/app.js","lineNumber":1,"columnNumber":2
+        })
+    }
+
     fn row(id: u64, action: Value) -> Value {
         json!({"id":id,"at_ms":id,"page_id":"page","frame_id":"","kind":"checkpoint",
             "action":action,"changes":[],"screenshots":[],"network":[],"omitted_changes":0})
@@ -4765,7 +4795,7 @@ mod checkpoint_export_tests {
         // continue from the inner trace so its call frames and next parent id
         // are visible.
         let response = json!({"stackTrace": {
-            "callFrames": [{"scriptId": "7", "lineNumber": 3}],
+            "callFrames": [frame("7")],
             "parentId": {"id": "outer", "debuggerId": "dbg"}
         }});
         let trace = parent_trace(&response).expect("inner trace");
@@ -4777,6 +4807,10 @@ mod checkpoint_export_tests {
         // `Runtime.StackTrace` requires `callFrames`; an empty object is malformed.
         assert!(parent_trace(&json!({"stackTrace": {}})).is_none());
         assert!(parent_trace(&json!({"stackTrace": {"callFrames": null}})).is_none());
+        // A frame missing a required `Runtime.CallFrame` field is malformed too.
+        assert!(
+            parent_trace(&json!({"stackTrace": {"callFrames": [{"scriptId": "7"}]}})).is_none()
+        );
     }
 
     #[test]
@@ -4795,7 +4829,7 @@ mod checkpoint_export_tests {
     #[test]
     fn a_parent_id_chain_continues_through_nested_stack_traces() {
         let initiator = json!({"stack": {
-            "callFrames": [{"scriptId": "1"}],
+            "callFrames": [frame("1")],
             "parentId": {"id": "p1", "debuggerId": "dbg"}
         }});
         let mut seen = Vec::new();
@@ -4804,11 +4838,11 @@ mod checkpoint_export_tests {
             seen.push(id.clone());
             Ok(match id.as_str() {
                 "p1" => json!({"stackTrace": {
-                    "callFrames": [{"scriptId": "2"}],
+                    "callFrames": [frame("2")],
                     "parentId": {"id": "p2", "debuggerId": "dbg"}
                 }}),
                 "p2" => json!({"stackTrace": {
-                    "callFrames": [{"scriptId": "3"}],
+                    "callFrames": [frame("3")],
                     "parent": {"description": "setTimeout", "callFrames": []}
                 }}),
                 _ => unreachable!(),
@@ -4912,6 +4946,17 @@ mod checkpoint_export_tests {
             ),
             None
         );
+        // An explicit null is not a legal StackTraceId; only a truly absent
+        // field follows the current session.
+        assert_eq!(
+            target_session(
+                &ids,
+                "page",
+                "session",
+                &json!({"id": "p", "debuggerId": null})
+            ),
+            None
+        );
     }
 
     #[test]
@@ -4929,14 +4974,43 @@ mod checkpoint_export_tests {
     }
 
     #[test]
+    fn a_frame_missing_a_required_field_stays_unresolved() {
+        // `Runtime.CallFrame` requires functionName/scriptId/url/lineNumber/
+        // columnNumber; a frame carrying only scriptId is malformed, whether it
+        // arrives inline or in a queried answer.
+        let initiator = json!({"stack": {
+            "callFrames": [{"scriptId": "1"}],
+            "parentId": {"id": "p1", "debuggerId": "dbg"}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| {
+            Ok(json!({"stackTrace": {
+                "callFrames": [frame("2")]
+            }}))
+        });
+        assert_eq!(chain.status, "unresolved");
+        assert_eq!(chain.frames, 0);
+
+        let initiator = json!({"stack": {
+            "callFrames": [frame("1")],
+            "parentId": {"id": "p1", "debuggerId": "dbg"}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| {
+            Ok(json!({"stackTrace": {"callFrames": [{"scriptId": "2"}]}}))
+        });
+        assert_eq!(chain.status, "unresolved");
+        assert_eq!(chain.frames, 1);
+        assert!(chain.resolved.is_empty());
+    }
+
+    #[test]
     fn an_inline_parent_continues_into_a_parent_id_lookup() {
         // The first parent is inline; the next is a reference that must be
         // queried. Both segments and the frames they carry count.
         let initiator = json!({"stack": {
-            "callFrames": [{"scriptId": "1"}],
+            "callFrames": [frame("1")],
             "parent": {
                 "description": "Promise.then",
-                "callFrames": [{"scriptId": "2"}],
+                "callFrames": [frame("2")],
                 "parentId": {"id": "p1", "debuggerId": "dbg"}
             }
         }});
@@ -4944,7 +5018,7 @@ mod checkpoint_export_tests {
         let chain = resolve_parent_chain(&initiator, true, |parent_id| {
             seen.push(parent_id["id"].as_str().unwrap_or("").to_string());
             Ok(json!({"stackTrace": {
-                "callFrames": [{"scriptId": "3"}, {"scriptId": "4"}],
+                "callFrames": [frame("3"), frame("4")],
                 "parent": {"description": "setTimeout", "callFrames": []}
             }}))
         });
@@ -5053,14 +5127,43 @@ mod checkpoint_export_tests {
     }
 
     #[test]
+    fn an_explicit_null_or_wrong_typed_debugger_id_keeps_its_identity() {
+        // Only a truly absent `debuggerId` follows the current session. An
+        // explicit null or a wrong type stays unresolved and is never sent.
+        for identity in [json!(null), json!(7)] {
+            let initiator = json!({"stack": {
+                "callFrames": [frame("1")],
+                "parentId": {"id": "p1", "debuggerId": identity.clone()}
+            }});
+            let (chain, rows) = resolve_async_chain(
+                &initiator,
+                true,
+                &HashMap::new(),
+                "page",
+                "session-a",
+                |_, _| unreachable!("a malformed id must not be queried"),
+            );
+            assert_eq!(chain.status, "unresolved");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["status"], "unknown_debugger");
+            assert_eq!(rows[0]["target_session"], Value::Null);
+            // The original identity is kept so an offline reader can see why.
+            assert_eq!(rows[0]["parent_id"]["id"], "p1");
+            assert_eq!(rows[0]["parent_id"]["debuggerId"], identity);
+            assert_eq!(chain.unresolved[0]["debuggerId"], identity);
+        }
+    }
+
+    #[test]
     fn an_async_chain_query_is_persisted_and_can_be_read_back() {
         // Drive the actual capture helper with a protocol fixture: the first
         // parent omits `debuggerId` (ask the producing session), the answer
-        // hands back an explicit id owned by another session, then the chain
-        // ends inline. Every query row keeps its target, the exact
+        // hands back an explicit id owned by another session, the next parent
+        // omits the id again and must stay on that parent's session, then the
+        // chain ends inline. Every query row keeps its target, the exact
         // `StackTraceId` sent and the raw answer.
         let initiator = json!({"stack": {
-            "callFrames": [{"scriptId": "1"}],
+            "callFrames": [frame("1")],
             "parentId": {"id": "p1"}
         }});
         let mut debugger_ids = HashMap::new();
@@ -5083,11 +5186,15 @@ mod checkpoint_export_tests {
                 fetched.push((target.to_string(), stack_trace_id.clone()));
                 match stack_trace_id["id"].as_str() {
                     Some("p1") => Ok(json!({"stackTrace": {
-                        "callFrames": [{"scriptId": "2"}],
+                        "callFrames": [frame("2")],
                         "parentId": {"id": "p2", "debuggerId": "dbg-b"}
                     }})),
                     Some("p2") => Ok(json!({"stackTrace": {
-                        "callFrames": [{"scriptId": "3"}],
+                        "callFrames": [frame("3")],
+                        "parentId": {"id": "p3"}
+                    }})),
+                    Some("p3") => Ok(json!({"stackTrace": {
+                        "callFrames": [frame("4")],
                         "parent": {"description": "setTimeout", "callFrames": []}
                     }})),
                     _ => unreachable!(),
@@ -5095,14 +5202,17 @@ mod checkpoint_export_tests {
             },
         );
         assert_eq!(chain.status, "complete");
-        assert_eq!(chain.resolved.len(), 2);
+        assert_eq!(chain.resolved.len(), 3);
         assert!(chain.timer);
         // The omitted id asked the current session and never sent
-        // `debuggerId: null`; the explicit id asked the mapped session.
+        // `debuggerId: null`; the explicit id asked the mapped session; the
+        // next omitted id stayed on the session that produced that parent.
         assert_eq!(fetched[0].0, "session-a");
         assert!(fetched[0].1.get("debuggerId").is_none());
         assert_eq!(fetched[1].0, "session-b");
         assert_eq!(fetched[1].1["debuggerId"], "dbg-b");
+        assert_eq!(fetched[2].0, "session-b");
+        assert!(fetched[2].1.get("debuggerId").is_none());
 
         // Persist through the recorder's own append path, then read back.
         let out = std::env::temp_dir().join(format!("aad-stack-queries-{}", uuid::Uuid::new_v4()));
@@ -5130,7 +5240,7 @@ mod checkpoint_export_tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         std::fs::remove_dir_all(out).unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["status"], "ok");
         assert_eq!(rows[0]["target_session"], "session-a");
         assert_eq!(rows[0]["stack_trace_id"]["id"], "p1");
@@ -5142,7 +5252,15 @@ mod checkpoint_export_tests {
         assert_eq!(rows[1]["target_session"], "session-b");
         assert_eq!(rows[1]["stack_trace_id"]["debuggerId"], "dbg-b");
         assert_eq!(
-            rows[1]["response"]["stackTrace"]["parent"]["description"],
+            rows[1]["response"]["stackTrace"]["callFrames"][0]["scriptId"],
+            "3"
+        );
+        // The next reference omitted the id and stayed on the parent's session.
+        assert_eq!(rows[2]["target_session"], "session-b");
+        assert_eq!(rows[2]["stack_trace_id"]["id"], "p3");
+        assert!(rows[2]["stack_trace_id"].get("debuggerId").is_none());
+        assert_eq!(
+            rows[2]["response"]["stackTrace"]["parent"]["description"],
             "setTimeout"
         );
     }
