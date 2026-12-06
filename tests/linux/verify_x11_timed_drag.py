@@ -32,6 +32,7 @@ SURFACE = "Trial drag surface"
 ROW = "Trial list row"
 SLOT = "Destination slot"
 TITLE = "AAD GTK drag source"
+CLIENT_SIZE = (680, 400)
 SEED = 42
 BUTTON1_MASK = 1 << 8
 HERE = Path(__file__).resolve().parent
@@ -77,6 +78,11 @@ class Fixture:
     def read(self):
         return self.command("read")
 
+    def report_xid(self):
+        """Ask the fixture for its real Gdk client XID, not a title search."""
+        xid = self.command("xid").get("xid")
+        return str(xid) if xid is not None else None
+
     def move(self, x, y):
         """Ask the fixture to move its own GTK window to a new position.
 
@@ -95,13 +101,6 @@ class DragControl(Control):
 
     def request(self, method, sample=None, timeout=15000, **arguments):
         return super().request(method, sample, timeout=timeout, **arguments)
-
-
-def find_window(pid):
-    result = subprocess.run(["xdotool", "search", "--pid", str(pid), "--name", TITLE],
-                            capture_output=True, text=True)
-    lines = result.stdout.split()
-    return lines[-1] if result.returncode == 0 and lines else None
 
 
 def active_window():
@@ -153,7 +152,13 @@ def fixture_session(control, errors, obstructed=False, second_dnd=None):
                   "both", str(int(obstructed)), second_dnd or ""],
                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                  bufsize=0) as child:
-        xid = until(lambda: find_window(child.pid), "drag window")
+        fixture = Fixture(child, None)
+        # The fixture reports its real Gdk client XID; a PID/title search can
+        # race the 10x10 GDK leader window during startup (#2983). Prove the
+        # reported window is the fixture's full client before moving it.
+        xid = until(fixture.report_xid, "drag window xid")
+        fixture.xid = xid
+        assert_window_identity(window_identity(xid), child.pid, TITLE, CLIENT_SIZE)
         # A fixed client position keeps the seeded plan reproducible across
         # the repeated samples.
         run("xdotool", "windowmove", xid, "40", "80")
@@ -162,7 +167,17 @@ def fixture_session(control, errors, obstructed=False, second_dnd=None):
         resource = until(lambda: next(
             (row for row in control.call("targets", provider=PROVIDER)["resources"]
              if row["metadata"].get("process_id") == child.pid), None), "GTK resource")
-        fixture = Fixture(child, xid)
+        # The AT-SPI surface and the X11 client must describe the same rectangle,
+        # so the observed anchors belong to the window we move and prove.
+        def surface_matches():
+            try:
+                surface = anchors(control, resource["resource_id"], "identity")[0]
+                assert_surface_matches_window(x11_geometry(xid), surface["bounds"])
+            except AssertionError:
+                return None
+            return surface
+
+        until(surface_matches, "AT-SPI surface matches the X11 client")
         # The workflow app selector matches the AT-SPI application name, which
         # for a script launched through python is the script's file name.
         name = resource["metadata"].get("name") or resource["metadata"].get("process_name")
@@ -192,7 +207,7 @@ def center(node):
 
 def x11_geometry(xid):
     """Read the window's absolute geometry from the X server, not AT-SPI."""
-    text = run("xwininfo", "-id", xid)
+    text = run("xwininfo", "-id", str(xid))
 
     def number(label):
         match = re.search(label + r":\s*(-?\d+)", text)
@@ -209,6 +224,40 @@ def bounds_delta(before, after):
     return after["x"] - before["x"], after["y"] - before["y"]
 
 
+def window_identity(xid):
+    """The X server's own view of the fixture-reported Gdk client window."""
+    geometry = x11_geometry(xid)
+    text = run("xprop", "-id", str(xid), "_NET_WM_PID", "WM_NAME")
+    pid = re.search(r"_NET_WM_PID\(CARDINAL\) = (\d+)", text)
+    name = re.search(r'WM_NAME\([^)]*\) = "(.*)"', text)
+    return {"xid": int(xid), "pid": int(pid.group(1)) if pid else None,
+            "name": name.group(1) if name else None, **geometry}
+
+
+def assert_window_identity(identity, pid, title, size):
+    """Reject a helper/leader window that happens to share the process.
+
+    ``xdotool search --pid --name`` can return the 10x10 GDK leader window
+    during startup, and moving that window never moves the drag fixture
+    (#2983). The fixture reports its real Gdk client XID; these checks prove
+    the reported window belongs to the fixture and is the full client.
+    """
+    assert identity["pid"] == pid, ("the reported XID belongs to another process",
+                                    identity, pid)
+    assert identity["name"] == title, ("the reported XID is not the drag window",
+                                       identity, title)
+    assert (identity["width"], identity["height"]) == tuple(size), (
+        "the reported XID is a helper window, not the client", identity, size)
+
+
+def assert_surface_matches_window(window, surface):
+    """The AT-SPI surface must be the same rectangle as the X11 client."""
+    actual = (surface["x"], surface["y"], surface["width"], surface["height"])
+    expected = (window["x"], window["y"], window["width"], window["height"])
+    assert actual == expected, ("the AT-SPI surface does not match the X11 client",
+                                actual, expected)
+
+
 def assert_endpoints_follow_window(saved, moved):
     """The window moved and both endpoints shifted by exactly that offset.
 
@@ -219,6 +268,9 @@ def assert_endpoints_follow_window(saved, moved):
     delta = bounds_delta(saved["window"], moved["window"])
     assert delta != (0, 0), ("the window did not move", saved["window"], moved["window"])
     for name in ("row", "slot"):
+        assert (moved[name]["width"], moved[name]["height"]) == \
+               (saved[name]["width"], saved[name]["height"]), (
+            f"the {name} changed size", saved[name], moved[name])
         assert bounds_delta(saved[name], moved[name]) == delta, (
             f"the {name} did not shift with the window",
             saved[name], moved[name], delta)
@@ -228,7 +280,9 @@ def assert_endpoints_follow_window(saved, moved):
 def geometry_snapshot(fixture, control, resource, sample):
     """One X11 window read plus one fresh AT-SPI observation of the endpoints."""
     surface, row, slot = anchors(control, resource, sample)
-    return {"window": x11_geometry(fixture.xid),
+    window = x11_geometry(fixture.xid)
+    assert_surface_matches_window(window, surface["bounds"])
+    return {"window": window,
             "surface": surface["bounds"],
             "row": row["bounds"],
             "slot": slot["bounds"],
@@ -618,6 +672,13 @@ def phases(trace):
     ups = [(index, event) for index, event in enumerate(trace)
            if event[0] == 5 and event[3] == 1]
     return downs, ups
+
+
+def event_points(trace):
+    """The actual X11 press and release points, for the raw sample record."""
+    downs, ups = phases(trace)
+    return {"press": list(downs[0][1][1:3]) if downs else None,
+            "release": list(ups[0][1][1:3]) if ups else None}
 
 
 def assert_old_path_events(trace, source, destination, expected=None, moves=12):
@@ -1113,6 +1174,33 @@ def probe():
               "slot": moved_geometry["slot"]}
     rejects(lambda: assert_endpoints_follow_window(saved_geometry, skewed),
             "a source that shifted by a different offset")
+    resized = {"window": moved_geometry["window"],
+               "row": {**moved_geometry["row"], "width": 130},
+               "slot": moved_geometry["slot"]}
+    rejects(lambda: assert_endpoints_follow_window(saved_geometry, resized),
+            "a source that changed size")
+
+    # The fixture reports its own XID. A helper window that shares the PID and
+    # even the title must be rejected, not moved as if it were the client
+    # (#2983). A 10x10 GDK leader window was the observed false positive.
+    identity = {"xid": 0x200003, "pid": 4242, "name": TITLE,
+                "x": 5, "y": 29, "width": 680, "height": 400}
+    assert_window_identity(identity, 4242, TITLE, CLIENT_SIZE)
+    rejects(lambda: assert_window_identity({**identity, "width": 10, "height": 10},
+                                           4242, TITLE, CLIENT_SIZE),
+            "a 10x10 helper window")
+    rejects(lambda: assert_window_identity({**identity, "pid": 1},
+                                           4242, TITLE, CLIENT_SIZE),
+            "a window owned by another process")
+    rejects(lambda: assert_window_identity({**identity, "name": "leader"},
+                                           4242, TITLE, CLIENT_SIZE),
+            "a window with another title")
+    assert_surface_matches_window({"x": 45, "y": 109, "width": 680, "height": 400},
+                                  {"x": 45, "y": 109, "width": 680, "height": 400})
+    rejects(lambda: assert_surface_matches_window(
+        {"x": 45, "y": 109, "width": 680, "height": 400},
+        {"x": 45, "y": 109, "width": 10, "height": 10}),
+        "a surface that is not the client rectangle")
     print(json.dumps({"probe": "passed"}))
 
 
@@ -1122,6 +1210,8 @@ def main():
     parser.add_argument("helper", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--sample-count", type=int, default=5)
+    parser.add_argument("--only", choices=("all", "mcp-and-workflow"), default="all",
+                        help="run the whole matrix or only the moved MCP/CLI replay groups")
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
     assert re.fullmatch(r":[0-9]+", display) and int(display[1:]) >= 118, display
@@ -1164,6 +1254,13 @@ def main():
             completed.write(json.dumps(record) + "\n")
             checks.append(record)
 
+        full = args.only == "all"
+
+        def full_check(name, verify):
+            """Run a check that is part of the full matrix, not the replay-only run."""
+            if full:
+                check(name, verify)
+
         stack.enter_context(process(["xfwm4", "--compositor=off"], stdout=errors, stderr=errors))
         until(lambda: re.search("0x[1-9a-f]", run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")),
               "xfwm4")
@@ -1173,10 +1270,12 @@ def main():
             [str(args.aad), "control", "serve", "--allow-input", "--provider", PROVIDER], **options)),
             log)
 
-        matrix_checks, plans = matrix(control, errors, recorder, samples, args.sample_count)
-        for entry in matrix_checks:
-            completed.write(json.dumps(entry) + "\n")
-        checks.extend(matrix_checks)
+        plans = {}
+        if full:
+            matrix_checks, plans = matrix(control, errors, recorder, samples, args.sample_count)
+            for entry in matrix_checks:
+                completed.write(json.dumps(entry) + "\n")
+            checks.extend(matrix_checks)
 
         def ordinary_cover():
             with fixture_session(control, errors, obstructed=True) as (fixture, resource):
@@ -1190,7 +1289,7 @@ def main():
                                           "trace": trace}) + "\n")
                 verify_interrupted(fixture, response, trace, center(slot), expect_down=True)
 
-        check("ordinary-cover", ordinary_cover)
+        full_check("ordinary-cover", ordinary_cover)
 
         def cross_cover():
             with fixture_session(control, errors) as (fixture, resource):
@@ -1217,7 +1316,7 @@ def main():
                                               "trace": trace}) + "\n")
                     verify_interrupted(fixture, response, trace, destination, expect_down=True)
 
-        check("cross-process-cover", cross_cover)
+        full_check("cross-process-cover", cross_cover)
 
         def second_dnd_cover(position):
             # A second same-client input-capable DND window must not be skipped
@@ -1244,8 +1343,8 @@ def main():
                     assert contains(rect, middle), \
                         ("the second DND window misses the held path", rect, middle)
 
-        check("second-dnd-over-path", lambda: second_dnd_cover("mid"))
-        check("second-dnd-over-target", lambda: second_dnd_cover("destination"))
+        full_check("second-dnd-over-path", lambda: second_dnd_cover("mid"))
+        full_check("second-dnd-over-target", lambda: second_dnd_cover("destination"))
 
         def cancel(phase):
             with fixture_session(control, errors) as (fixture, resource):
@@ -1273,8 +1372,8 @@ def main():
                 verify_interrupted(fixture, response, trace, center(slot),
                                    expect_down=(phase == "after-press"), reply_anchor=anchor)
 
-        check("cancel-before-press", lambda: cancel("before-press"))
-        check("cancel-after-press", lambda: cancel("after-press"))
+        full_check("cancel-before-press", lambda: cancel("before-press"))
+        full_check("cancel-after-press", lambda: cancel("after-press"))
 
         def already_held():
             with fixture_session(control, errors) as (fixture, resource):
@@ -1292,7 +1391,7 @@ def main():
                 finally:
                     run("xdotool", "mouseup", "1")
 
-        check("already-held-button", already_held)
+        full_check("already-held-button", already_held)
 
         def recovery():
             with fixture_session(control, errors) as (fixture, resource):
@@ -1306,15 +1405,18 @@ def main():
                 receipt, progress = backend_of(data)
                 verify_success(fixture, trace, center(row), center(slot), receipt, progress)
 
-        check("recovery-after-interruptions", recovery)
+        full_check("recovery-after-interruptions", recovery)
 
         # The acting server still holds the exclusive ``desktop-input`` flock.
         # The CLI/MCP/native checks each start their own process that must take
         # it, so stop the actor and observe through a fresh read-only server.
-        stop_control(control)
-        control = DragControl(stack.enter_context(process(
-            [str(args.aad), "control", "serve", "--allow-input", "--provider", PROVIDER],
-            **options)), log)
+        # In replay-only mode the first server never acted, so it already is
+        # that observer and the MCP/CLI replays can take the lease themselves.
+        if full:
+            stop_control(control)
+            control = DragControl(stack.enter_context(process(
+                [str(args.aad), "control", "serve", "--allow-input", "--provider", PROVIDER],
+                **options)), log)
 
         def cli_entry():
             with fixture_session(control, errors) as (fixture, resource):
@@ -1330,7 +1432,7 @@ def main():
                 receipt, progress = backend_of(data)
                 verify_success(fixture, trace, center(row), center(slot), receipt, progress)
 
-        check("cli", cli_entry)
+        full_check("cli", cli_entry)
 
         def mcp_entries():
             mcp = Mcp(stack.enter_context(process([str(args.aad), "mcp", "--allow-input"],
@@ -1413,13 +1515,16 @@ def main():
                 replay, trace = record(recorder, lambda: mcp.tool(
                     "run_workflow", {"name": "timed_drag_fixture"}))
                 samples.write(json.dumps({"name": "mcp-replay", "reply": replay,
-                                          "trace": trace,
+                                          "trace": trace, "events": event_points(trace),
                                           "geometry": prepared["geometry"]}) + "\n")
                 assert replay["status"] == "succeeded", replay
                 receipt = replay["steps"][0]["input_timing"]
                 assert receipt["seed"] == SEED and receipt["speed"] == 1, receipt
-                verify_success(fixture, trace, center(row), center(slot), receipt,
-                               replay["steps"][0]["input_progress"])
+                state = verify_success(fixture, trace, center(row), center(slot), receipt,
+                                       replay["steps"][0]["input_progress"])
+                samples.write(json.dumps({"name": "mcp-replay-state", "state": state,
+                                          "seed": receipt["seed"], "speed": receipt["speed"],
+                                          "events": event_points(trace)}) + "\n")
             mcp.tool("control_close", {})
 
             with fixture_session(control, errors) as (fixture, resource):
@@ -1432,14 +1537,17 @@ def main():
                     str(args.aad), "run", "timed_drag_fixture",
                     "--permission", "desktop.input", "--permission", "desktop.observe")))
                 samples.write(json.dumps({"name": "cli-replay", "reply": replay,
-                                          "trace": trace,
+                                          "trace": trace, "events": event_points(trace),
                                           "geometry": prepared["geometry"]}) + "\n")
                 assert replay["status"] == "succeeded", replay
                 timing = replay["step_input_timing"]["drag"]
                 receipt = timing["input_timing"]
                 assert receipt["seed"] == SEED and receipt["speed"] == 1, receipt
-                verify_success(fixture, trace, center(row), center(slot), receipt,
-                               timing["input_progress"])
+                state = verify_success(fixture, trace, center(row), center(slot), receipt,
+                                       timing["input_progress"])
+                samples.write(json.dumps({"name": "cli-replay-state", "state": state,
+                                          "seed": receipt["seed"], "speed": receipt["speed"],
+                                          "events": event_points(trace)}) + "\n")
 
         check("mcp-and-workflow", mcp_entries)
 
@@ -1459,7 +1567,7 @@ def main():
                 verify_success(fixture, trace, center(row), center(slot),
                                backend["input_timing"], backend["input"]["input_progress"])
 
-        check("native-workflow", native_entry)
+        full_check("native-workflow", native_entry)
 
         control.call("close")
 

@@ -10,6 +10,7 @@ param(
     [string]$Aad = 'target/debug/aad',
     [string]$InputHelper = 'plugins/linux_atspi/.build/x11_xtest_helper',
     [int]$SampleCount = 5,
+    [ValidateSet('all', 'mcp-and-workflow')][string]$Only = 'all',
     [switch]$BuildHelper
 )
 $ErrorActionPreference = 'Stop'
@@ -43,7 +44,8 @@ try {
     $env:GTK_A11Y = 'atspi'
     $env:LC_ALL = 'C.UTF-8'
     $script = Join-Path $PSScriptRoot 'verify_x11_timed_drag.py'
-    $arguments = @($script, $aadPath, $helperPath, $outputPath, '--sample-count', $SampleCount)
+    $arguments = @($script, $aadPath, $helperPath, $outputPath, '--sample-count', $SampleCount,
+                   '--only', $Only)
     $xvfbLog = Join-Path $outputPath 'xvfb.log'
     & xvfb-run --auto-servernum --server-num=118 '--server-args=-screen 0 1024x768x24 -nolisten tcp -noreset' "--error-file=$xvfbLog" dbus-run-session -- /usr/bin/python3 @arguments
     exit $LASTEXITCODE

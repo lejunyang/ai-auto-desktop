@@ -258,6 +258,14 @@ def drag_fixture(icon, role="both", obstructed=False, second_dnd=None):
             Gtk.main_quit()
             return False
         fields = line.split()
+        if fields == ["xid"]:
+            # Report the real Gdk client XID. A PID/title search can race the
+            # GDK leader window during startup and move that 10x10 helper
+            # instead of the fixture (#2983).
+            window_ = window.get_window()
+            print(json.dumps({"xid": GdkX11.X11Window.get_xid(window_) if window_ else None}),
+                  flush=True)
+            return True
         if len(fields) == 3 and fields[0] == "move":
             # A saved replay needs the same fixture at a new screen position.
             # Move from inside GTK: a reparenting WM can apply an external
