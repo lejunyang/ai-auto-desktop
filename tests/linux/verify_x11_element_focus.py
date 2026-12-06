@@ -35,11 +35,12 @@ def log_event(stream, kind, **data):
 
 def emit_mutated(stream, case, role, entry, mutation_kind):
     """Log a field mutation with its kind and the caret/selection it left."""
-    has_selection, start, end = entry.get_selection_bounds()
+    # PyGObject's get_selection_bounds returns () without a selection and
+    # (start, end) with one; the has_selection out-param is not included.
+    bounds = entry.get_selection_bounds()
+    start, end = bounds if bounds else (None, None)
     log_event(stream, "mutated", case=case, role=role, mutation_kind=mutation_kind,
-              caret=entry.get_position(),
-              selection_start=start if has_selection else None,
-              selection_end=end if has_selection else None)
+              caret=entry.get_position(), selection_start=start, selection_end=end)
 
 
 def self_test_mutation_event():
@@ -55,12 +56,12 @@ def self_test_mutation_event():
             return self.bounds
 
     stream = io.StringIO()
-    emit_mutated(stream, "case", "owner", Entry(3, (False, 0, 0)), "caret")
+    emit_mutated(stream, "case", "owner", Entry(3, ()), "caret")
     row = json.loads(stream.getvalue())
     assert row["kind"] == "mutated" and row["mutation_kind"] == "caret", row
     assert row["caret"] == 3 and row["selection_start"] is None, row
     stream = io.StringIO()
-    emit_mutated(stream, "case", "owner", Entry(4, (True, 0, 4)), "selection")
+    emit_mutated(stream, "case", "owner", Entry(4, (0, 4)), "selection")
     row = json.loads(stream.getvalue())
     assert row["mutation_kind"] == "selection", row
     assert (row["selection_start"], row["selection_end"]) == (0, 4), row
