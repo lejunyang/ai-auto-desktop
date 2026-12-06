@@ -133,7 +133,7 @@ osdk 垫片，缺 GTK `gi`）。三组串行跑，先默认与固定间隔对照
 
 | 用例 | 验收点 |
 | --- | --- |
-| `timed-pairing-self-test` | 配对检查对固定节奏、停在最长计划间隔的固定节奏（带一次抖动）、持按/间隔偏离、缺 trigger、抬起后才 trigger、物理释放后才 trigger、释放后才取消都判失败；并离线验证 `mutated` 事件按 `mutation_kind` 记录、原来的 `event("mutated", kind=...)` 参数冲突仍然失败。可用 `/usr/bin/python3 tests/linux/verify_x11_type_interval.py self-test` 离线运行 |
+| `timed-pairing-self-test` | 配对检查对固定节奏、停在最长计划间隔的固定节奏（带一次抖动）、两档速度各自的近固定节奏（seed 42 speed 1 的 110 ms 持按 / 300 ms 间隔带一次 306；speed 2 的 55 ms / 150 ms 带一次 156）、持按/间隔偏离、缺 trigger、抬起后才 trigger、物理释放后才 trigger、释放后才取消都判失败；并离线验证 `mutated` 事件按 `mutation_kind` 记录、原来的 `event("mutated", kind=...)` 参数冲突仍然失败。可用 `/usr/bin/python3 tests/linux/verify_x11_type_interval.py self-test` 离线运行 |
 | `timed-surfaces` | CLI `--help` 与 MCP `control_act` schema 同时暴露固定与拟人两种形状 |
 | `timed-public-{cli,control,mcp,steps,saved,recipe}` | 六个公开入口一致：seed 42 未命中时 15 笔、`typo_correction.reason=not_planned`、最终全文正确 |
 | `timed-typo-hit` | seed 18 命中：出现计划里的错键、一次 `BackSpace`、补回正字，最终全文等于请求 |
@@ -207,10 +207,13 @@ helper 按设计停发并已释放（`delivered=11`、`held_released=true`）。
 独立评审指出两处验收仍可被绕过，已离线修好，尚未在独立 Xvfb 上重跑：
 
 - 间隔检查原为“不低于计划 + 最大最小差 ≥ 5 ms”。固定节奏停在最长计划间隔、再带一次抖动即可通过。
-  现改为实际间隔与计划间隔的 Pearson 相关 ≥ 0.7，并把该场景加进离线负例。
+  现改为实际间隔与计划间隔的 Pearson 相关 ≥ 0.7。离线负例直接用本版本 seed 42 的逐笔计划：
+  speed 1 的 110 ms 持按 / 300 ms 间隔（一次 306）、speed 2 的 55 ms / 150 ms（一次 156），
+  两者都落在持按 ±20 ms 内且不低于任何计划间隔，只有“间隔是否跟随计划”能拒绝它们。
   用上一轮 `timed` 的原始 `checks.ndjson` 复算，13 个样本的相关均约 0.9997，阈值不会误伤。
 - 持按失焦原只比较 GTK 回调顺序；主循环若延迟处理，`down→changed→up` 的顺序仍成立，但切焦已发生在物理抬起之后。
   现在夹具在切焦时查询 `XQueryKeymap` 并把 `key_held` 写进 `focus_trigger`；持按取消在发送取消前也要求键仍在按下集合里。
+  离线负例保留“物理已释放但 GTK 仍给出 down→trigger→up”的样本，必须按 `key_held=false` 判失败。
 
 需要重跑的样本：`timed-focus-hold-sink`、`timed-focus-hold-sibling`、`timed-cancel-hold`，以及任一 `timed-*` 节奏样本用于确认新相关断言。
 其余六入口、seed、退格、预算与固定间隔证据可复用。重跑需重新取得 `/tmp/aad-study-gui.lock` 的明确交接，串行进行。
