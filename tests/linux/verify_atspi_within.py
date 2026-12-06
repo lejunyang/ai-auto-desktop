@@ -399,9 +399,12 @@ def stock_node(nodes):
 
 
 def phase_original(out, fixture):
-    enable_accessibility()
+    # Start the WM first: xfwm4 clears root-window properties on startup, so the
+    # AT_SPI_BUS property must be set after it is running (the original trial
+    # did the same).  Otherwise the Qt app never finds the accessibility bus.
     wm_context, _ = start_window_manager()
     try:
+        enable_accessibility()
         truth_path = out / "fixture-truth.json"
         picture = out / "fixture-window.png"
         with truth_path.open("wb") as truth_file, background(
@@ -662,10 +665,11 @@ def phase_original(out, fixture):
 
 def phase_cases(out, fixture):
     """Stale, duplicate, missing and truncation cases on the cases fixture."""
-    enable_accessibility()
     wm_context, _ = start_window_manager()
     summary = {"cases": {}}
     try:
+        enable_accessibility()
+
         def launch(mode):
             truth = out / f"cases-{mode}-truth.json"
             truth.write_text("")
@@ -817,10 +821,10 @@ def phase_cases(out, fixture):
 
 def phase_reorder(out, fixture):
     """The order fixture: the same within selector must follow the panel."""
-    enable_accessibility()
     wm_context, _ = start_window_manager()
     summary = {"phases": [], "control_phases": []}
     try:
+        enable_accessibility()
         process = subprocess.Popen(
             [str(fixture), str(out)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=open(out / "reorder-fixture.stderr", "wb"), text=True, encoding="utf-8")
