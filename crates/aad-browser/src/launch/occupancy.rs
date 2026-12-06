@@ -295,45 +295,154 @@ fn matches(process: &Process, id: &Identity) -> bool {
         && process.exe() == Some(id.exe.as_path())
 }
 
+/// What Chromium's `SingletonLock` in a data directory amounts to, judged only
+/// after the process scan found no browser holding that directory.
 #[cfg(target_os = "linux")]
-fn remove_stale_singleton_lock(path: &Path) -> Result<()> {
-    use std::io::ErrorKind::NotFound;
-    use std::os::unix::fs::MetadataExt;
+#[derive(Debug, PartialEq)]
+enum Singleton {
+    Absent,
+    /// Left by a browser that is gone; carries the lock's target.
+    Stale(PathBuf),
+    /// Possibly still held; carries why it cannot be judged stale.
+    Held(String),
+}
 
-    // Verify absence only from Linux's initial PID namespace. A sandbox can
-    // share this directory and hostname while hiding the browser's PID.
+/// Chromium's own rule for a leftover lock, applied from outside: the lock
+/// names this host, its PID is gone or is no browser at all (a PID from a
+/// sandbox's private PID namespace can land on any host process, a kernel
+/// thread included), and nobody listens on its `SingletonSocket` (a socket
+/// file outlives a killed browser; one in a sandbox's private /tmp is a
+/// dangling link here). Only meaningful from the initial PID namespace, where
+/// the scan sees every process that could hold the directory.
+#[cfg(target_os = "linux")]
+fn judge_singleton(path: &Path) -> Singleton {
+    use std::os::unix::fs::MetadataExt;
     const INITIAL_PID_NAMESPACE_INODE: u64 = 0xefff_fffc;
-    if !std::fs::metadata("/proc/self/ns/pid")
-        .is_ok_and(|ns| ns.ino() == INITIAL_PID_NAMESPACE_INODE)
-    {
-        return Ok(());
+    match judge_visible_singleton(path) {
+        Singleton::Stale(_)
+            if !std::fs::metadata("/proc/self/ns/pid")
+                .is_ok_and(|ns| ns.ino() == INITIAL_PID_NAMESPACE_INODE) =>
+        {
+            Singleton::Held(
+                "aad runs outside the initial PID namespace and cannot see every process".into(),
+            )
+        }
+        judged => judged,
     }
+}
+
+/// The rule itself, as seen from the processes visible to aad.
+#[cfg(target_os = "linux")]
+fn judge_visible_singleton(path: &Path) -> Singleton {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::FileTypeExt;
+
     let lock = path.join("SingletonLock");
-    let Ok(target) = std::fs::read_link(&lock) else {
-        return Ok(());
+    let target = match std::fs::read_link(&lock) {
+        Ok(target) => target,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Singleton::Absent,
+        Err(err) => return Singleton::Held(format!("cannot read SingletonLock: {err}")),
+    };
+    let target_text = target.to_string_lossy().into_owned();
+    let Some((owner_host, pid)) = target_text.rsplit_once('-') else {
+        return Singleton::Held(format!(
+            "SingletonLock points to {target_text:?}, not host-PID"
+        ));
     };
     let Some(host) = System::host_name() else {
-        return Ok(());
+        return Singleton::Held("cannot read this machine's host name".into());
     };
-    let target_text = target.to_string_lossy();
-    let Some((owner_host, pid)) = target_text.rsplit_once('-') else {
-        return Ok(());
-    };
+    if owner_host != host {
+        return Singleton::Held(format!("SingletonLock belongs to host {owner_host}"));
+    }
     let Ok(pid) = pid.parse::<libc::pid_t>() else {
-        return Ok(());
+        return Singleton::Held(format!(
+            "SingletonLock points to {target_text:?}, not host-PID"
+        ));
     };
-    if owner_host != host || pid <= 1 {
-        return Ok(());
+    if pid <= 1 {
+        return Singleton::Held(format!("SingletonLock names PID {pid}"));
     }
-    // A visible socket or PID blocks recovery, even if it cannot be verified.
-    if !std::fs::metadata(path.join("SingletonSocket")).is_err_and(|err| err.kind() == NotFound) {
-        return Ok(());
+    if let Some(reason) = lock_process_may_be_browser(pid) {
+        return Singleton::Held(reason);
     }
+    let socket = path.join("SingletonSocket");
+    match std::fs::metadata(&socket) {
+        // Missing, or a link into a /tmp that no longer exists or is private to a sandbox.
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Singleton::Held(format!("cannot inspect SingletonSocket: {err}")),
+        Ok(meta) if !meta.file_type().is_socket() => {
+            return Singleton::Held("SingletonSocket is not a socket".into())
+        }
+        Ok(_) => match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(_) => {
+                return Singleton::Held("a process is listening on its SingletonSocket".into())
+            }
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => {}
+            Err(err) => return Singleton::Held(format!("cannot probe SingletonSocket: {err}")),
+        },
+    }
+    Singleton::Stale(target)
+}
+
+/// None when the lock's PID is gone, a zombie, a kernel thread, or a process
+/// whose executable is no Chromium-family browser; otherwise why not.
+#[cfg(target_os = "linux")]
+fn lock_process_may_be_browser(pid: libc::pid_t) -> Option<String> {
     // SAFETY: signal 0 checks existence/permissions without sending a signal.
     if unsafe { libc::kill(pid, 0) } == -1
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        && std::fs::read_link(&lock).is_ok_and(|current| current == target)
     {
+        return None;
+    }
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let stat = match std::fs::read_to_string(proc.join("stat")) {
+        Ok(stat) => stat,
+        // Exited between the two checks.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => return Some(format!("cannot read lock PID {pid}: {err}")),
+    };
+    // Fields after the parenthesised command: state is field 3, flags field 9.
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace().collect())
+        .unwrap_or_default();
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    if fields.first() == Some(&"Z")
+        || fields
+            .get(6)
+            .and_then(|flags| flags.parse::<u64>().ok())
+            .is_some_and(|flags| flags & PF_KTHREAD != 0)
+    {
+        return None;
+    }
+    match std::fs::read_link(proc.join("exe")) {
+        Ok(exe) => {
+            let name = exe.file_name().unwrap_or_default().to_string_lossy();
+            browser_family(&name)
+                .map(|family| format!("lock PID {pid} is a running {family} browser"))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => Some(format!("cannot read lock PID {pid}'s executable: {err}")),
+    }
+}
+
+/// Remove a stale lock and its companions, only while the lock still names
+/// the target that was judged stale.
+#[cfg(target_os = "linux")]
+fn remove_singleton(path: &Path, target: &Path) -> Result<()> {
+    let lock = path.join("SingletonLock");
+    let unchanged = || std::fs::read_link(&lock).is_ok_and(|current| current == target);
+    if !unchanged() {
+        return Ok(());
+    }
+    for name in ["SingletonSocket", "SingletonCookie"] {
+        match std::fs::remove_file(path.join(name)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
+    if unchanged() {
         std::fs::remove_file(&lock)?;
     }
     Ok(())
@@ -483,13 +592,23 @@ pub(super) fn ensure_available_guarded(
             return Err("profile has an active CDP endpoint with no verified owner; attach with --page or close it manually".into());
         }
     }
+    // No browser holds the directory, so a leftover lock is recovered the way
+    // Chromium itself would, with or without --kill-browser: nothing is killed.
     #[cfg(target_os = "linux")]
-    if kill {
-        authority.effect(&mut || remove_stale_singleton_lock(&path))?;
-    }
+    let held = match judge_singleton(&path) {
+        Singleton::Absent => None,
+        Singleton::Stale(target) => {
+            authority.effect(&mut || remove_singleton(&path, &target))?;
+            None
+        }
+        Singleton::Held(reason) => Some(reason),
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let held = Some(String::from("leftover locks are only recovered on Linux"));
     #[cfg(unix)]
     if std::fs::symlink_metadata(path.join("SingletonLock")).is_ok() {
-        return Err("profile has a browser lock but its owner cannot be verified; close it manually. --kill-browser never kills an unverified process".into());
+        let reason = held.unwrap_or_else(|| "the lock reappeared".into());
+        return Err(format!("profile has a browser lock but its owner cannot be verified ({reason}); close it manually. --kill-browser never kills an unverified process").into());
     }
     Ok(())
 }
@@ -521,43 +640,160 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    /// A Chromium-style singleton: lock and socket links in `dir`, the socket
+    /// file itself in a separate directory, as Chromium keeps it under /tmp.
+    #[cfg(target_os = "linux")]
+    struct Leftover {
+        dir: PathBuf,
+        socket_dir: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Leftover {
+        fn new(lock_target: &str) -> Self {
+            use std::os::unix::fs::symlink;
+            let id = uuid::Uuid::new_v4();
+            let dir = std::env::temp_dir().join(format!("aad-singleton-{id}"));
+            let socket_dir = std::env::temp_dir().join(format!("aad-singleton-socket-{id}"));
+            std::fs::create_dir(&dir).unwrap();
+            symlink(lock_target, dir.join("SingletonLock")).unwrap();
+            symlink(
+                socket_dir.join("SingletonSocket"),
+                dir.join("SingletonSocket"),
+            )
+            .unwrap();
+            symlink("cookie", dir.join("SingletonCookie")).unwrap();
+            Self { dir, socket_dir }
+        }
+        fn socket(&self) -> PathBuf {
+            std::fs::create_dir_all(&self.socket_dir).unwrap();
+            self.socket_dir.join("SingletonSocket")
+        }
+        /// The whole check from the initial PID namespace; elsewhere (WSL,
+        /// containers) the rule and the removal it leads to.
+        fn recover(&self) -> std::result::Result<(), String> {
+            if initial_pid_namespace() {
+                return ensure_available(&self.dir, "chrome", false).map_err(|e| e.to_string());
+            }
+            assert!(matches!(
+                judge_singleton(&self.dir),
+                Singleton::Held(_) | Singleton::Absent
+            ));
+            match judge_visible_singleton(&self.dir) {
+                Singleton::Absent => Ok(()),
+                Singleton::Stale(target) => {
+                    remove_singleton(&self.dir, &target).map_err(|e| e.to_string())
+                }
+                Singleton::Held(reason) => Err(format!("browser lock ({reason})")),
+            }
+        }
+        fn cleared(&self) -> bool {
+            ["SingletonLock", "SingletonSocket", "SingletonCookie"]
+                .iter()
+                .all(|name| std::fs::symlink_metadata(self.dir.join(name)).is_err())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Leftover {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = std::fs::remove_dir_all(&self.socket_dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn initial_pid_namespace() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self/ns/pid").is_ok_and(|ns| ns.ino() == 0xefff_fffc)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exited_pid() -> u32 {
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        exited.id()
+    }
+
+    /// A browser killed outright: its PID is gone and its socket file is still
+    /// there with nobody listening. Recovered without --kill-browser.
     #[cfg(target_os = "linux")]
     #[test]
-    fn only_a_dead_local_singleton_without_a_socket_is_recovered() {
-        use std::os::unix::fs::{symlink, MetadataExt};
-        use std::process::Command;
-
-        let path =
-            std::env::temp_dir().join(format!("aad-singleton-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path).unwrap();
-        let lock = path.join("SingletonLock");
-        let socket = path.join("SingletonSocket");
+    fn a_killed_browsers_lock_with_an_orphaned_socket_is_recovered() {
         let host = System::host_name().unwrap();
-        let mut exited = Command::new("true").spawn().unwrap();
-        exited.wait().unwrap();
-        let stale = format!("{host}-{}", exited.id());
-        let live = format!("{host}-{}", std::process::id());
-        let remote = format!("{host}-other-machine-{}", exited.id());
+        let left = Leftover::new(&format!("{host}-{}", exited_pid()));
+        drop(std::os::unix::net::UnixListener::bind(left.socket()).unwrap());
+        assert!(
+            left.socket().exists(),
+            "the socket file outlives its listener"
+        );
+        left.recover().unwrap();
+        assert!(left.cleared());
+    }
 
-        for target in [&live, &remote] {
-            symlink(target, &lock).unwrap();
-            remove_stale_singleton_lock(&path).unwrap();
-            assert_eq!(std::fs::read_link(&lock).unwrap(), PathBuf::from(target));
-            std::fs::remove_file(&lock).unwrap();
+    /// A browser that died with its sandbox: the lock names a PID from the
+    /// sandbox's own namespace, which here belongs to an unrelated process,
+    /// and the socket link points into the sandbox's private /tmp.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_browsers_lock_naming_another_process_is_recovered() {
+        let host = System::host_name().unwrap();
+        // This test binary stands in for the unrelated process; on a normal
+        // host PID 2 is kthreadd, the kernel-thread case seen in practice.
+        let mut pids = vec![std::process::id()];
+        if std::fs::read_to_string("/proc/2/comm").is_ok_and(|c| c.trim() == "kthreadd") {
+            pids.push(2);
         }
-        symlink(&stale, &lock).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        remove_stale_singleton_lock(&path).unwrap();
-        assert!(lock.is_symlink());
-        drop(listener);
-        std::fs::remove_file(&socket).unwrap();
+        for pid in pids {
+            let left = Leftover::new(&format!("{host}-{pid}"));
+            left.recover().unwrap();
+            assert!(left.cleared(), "PID {pid}");
+        }
+    }
 
-        remove_stale_singleton_lock(&path).unwrap();
-        const INITIAL_PID_NAMESPACE_INODE: u64 = 0xefff_fffc;
-        let initial_namespace =
-            std::fs::metadata("/proc/self/ns/pid").unwrap().ino() == INITIAL_PID_NAMESPACE_INODE;
-        assert_eq!(lock.is_symlink(), !initial_namespace);
-        std::fs::remove_dir_all(path).unwrap();
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_whose_socket_still_answers_is_kept() {
+        let host = System::host_name().unwrap();
+        let left = Leftover::new(&format!("{host}-{}", exited_pid()));
+        let listener = std::os::unix::net::UnixListener::bind(left.socket()).unwrap();
+        let error = left.recover().unwrap_err();
+        assert!(
+            error.contains("listening on its SingletonSocket"),
+            "{error}"
+        );
+        assert!(left.dir.join("SingletonLock").is_symlink());
+        drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_naming_a_running_browser_or_another_host_is_kept() {
+        let host = System::host_name().unwrap();
+        // A running process whose executable is named like a browser.
+        let bin = std::env::temp_dir().join(format!("aad-fake-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::copy("/bin/sleep", bin.join("chrome")).unwrap();
+        let mut browser = std::process::Command::new(bin.join("chrome"))
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let cases = [
+            (format!("{host}-{}", browser.id()), "running chrome browser"),
+            (
+                format!("{host}-other-machine-{}", exited_pid()),
+                "belongs to host",
+            ),
+        ];
+        for (target, why) in cases {
+            let left = Leftover::new(&target);
+            let error = left.recover().unwrap_err();
+            assert!(error.contains(why), "{error}");
+            assert!(left.dir.join("SingletonLock").is_symlink());
+        }
+        browser.kill().unwrap();
+        browser.wait().unwrap();
+        std::fs::remove_dir_all(bin).unwrap();
     }
 
     #[cfg(target_os = "linux")]
