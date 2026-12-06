@@ -3,14 +3,18 @@
 
 Every phase runs in its own private D-Bus session and private Xvfb, never on
 DISPLAY=:10.  The outer process builds the helpers and fixtures, then runs each
-phase inside `dbus-run-session -- xvfb-run` sequentially:
+phase inside `dbus-run-session -- xvfb-run` sequentially.  Run it through the
+pwsh7 dispatcher, which holds the exclusive GUI lock and returns the real exit
+code:
 
-    OMEM_ARTIFACTS=/path/to/T7 /usr/bin/python3 tests/linux/verify_atspi_within.py
+    pwsh -File tests/linux/verify-atspi-within.ps1 -Suite X11 -Artifacts /path/to/T7
 
 Requires /usr/bin/python3 with Pillow, Qt5Widgets (pkg-config), g++,
-xfwm4, xvfb-run, dbus-run-session, dbus-send and xprop.  The built `aad` must
-be at target/debug/aad or passed with AAD_BIN.  Artifacts (raw replies, PNGs,
-fixture truth) are written under $OMEM_ARTIFACTS.
+xfwm4, xvfb-run, dbus-run-session, dbus-send, xprop, flock and pwsh7.  The
+built `aad` must be at target/debug/aad or passed with `-AadBin` / AAD_BIN;
+the outer process records its absolute path and SHA-256 and every phase
+refuses to run a different binary.  Artifacts (raw replies, PNGs, fixture
+truth) are written under $OMEM_ARTIFACTS.
 """
 import base64
 from contextlib import contextmanager
@@ -83,6 +87,7 @@ def pixel_counts(path):
 def decode_capture(result, path):
     if not isinstance(result.get("data"), str):
         raise ValueError(f"capture returned no inline data: {list(result)}")
+    path.unlink(missing_ok=True)
     path.write_bytes(base64.b64decode(result["data"], validate=True))
     pixels = pixel_counts(path)
     assert hashlib.sha256(result["data"].encode("ascii")).hexdigest() == result["digest"], result
@@ -124,6 +129,132 @@ def background(argv, log_path, **kwargs):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+def aad_identity(binary):
+    """The reviewed binary this run is bound to: absolute path, hash, version."""
+    path = Path(binary).resolve()
+    data = path.read_bytes()
+    version = None
+    try:
+        result = subprocess.run([str(path), "--version"], capture_output=True,
+                                text=True, timeout=20)
+        version = (result.stdout or result.stderr).strip() or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(),
+            "version": version}
+
+
+def record_aad_identity(out, phase, binary, expected_sha=None):
+    """Bind a phase to the reviewed binary; a different one is a hard error."""
+    identity = aad_identity(binary)
+    if expected_sha is not None:
+        assert identity["sha256"] == expected_sha, (
+            f"{phase} ran {identity['path']} ({identity['sha256']}), "
+            f"but the reviewed binary is {expected_sha}")
+    (Path(out) / f"aad-{phase}.json").write_text(
+        json.dumps(identity, ensure_ascii=False, indent=2) + "\n")
+    return identity
+
+
+def phase_env(base, work, aad):
+    """A phase environment that keeps the reviewed binary explicit.
+
+    Inherited AAD_/DBUS_/QT_ variables are dropped (they could point the phase
+    at another helper or session); AAD_BIN is then set to the resolved path so
+    the child cannot silently fall back to target/debug/aad.
+    """
+    env = {key: value for key, value in base.items()
+           if not key.startswith(("AAD_", "DBUS_", "QT_"))
+           and key not in {"NO_AT_BRIDGE", "AT_SPI_BUS_ADDRESS", "WAYLAND_DISPLAY",
+                           "DISPLAY", "XAUTHORITY", "SESSION_MANAGER"}}
+    env.update({
+        "XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "KDE",
+        "XDG_RUNTIME_DIR": str(work / "runtime"), "XDG_CONFIG_HOME": str(work / "config"),
+        "XDG_CACHE_HOME": str(work / "cache"), "XDG_DATA_HOME": str(work / "data"),
+        "QT_ACCESSIBILITY": "1", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
+        "QT_QPA_PLATFORM": "xcb", "GDK_BACKEND": "x11",
+    })
+    env["AAD_BIN"] = str(Path(aad).resolve())
+    return env
+
+
+def verify_capture_file(png, payload):
+    """The PNG must be the one this call produced, matching its reply."""
+    assert png.is_file(), f"capture reported success but wrote no PNG: {png}"
+    assert payload.get("path") == str(png), payload
+    pixels = pixel_counts(png)
+    assert pixels["dimensions"] == [payload["width"], payload["height"]], (pixels, payload)
+    encoded = base64.b64encode(png.read_bytes()).decode("ascii")
+    assert hashlib.sha256(encoded.encode("ascii")).hexdigest() == payload["digest"], payload
+    return pixels
+
+
+def cli_capture(label, arguments, png, runner=None):
+    """Run `aad capture` after removing any stale file, then verify the new one.
+
+    Deleting first means a reused artifact directory cannot satisfy the colour
+    and size assertions with a PNG left by an earlier run.
+    """
+    png.unlink(missing_ok=True)
+    code, payload = (runner or run_cli)(label, ["capture", *arguments, "--out", png])
+    assert code == 0, payload
+    return verify_capture_file(png, payload)
+
+
+def register_targets(client, resource, pid):
+    """A control session only reads resources it listed itself."""
+    resources = client.data("targets", provider=PROVIDER)["resources"]
+    matches = [r for r in resources if r["resource_id"] == resource]
+    assert len(matches) == 1, resources
+    assert matches[0].get("metadata", {}).get("process_id") == pid, matches[0]
+    return matches[0]
+
+
+def register_mcp_targets(client, resource, pid):
+    targets, _ = client.call("control_targets", {"provider": PROVIDER})
+    resources = targets["resources"]
+    matches = [r for r in resources if r["resource_id"] == resource]
+    assert len(matches) == 1, resources
+    assert matches[0].get("metadata", {}).get("process_id") == pid, matches[0]
+    return matches[0]
+
+
+def ancestor_chain(nodes, node):
+    """The node followed by each ancestor up to the root, via parent_id."""
+    by_id = tree_by_id(nodes)
+    chain = []
+    current = node
+    seen = set()
+    while current is not None and current["node_id"] not in seen:
+        seen.add(current["node_id"])
+        chain.append(current)
+        current = by_id.get(current.get("parent_id"))
+    return chain
+
+
+def stock_button_in_tree(nodes):
+    """The unique stock container and the unique 详情 button inside it."""
+    containers = [n for n in nodes if n.get("name") == STOCK]
+    assert len(containers) == 1, containers
+    container = containers[0]
+    buttons = [n for n in nodes
+               if n.get("role") == "push_button" and n.get("name") == "详情"
+               and any(a["node_id"] == container["node_id"]
+                       for a in ancestor_chain(nodes, n))]
+    assert len(buttons) == 1, buttons
+    return container, buttons[0]
+
+
+def assert_same_native(actual, expected):
+    """Two observations refer to the same AT-SPI object (not just a name)."""
+    actual_prov = actual.get("provenance") or {}
+    expected_prov = expected.get("provenance") or {}
+    for key in ("bus_name", "object_path"):
+        assert actual_prov.get(key), (key, actual_prov)
+        assert actual_prov.get(key) == expected_prov.get(key), (
+            key, actual_prov.get(key), expected_prov.get(key))
 
 
 # ------------------------------------------------------------ session setup
@@ -304,6 +435,7 @@ def phase_original(out, fixture):
 
             flags = [resource, "--role", LOCATOR["role"], "--name", LOCATOR["name"]]
             ambiguous_capture = out / "cli-ambiguous.png"
+            ambiguous_capture.unlink(missing_ok=True)
             checks = [
                 ("find", ["find", *flags]),
                 ("find-optional", ["find", *flags, "--optional"]),
@@ -363,18 +495,14 @@ def phase_original(out, fixture):
             assert not ambiguous_capture.is_file(), "ambiguous capture must not write a PNG"
 
             stock_png = out / "cli-stock.png"
-            code, payload = run_cli("cli-capture-stock",
-                                    ["capture", *flags, "--in", STOCK, "--out", stock_png])
-            assert code == 0 and stock_png.is_file(), payload
-            summary["cli"]["capture-stock"] = pixel_counts(stock_png)
+            summary["cli"]["capture-stock"] = cli_capture(
+                "cli-capture-stock", [*flags, "--in", STOCK], stock_png)
             assert summary["cli"]["capture-stock"]["stock_pixels"] > 0, summary["cli"]["capture-stock"]
             assert summary["cli"]["capture-stock"]["sales_pixels"] == 0, summary["cli"]["capture-stock"]
 
             sales_png = out / "cli-sales.png"
-            code, payload = run_cli("cli-capture-sales",
-                                    ["capture", *flags, "--in", SALES, "--out", sales_png])
-            assert code == 0 and sales_png.is_file(), payload
-            summary["cli"]["capture-sales"] = pixel_counts(sales_png)
+            summary["cli"]["capture-sales"] = cli_capture(
+                "cli-capture-sales", [*flags, "--in", SALES], sales_png)
             assert summary["cli"]["capture-sales"]["sales_pixels"] > 0, summary["cli"]["capture-sales"]
             assert summary["cli"]["capture-sales"]["stock_pixels"] == 0, summary["cli"]["capture-sales"]
 
@@ -385,8 +513,7 @@ def phase_original(out, fixture):
                 (out / "control-transcript.jsonl").write_text("")
                 client = Control(process, "control-transcript.jsonl")
                 client.data("capabilities")
-                resources = client.data("targets", provider=PROVIDER)["resources"]
-                assert sum(r["resource_id"] == resource for r in resources) == 1, resources
+                register_targets(client, resource, fixture_process.pid)
                 outline = client.data("observe", resource_id=resource, view={"mode": "outline"})
                 observation_id = outline["observation_id"]
                 summary["control"]["outline"] = {
@@ -478,8 +605,7 @@ def phase_original(out, fixture):
                 names = {tool["name"] for tool in listed["tools"]}
                 assert {"control_targets", "control_observe", "control_find", "control_capture"} <= names
                 save("mcp-tools-list.json", listed)
-                targets, _ = client.call("control_targets", {})
-                assert sum(r["resource_id"] == resource for r in targets["resources"]) == 1, targets
+                register_mcp_targets(client, resource, fixture_process.pid)
                 outline, _ = client.call("control_observe", {"resource_id": resource})
                 observation_id = outline["observation_id"]
                 selected = stock_node(outline["nodes"])
@@ -596,6 +722,7 @@ def phase_cases(out, fixture):
             try:
                 app = list_fixture(process.pid)
                 resource = app["resource_id"]
+                register_targets(client, resource, process.pid)
                 outline = client.data("observe", resource_id=resource)
                 found = client.data("find", observation_id=outline["observation_id"],
                                     locator={**LOCATOR, "within": {"name": STOCK}})
@@ -623,6 +750,7 @@ def phase_cases(out, fixture):
             try:
                 app = list_fixture(process.pid)
                 resource = app["resource_id"]
+                register_targets(client, resource, process.pid)
                 outline = client.data("observe", resource_id=resource)
                 found = client.tool("find", observation_id=outline["observation_id"],
                                     locator={**LOCATOR, "within": {"name": STOCK}})
@@ -710,11 +838,9 @@ def phase_reorder(out, fixture):
                 "--in", "乙面板", "--in-role", "panel"])
             assert code == 0 and payload["found"] is True, payload
             png = out / "reorder-cli-before.png"
-            code, payload = run_cli("reorder-cli-before-capture", [
-                "capture", resource, "--role", "push_button", "--name", "详情",
-                "--in", "乙面板", "--in-role", "panel", "--out", png])
-            assert code == 0 and png.is_file(), payload
-            summary["cli_before"] = pixel_counts(png)
+            summary["cli_before"] = cli_capture("reorder-cli-before-capture", [
+                resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel"], png)
             assert summary["cli_before"]["b_pixels"] > 0
             assert summary["cli_before"]["a_pixels"] == 0
 
@@ -730,9 +856,11 @@ def phase_reorder(out, fixture):
                                           "clientInfo": {"name": "t7-reorder", "version": "1"}})
                 client.rpc("notifications/initialized")
                 client.rpc("tools/list", {})
+                register_mcp_targets(client, resource, process.pid)
                 (out / "reorder-control-transcript.jsonl").write_text("")
                 control = Control(control_server, "reorder-control-transcript.jsonl")
                 control.data("capabilities")
+                register_targets(control, resource, process.pid)
 
                 def select_and_capture(label):
                     outline, _ = client.call("control_observe", {"resource_id": resource})
@@ -803,11 +931,9 @@ def phase_reorder(out, fixture):
                 "--in", "乙面板", "--in-role", "panel"])
             assert code == 0 and payload["found"] is True, payload
             png = out / "reorder-cli-after.png"
-            code, payload = run_cli("reorder-cli-after-capture", [
-                "capture", resource, "--role", "push_button", "--name", "详情",
-                "--in", "乙面板", "--in-role", "panel", "--out", png])
-            assert code == 0 and png.is_file(), payload
-            summary["cli_after"] = pixel_counts(png)
+            summary["cli_after"] = cli_capture("reorder-cli-after-capture", [
+                resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel"], png)
             assert summary["cli_after"]["b_pixels"] > 0
             assert summary["cli_after"]["a_pixels"] == 0
             save("phase-reorder-summary.json", summary)
@@ -865,18 +991,13 @@ def outer():
     with tempfile.TemporaryDirectory(prefix="aad-t7-") as temp:
         work = Path(temp)
         capture_helper, xtest_helper = build_helpers(work)
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("AAD_", "DBUS_", "QT_"))
-               and key not in {"NO_AT_BRIDGE", "AT_SPI_BUS_ADDRESS", "WAYLAND_DISPLAY",
-                               "DISPLAY", "XAUTHORITY", "SESSION_MANAGER"}}
+        identity = aad_identity(AAD)
+        save("aad-outer.json", identity)
+        env = phase_env(os.environ, work, AAD)
         env.update({
-            "XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "KDE",
-            "XDG_RUNTIME_DIR": str(work / "runtime"), "XDG_CONFIG_HOME": str(work / "config"),
-            "XDG_CACHE_HOME": str(work / "cache"), "XDG_DATA_HOME": str(work / "data"),
-            "QT_ACCESSIBILITY": "1", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
-            "QT_QPA_PLATFORM": "xcb", "GDK_BACKEND": "x11",
             "AAD_LINUX_CAPTURE_HELPER": str(capture_helper),
             "AAD_LINUX_XTEST_HELPER": str(xtest_helper),
+            "T7_AAD_SHA256": identity["sha256"],
         })
         for directory in ("runtime", "config", "cache", "data"):
             (work / directory).mkdir(mode=0o700)
@@ -903,6 +1024,7 @@ def outer():
 def inside(phase, fixture):
     global OUT
     OUT = Path(os.environ["T7_OUT"]).resolve() if "T7_OUT" in os.environ else OUT
+    record_aad_identity(OUT, phase, AAD, os.environ.get("T7_AAD_SHA256"))
     if phase == "original":
         phase_original(OUT, Path(fixture))
     elif phase == "cases":

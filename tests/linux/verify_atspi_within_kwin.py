@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Read-only AT-SPI `within` lookup on an independent KWin Wayland session.
 
-Run under `dbus-run-session -- /usr/bin/python3 tests/linux/verify_atspi_within_kwin.py`.
+Run it through the pwsh7 dispatcher, which holds the exclusive GUI lock and
+starts the private D-Bus session:
+
+    pwsh -File tests/linux/verify-atspi-within.ps1 -Suite KWin -Artifacts /path/to/T7
+
 No capture and no input are attempted: this only records what `aad find` sees
 through the accessibility bus under Wayland.  The within-cases fixture is
 reused from $OMEM_ARTIFACTS/fixtures/within-cases after verify_atspi_within.py
@@ -15,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from verify_atspi_within import ancestor_chain, assert_same_native, stock_button_in_tree
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -126,6 +132,7 @@ def main():
         code, describe, raw = aad("describe", resource)
         save("kwin-describe.json", {"exit": code, "stdout": raw.stdout, "stderr": raw.stderr})
         assert code == 0, raw.stdout
+        assert describe.get("truncated") is not True, describe.get("truncation_reasons")
         tree = describe["nodes"]
         save("kwin-tree.json", [[n["node_id"], n["parent_id"], n["role"], n["name"]] for n in tree])
 
@@ -141,6 +148,13 @@ def main():
                                       "stderr": stock_raw.stderr})
         assert stock_code == 0 and stock["found"] is True, stock
         assert stock["node"]["name"] == "详情", stock
+        # describe and find are separate observations, so node_id is not shared.
+        # Prove the hit is the button under the unique stock container by its
+        # native AT-SPI identity (bus_name + object_path), and save the chain.
+        container, expected_button = stock_button_in_tree(tree)
+        assert_same_native(stock["node"], expected_button)
+        chain = ancestor_chain(tree, expected_button)
+        assert container["node_id"] in {n["node_id"] for n in chain}, chain
 
         missing_code, missing, missing_raw = aad("find", *flags, "--in", "不存在的面板")
         save("kwin-find-missing.json", {"exit": missing_code, "stdout": missing_raw.stdout,
@@ -154,6 +168,16 @@ def main():
             "tree": [[n["node_id"], n["parent_id"], n["role"], n["name"]] for n in tree],
             "bare": bare["error"],
             "stock": stock,
+            "stock_container": {
+                "node_id": container["node_id"], "name": container["name"],
+                "provenance": container.get("provenance"),
+            },
+            "stock_expected_button": {
+                "node_id": expected_button["node_id"],
+                "provenance": expected_button.get("provenance"),
+                "ancestor_chain": [[n["node_id"], n["role"], n["name"]] for n in chain],
+            },
+            "stock_found_provenance": stock["node"].get("provenance"),
             "missing": missing["error"],
         })
     finally:
