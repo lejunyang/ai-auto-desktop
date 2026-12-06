@@ -675,25 +675,22 @@ impl Recorder {
         // Passive stack evidence: enabling the debugger makes request initiators
         // carry call frames. Async chains stay shallow and bounded; a session
         // that refuses the capability records unsupported stacks instead.
-        match client.session_command(
+        if let Ok(debugger) = client.session_command(
             session_arg(session),
             "Debugger.enable",
             json!({"maxScriptsCacheSize":8*1024*1024}),
         ) {
-            Ok(debugger) => {
-                let _ = client.session_command(
-                    session_arg(session),
-                    "Debugger.setAsyncCallStackDepth",
-                    json!({"maxDepth":8}),
-                );
-                self.debugger_ready
-                    .insert((page_id.clone(), session.to_string()));
-                if let Some(id) = debugger["debuggerId"].as_str() {
-                    self.debugger_ids
-                        .insert((page_id.clone(), session.to_string()), id.to_string());
-                }
+            let _ = client.session_command(
+                session_arg(session),
+                "Debugger.setAsyncCallStackDepth",
+                json!({"maxDepth":8}),
+            );
+            self.debugger_ready
+                .insert((page_id.clone(), session.to_string()));
+            if let Some(id) = debugger["debuggerId"].as_str() {
+                self.debugger_ids
+                    .insert((page_id.clone(), session.to_string()), id.to_string());
             }
-            Err(_) => {}
         }
         client.session_command(
             session_arg(session),
