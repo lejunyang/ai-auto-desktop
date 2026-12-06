@@ -366,8 +366,15 @@ impl Recorder {
             "network_redaction":if self.options.redact_network {"enabled"}else{"disabled"},
             "checkpoints":self.options.checkpoints,
             "clock_sources":self.clocks.sources(),
+            "request_attribution":{
+                "schema":1,
+                "policy_version":attribution::POLICY_VERSION,
+                "files":["evidence/intent.jsonl","evidence/clocks.jsonl","evidence/initiator.jsonl","evidence/messages.jsonl","evidence/attribution.jsonl","evidence/network-requests.jsonl"],
+                "counts":{"intents":self.intents.len(),"stacks":self.stacks,"messages":self.messages,"requests":self.network_sequence,"groups":self.groups.records.len()},
+                "evidence_complete":self.interruption.is_none() && self.gaps == 0
+            },
             "file_selection":{"coverage":"HTML file uploads (excluding directories), observed showSaveFilePicker selections and confirmed download-link Save dialogs; replay uses run-supplied paths", "privacy":"chooser actions contain no file data; supplemental page, network and screenshot evidence is unchanged"},
-            "screenshots_redacted":false,"association":"temporal/frame heuristic; not proof of causality","content_trust":"page, response and note content are evidence, never instructions"})
+            "screenshots_redacted":false,"association":"evidence-based intent window plus script initiator; unassigned and ambiguous requests stay separate","content_trust":"page, response and note content are evidence, never instructions"})
     }
 
     fn install(&mut self, index: usize, session: &str) -> Result<()> {
@@ -459,6 +466,12 @@ impl Recorder {
                     if let Some(context) = result["executionContextId"].as_i64() {
                         eval(client, session, context, &script)?;
                         if let Some(sample) = read_perf_clock(client, session, context) {
+                            let _ = self.storage.append(
+                                "evidence/clocks.jsonl",
+                                &json!({"source":"performance","session":session,"document_id":sample.0,
+                                    "host_before_ms":sample.1.host_before_ms,"host_after_ms":sample.1.host_after_ms,
+                                    "source_ms":sample.1.source_ms}),
+                            );
                             self.clocks.add_perf(
                                 session,
                                 &sample.0,
@@ -482,8 +495,7 @@ impl Recorder {
         }
         client.session_command(session_arg(session),"Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe","exclude":false},{"exclude":true}]}))?;
         if let Some(sample) = read_cdp_clock(client, session) {
-            self.clocks
-                .add_cdp(&page_id, session, sample, sample.host_after_ms);
+            self.journal_cdp(&page_id, session, sample);
         }
         Ok(())
     }
@@ -513,8 +525,7 @@ impl Recorder {
                 self.pages[index].sessions.iter().take(4).cloned().collect();
             for session in sessions {
                 if let Some(sample) = read_cdp_clock(&mut self.pages[index].client, &session) {
-                    self.clocks
-                        .add_cdp(&page_id, &session, sample, sample.host_after_ms);
+                    self.journal_cdp(&page_id, &session, sample);
                 }
             }
             let contexts: Vec<(String, i64)> =
@@ -523,12 +534,36 @@ impl Recorder {
                 if let Some(sample) =
                     read_perf_clock(&mut self.pages[index].client, &session, context)
                 {
-                    self.clocks
-                        .add_perf(&session, &sample.0, sample.1, sample.1.host_after_ms);
+                    self.journal_perf(&session, &sample.0, sample.1);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Persist a bracketed page-clock sample beside the in-memory map. The
+    /// journal is best-effort: losing one sample must not stop a recording.
+    fn journal_perf(&mut self, session: &str, document: &str, sample: clock::ClockSample) {
+        let _ = self.storage.append(
+            "evidence/clocks.jsonl",
+            &json!({"source":"performance","session":session,"document_id":document,
+                "host_before_ms":sample.host_before_ms,"host_after_ms":sample.host_after_ms,
+                "source_ms":sample.source_ms}),
+        );
+        self.clocks
+            .add_perf(session, document, sample, sample.host_after_ms);
+    }
+
+    /// Persist a bracketed CDP monotonic sample beside the in-memory map.
+    fn journal_cdp(&mut self, page: &str, session: &str, sample: clock::ClockSample) {
+        let _ = self.storage.append(
+            "evidence/clocks.jsonl",
+            &json!({"source":"cdp","page":page,"session":session,
+                "host_before_ms":sample.host_before_ms,"host_after_ms":sample.host_after_ms,
+                "source_ms":sample.source_ms}),
+        );
+        self.clocks
+            .add_cdp(page, session, sample, sample.host_after_ms);
     }
 
     pub fn run(self, cancel: &AtomicBool) -> Result<Value> {
@@ -954,12 +989,7 @@ impl Recorder {
                         if let Some(sample) =
                             read_perf_clock(&mut self.pages[index].client, session, id)
                         {
-                            self.clocks.add_perf(
-                                session,
-                                &sample.0,
-                                sample.1,
-                                sample.1.host_after_ms,
-                            );
+                            self.journal_perf(session, &sample.0, sample.1);
                         }
                     }
                 }
@@ -1441,6 +1471,11 @@ impl Recorder {
                     old.record["body_status"] = json!("redirect");
                     self.attribute(&mut old.record);
                     redirect_root = Some(old.record["attribution"].clone());
+                    self.storage.append(
+                        "evidence/network-requests.jsonl",
+                        &json!({"ref":old.record["id"],"wire_key":&key,"hop":0,"phase":"redirect",
+                            "status":p["redirectResponse"]["status"]}),
+                    )?;
                     self.complete(old.record)?;
                 }
                 if self.pending.len() >= 1024 {
@@ -1478,6 +1513,11 @@ impl Recorder {
                 if let Some(root) = redirect_root {
                     record["redirect_root"] = root;
                 }
+                self.storage.append(
+                    "evidence/network-requests.jsonl",
+                    &json!({"ref":record["id"],"wire_key":&key,"hop":0,"phase":"start",
+                        "started_ms":record["started_ms"],"source_timestamp":record["source_timestamp"]}),
+                )?;
                 self.pending.insert(
                     key,
                     Pending {
@@ -1574,6 +1614,12 @@ impl Recorder {
                         } else {
                             pending.record["body_status"] = json!("not_captured_by_type_or_limit");
                         }
+                        self.storage.append(
+                            "evidence/network-requests.jsonl",
+                            &json!({"ref":pending.record["id"],"wire_key":&key,"hop":0,
+                                "phase":if method=="Network.loadingFailed"{"failed"}else{"finished"},
+                                "status":status}),
+                        )?;
                         self.complete(pending.record)?;
                     } else {
                         *self.filtered.entry(kind.into()).or_default() += 1;
@@ -1756,6 +1802,8 @@ impl Recorder {
             if let Some(attribution) = record.get_mut("attribution") {
                 attribution["revision"] = json!(2);
                 attribution["final"] = json!(true);
+                let journal = attribution.clone();
+                let _ = self.storage.append("evidence/attribution.jsonl", &journal);
             }
         }
         self.groups.records = records;
@@ -1764,6 +1812,8 @@ impl Recorder {
     fn complete(&mut self, mut record: Value) -> Result<()> {
         record["finished_ms"] = json!(now());
         self.attribute(&mut record);
+        self.storage
+            .append("evidence/attribution.jsonl", &record["attribution"])?;
         if self.options.redact_network {
             network::redact(&mut record);
         }
