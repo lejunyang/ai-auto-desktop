@@ -152,6 +152,8 @@ mod tests {
     const WAIT_ERROR: &str = r#"{"code":"STEP.CHECK_FAILED","message":"wait_validation 等待「校验完成」出现，2 秒内未满足","effect":"not_applied","details":{"wait":{"reason":"timeout","budget_ms":2000,"field":"validation_complete","locator":{"name":"校验完成"},"property":"present","expected":true}}}"#;
     // A journal from before waits carried details: same failure, no wait.
     const OLD_ERROR: &str = r#"{"code":"STEP.CHECK_FAILED","message":"field validation_complete did not match the expected value","effect":"not_applied"}"#;
+    // The workflow's cleanup wait runs out too, but its handler absorbs it.
+    const CLEANUP_WAIT_ERROR: &str = r#"{"code":"STEP.CHECK_FAILED","message":"wait_cleanup 等待「清理完成」出现，2 秒内未满足","effect":"not_applied","details":{"wait":{"reason":"timeout","budget_ms":2000,"field":"cleanup_complete","locator":{"name":"清理完成"},"property":"present","expected":true}}}"#;
 
     fn event(seq: u64, kind: &str, payload: &str) -> String {
         format!(
@@ -386,5 +388,170 @@ mod tests {
         assert_eq!(result["last_action_error"]["step"], "rec2");
         assert!(result["last_action_error"].get("wait").is_none());
         assert!(result.get("stopped_because").is_none());
+    }
+
+    #[test]
+    fn a_failed_body_with_an_absorbed_cleanup_timeout_still_stops_on_the_wait() {
+        // The body wait is unhandled, so the run ends on it. The cleanup wait
+        // that also runs out is absorbed by its own handler; it stays history
+        // and must not hide why the run stopped.
+        let events = [
+            event(1, "run.started", r#"{"plan_digest":"d"}"#),
+            event(
+                2,
+                "step.started",
+                r#"{"id":"wait_main","type":"action","path":"$.steps[0]"}"#,
+            ),
+            event(
+                3,
+                "action.started",
+                r#"{"id":"wait_main","uses":"control.session.read@1"}"#,
+            ),
+            event(
+                4,
+                "action.failed",
+                &format!(
+                    r#"{{"id":"wait_main","uses":"control.session.read@1","error":{WAIT_ERROR}}}"#
+                ),
+            ),
+            event(
+                5,
+                "step.finished",
+                r#"{"id":"wait_main","status":"failed","elapsed_ms":2001}"#,
+            ),
+            event(6, "cleanup.started", r#"{"id":"$workflow"}"#),
+            event(
+                7,
+                "step.started",
+                r#"{"id":"wait_cleanup","type":"action","path":"$.finally[0]"}"#,
+            ),
+            event(
+                8,
+                "action.started",
+                r#"{"id":"wait_cleanup","uses":"control.session.read@1"}"#,
+            ),
+            event(
+                9,
+                "action.failed",
+                &format!(
+                    r#"{{"id":"wait_cleanup","uses":"control.session.read@1","error":{CLEANUP_WAIT_ERROR}}}"#
+                ),
+            ),
+            event(
+                10,
+                "handler.started",
+                r#"{"id":"wait_cleanup","mode":"continue"}"#,
+            ),
+            event(
+                11,
+                "handler.finished",
+                r#"{"id":"wait_cleanup","absorbed":true}"#,
+            ),
+            event(12, "cleanup.finished", r#"{"id":"$workflow","ok":true}"#),
+            event(
+                13,
+                "run.finished",
+                &format!(r#"{{"status":"failed","error":{WAIT_ERROR}}}"#),
+            ),
+        ];
+        let result = inspect_events(&events);
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["stopped_because"], "wait_timeout");
+        // The absorbed cleanup failure remains the latest historical error.
+        assert_eq!(result["last_action_error"]["step"], "wait_cleanup");
+        assert_eq!(result["last_action_error"]["wait"]["reason"], "timeout");
+    }
+
+    // A provider that always reports the same wait running out, standing in for
+    // the read step while the real engine and the real review path run.
+    struct WaitProvider {
+        manifest: aad_plugin::CapabilityManifest,
+    }
+
+    impl WaitProvider {
+        fn new() -> Self {
+            let actions = json!({
+                "wait": {"contract_major": 1, "effect": {"default_class": "read_only"}}
+            });
+            let document = aad_plugin::manifest::document(
+                "fixture",
+                actions.as_object().cloned().unwrap_or_default(),
+            );
+            Self {
+                manifest: aad_plugin::manifest::parse(&document).expect("fixture manifest"),
+            }
+        }
+    }
+
+    impl aad_runtime::Provider for WaitProvider {
+        fn manifest(&self) -> &aad_plugin::CapabilityManifest {
+            &self.manifest
+        }
+
+        fn invoke(
+            &self,
+            _action: &str,
+            _args: Value,
+            _timeout: Option<std::time::Duration>,
+        ) -> Result<Value, aad_core::AutomationError> {
+            let details = json!({"wait": {"reason": "timeout", "budget_ms": 2000,
+                "field": "validation_complete", "locator": {"name": "校验完成"},
+                "property": "present", "expected": true}});
+            Err(aad_core::AutomationError::new(
+                "STEP.CHECK_FAILED",
+                "wait_validation 等待「校验完成」出现，2 秒内未满足",
+            )
+            .with_effect("not_applied")
+            .with_details(details.as_object().cloned().unwrap_or_default()))
+        }
+    }
+
+    #[test]
+    fn a_real_run_and_review_report_the_body_wait_as_the_stop_reason() {
+        let workflow = aad_core::compile_descriptor(
+            json!({
+                "apiVersion": "ai-auto-desktop.dev/v1alpha1",
+                "kind": "Workflow",
+                "metadata": {"name": "wait-stop-reason", "version": "1.0.0"},
+                "budgets": {"max_duration": "30s", "max_executed_steps": 10},
+                "steps": [{
+                    "id": "wait_main", "type": "action", "uses": "fixture.wait@1", "with": {},
+                    "effect": {"class": "read_only"}
+                }],
+                "finally": [{
+                    "id": "wait_cleanup", "type": "action", "uses": "fixture.wait@1", "with": {},
+                    "effect": {"class": "read_only"},
+                    "on_error": {
+                        "match": {"codes": ["STEP.CHECK_FAILED"]},
+                        "steps": [],
+                        "outcome": {"mode": "continue"}
+                    }
+                }]
+            }),
+            None,
+        )
+        .expect("fixture workflow compiles");
+
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join("run.ndjson");
+        let sink = aad_runtime::NdjsonSink::new(std::fs::File::create(&journal).unwrap());
+        let mut providers = aad_runtime::ProviderRegistry::new();
+        providers.insert(std::sync::Arc::new(WaitProvider::new()));
+        let run = aad_runtime::run(
+            &workflow,
+            aad_runtime::RunOptions::default()
+                .with_providers(providers)
+                .with_sink(std::sync::Arc::new(sink)),
+        );
+        assert_eq!(run.status, aad_runtime::RunStatus::Failed);
+        assert_eq!(
+            run.error.as_ref().unwrap().message,
+            "wait_validation 等待「校验完成」出现，2 秒内未满足"
+        );
+
+        let result = review(&journal).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["stopped_because"], "wait_timeout");
+        assert_eq!(result["last_action_error"]["step"], "wait_cleanup");
     }
 }
