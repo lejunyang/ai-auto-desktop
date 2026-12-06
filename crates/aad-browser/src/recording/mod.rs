@@ -375,8 +375,14 @@ fn target_session(
     current_session: &str,
     parent_id: &Value,
 ) -> Option<String> {
-    let Some(wanted) = parent_id["debuggerId"].as_str() else {
-        return Some(current_session.to_string());
+    let wanted = match parent_id.get("debuggerId") {
+        // An omitted or null id names the debugger that produced the
+        // reference, i.e. the current session.
+        None | Some(Value::Null) => return Some(current_session.to_string()),
+        Some(Value::String(id)) => id,
+        // A present but wrong-typed id is malformed; do not silently treat it
+        // as absent and ask the current session.
+        Some(_) => return None,
     };
     debugger_ids
         .iter()
@@ -429,12 +435,25 @@ where
             chain.status = "truncated";
             break;
         }
+        // Every segment is a `Runtime.StackTrace`, which requires a
+        // `callFrames` array. A malformed segment is not a resolved caller.
+        if !current["callFrames"].is_array() {
+            chain.status = "unresolved";
+            break;
+        }
         chain.frames += current["callFrames"].as_array().map(Vec::len).unwrap_or(0);
         if chain.frames > 64 {
             chain.status = "truncated";
             break;
         }
         if let Some(parent) = current.get("parent").filter(|value| !value.is_null()) {
+            // An inline parent is a `Runtime.StackTrace` too; without
+            // `callFrames` it is malformed, so keep the chain unresolved
+            // instead of counting it as a zero-frame caller.
+            if !(parent.is_object() && parent["callFrames"].is_array()) {
+                chain.status = "unresolved";
+                break;
+            }
             chain.parented = true;
             if is_timer_description(&parent["description"]) {
                 chain.timer = true;
@@ -490,6 +509,60 @@ where
         }
     }
     chain
+}
+
+/// Resolve an initiator's async chain while recording each
+/// `Debugger.getStackTrace` query with the session it targeted, the exact
+/// `StackTraceId` sent and the raw answer. `fetch` performs the protocol call
+/// for a target session; keeping it separate lets the chain be driven by a
+/// fixture and the query rows persisted and read back.
+fn resolve_async_chain<F>(
+    initiator: &Value,
+    ready: bool,
+    debugger_ids: &HashMap<(String, String), String>,
+    page: &str,
+    session: &str,
+    mut fetch: F,
+) -> (ParentChain, Vec<Value>)
+where
+    F: FnMut(&str, &Value) -> std::result::Result<Value, String>,
+{
+    let mut queries = Vec::new();
+    // A parent reference without a `debuggerId` names the debugger that
+    // produced it, which is the session of the previous segment. Track that
+    // session so a chain crossing targets does not keep asking the first.
+    let mut active_session = session.to_string();
+    let chain = resolve_parent_chain(initiator, ready, |parent_id| {
+        let stack_trace_id = stack_trace_id(parent_id);
+        let Some(target) = target_session(debugger_ids, page, &active_session, parent_id) else {
+            queries.push(json!({
+                "page":page,"session":session,"target_session":Value::Null,
+                "stack_trace_id":stack_trace_id,
+                "status":"unknown_debugger"
+            }));
+            return Err("unknown_debugger".to_string());
+        };
+        match fetch(&target, &stack_trace_id) {
+            Ok(response) => {
+                queries.push(json!({
+                    "page":page,"session":session,"target_session":target,
+                    "stack_trace_id":stack_trace_id,
+                    "status":"ok","response":response
+                }));
+                active_session = target;
+                Ok(response)
+            }
+            Err(error) => {
+                queries.push(json!({
+                    "page":page,"session":session,"target_session":target,
+                    "stack_trace_id":stack_trace_id,
+                    "status":"error","error":error
+                }));
+                Err("error".to_string())
+            }
+        }
+    });
+    (chain, queries)
 }
 
 /// A stable identity for a call site, used to spot a repeating background
@@ -1355,46 +1428,24 @@ impl Recorder {
         // bounds below; the resident template cache and the storage byte budget
         // are what bound memory, so a long run of background traffic cannot
         // starve a later action's stack.
-        let mut queries = Vec::new();
-        // A parent reference without a `debuggerId` names the debugger that
-        // produced it, which is the session of the previous segment. Track that
-        // session so a chain crossing targets does not keep asking the first.
-        let mut active_session = session.to_string();
-        let chain = resolve_parent_chain(initiator, ready, |parent_id| {
-            let stack_trace_id = stack_trace_id(parent_id);
-            let Some(target) = target_session(&self.debugger_ids, page, &active_session, parent_id)
-            else {
-                queries.push(json!({
-                    "page":page,"session":session,"target_session":Value::Null,
-                    "stack_trace_id":stack_trace_id,
-                    "status":"unknown_debugger"
-                }));
-                return Err("unknown_debugger".to_string());
-            };
-            match self.pages[index].client.session_command(
-                session_arg(&target),
-                "Debugger.getStackTrace",
-                json!({"stackTraceId":stack_trace_id.clone()}),
-            ) {
-                Ok(response) => {
-                    queries.push(json!({
-                        "page":page,"session":session,"target_session":target,
-                        "stack_trace_id":stack_trace_id,
-                        "status":"ok","response":response
-                    }));
-                    active_session = target;
-                    Ok(response)
-                }
-                Err(error) => {
-                    queries.push(json!({
-                        "page":page,"session":session,"target_session":target,
-                        "stack_trace_id":stack_trace_id,
-                        "status":"error","error":error.to_string()
-                    }));
-                    Err("error".to_string())
-                }
-            }
-        });
+        let debugger_ids = &self.debugger_ids;
+        let client = &mut self.pages[index].client;
+        let (chain, queries) = resolve_async_chain(
+            initiator,
+            ready,
+            debugger_ids,
+            page,
+            session,
+            |target, id| {
+                client
+                    .session_command(
+                        session_arg(target),
+                        "Debugger.getStackTrace",
+                        json!({"stackTraceId":id.clone()}),
+                    )
+                    .map_err(|error| error.to_string())
+            },
+        );
         let source = if chain.timer {
             "timer"
         } else if chain.parented {
@@ -4850,6 +4901,17 @@ mod checkpoint_export_tests {
             ),
             None
         );
+        // A present but wrong-typed id is malformed; it must not be treated as
+        // absent and defaulted to the current session.
+        assert_eq!(
+            target_session(
+                &ids,
+                "page",
+                "session",
+                &json!({"id": "p", "debuggerId": 7})
+            ),
+            None
+        );
     }
 
     #[test]
@@ -4914,6 +4976,175 @@ mod checkpoint_export_tests {
         assert_eq!(chain.status, "truncated");
         assert_eq!(chain.unresolved.len(), 1);
         assert_eq!(chain.resolved.len(), 4);
+    }
+
+    #[test]
+    fn an_inline_parent_without_call_frames_is_not_a_complete_chain() {
+        // The exact negative sample: a queried parent whose inline parent is an
+        // empty object. `Runtime.StackTrace` requires `callFrames`, so this is
+        // unresolved, never a complete zero-frame chain.
+        let initiator = json!({"stack": {
+            "callFrames": [],
+            "parentId": {"id": "p1", "debuggerId": "dbg"}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| {
+            Ok(json!({"stackTrace": {"callFrames": [], "parent": {}}}))
+        });
+        assert_eq!(chain.status, "unresolved");
+        assert_eq!(chain.frames, 0);
+        assert_eq!(chain.resolved.len(), 1);
+    }
+
+    #[test]
+    fn a_repeated_parent_reference_truncates_at_the_query_budget() {
+        // The same `parentId` handed back on every answer is a cycle. The walk
+        // stays bounded by the query budget, records one query row per lookup,
+        // and keeps the id unresolved.
+        let initiator = json!({"stack": {
+            "callFrames": [],
+            "parentId": {"id": "loop", "debuggerId": "dbg"}
+        }});
+        let mut debugger_ids = HashMap::new();
+        debugger_ids.insert(
+            ("page".to_string(), "session".to_string()),
+            "dbg".to_string(),
+        );
+        let (chain, rows) = resolve_async_chain(
+            &initiator,
+            true,
+            &debugger_ids,
+            "page",
+            "session",
+            |_, id| {
+                Ok(json!({"stackTrace": {
+                    "callFrames": [],
+                    "parentId": {"id": id["id"].clone(), "debuggerId": "dbg"}
+                }}))
+            },
+        );
+        assert_eq!(rows.len(), 4);
+        assert_eq!(chain.status, "truncated");
+        assert_eq!(chain.unresolved.len(), 1);
+        assert_eq!(chain.unresolved[0]["id"], "loop");
+        assert_eq!(chain.resolved.len(), 4);
+    }
+
+    #[test]
+    fn an_unknown_debugger_query_is_recorded_without_a_target() {
+        // A referenced id the recorder never saw is unresolved; the query row
+        // keeps the exact `StackTraceId` and records no target session.
+        let initiator = json!({"stack": {
+            "callFrames": [],
+            "parentId": {"id": "p1", "debuggerId": "dbg-x"}
+        }});
+        let (chain, rows) = resolve_async_chain(
+            &initiator,
+            true,
+            &HashMap::new(),
+            "page",
+            "session-a",
+            |_, _| unreachable!("an unknown debugger must not be queried"),
+        );
+        assert_eq!(chain.status, "unresolved");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "unknown_debugger");
+        assert_eq!(rows[0]["target_session"], Value::Null);
+        assert_eq!(rows[0]["stack_trace_id"]["debuggerId"], "dbg-x");
+    }
+
+    #[test]
+    fn an_async_chain_query_is_persisted_and_can_be_read_back() {
+        // Drive the actual capture helper with a protocol fixture: the first
+        // parent omits `debuggerId` (ask the producing session), the answer
+        // hands back an explicit id owned by another session, then the chain
+        // ends inline. Every query row keeps its target, the exact
+        // `StackTraceId` sent and the raw answer.
+        let initiator = json!({"stack": {
+            "callFrames": [{"scriptId": "1"}],
+            "parentId": {"id": "p1"}
+        }});
+        let mut debugger_ids = HashMap::new();
+        debugger_ids.insert(
+            ("page".to_string(), "session-a".to_string()),
+            "dbg-a".to_string(),
+        );
+        debugger_ids.insert(
+            ("page".to_string(), "session-b".to_string()),
+            "dbg-b".to_string(),
+        );
+        let mut fetched = Vec::new();
+        let (chain, queries) = resolve_async_chain(
+            &initiator,
+            true,
+            &debugger_ids,
+            "page",
+            "session-a",
+            |target, stack_trace_id| {
+                fetched.push((target.to_string(), stack_trace_id.clone()));
+                match stack_trace_id["id"].as_str() {
+                    Some("p1") => Ok(json!({"stackTrace": {
+                        "callFrames": [{"scriptId": "2"}],
+                        "parentId": {"id": "p2", "debuggerId": "dbg-b"}
+                    }})),
+                    Some("p2") => Ok(json!({"stackTrace": {
+                        "callFrames": [{"scriptId": "3"}],
+                        "parent": {"description": "setTimeout", "callFrames": []}
+                    }})),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        assert_eq!(chain.status, "complete");
+        assert_eq!(chain.resolved.len(), 2);
+        assert!(chain.timer);
+        // The omitted id asked the current session and never sent
+        // `debuggerId: null`; the explicit id asked the mapped session.
+        assert_eq!(fetched[0].0, "session-a");
+        assert!(fetched[0].1.get("debuggerId").is_none());
+        assert_eq!(fetched[1].0, "session-b");
+        assert_eq!(fetched[1].1["debuggerId"], "dbg-b");
+
+        // Persist through the recorder's own append path, then read back.
+        let out = std::env::temp_dir().join(format!("aad-stack-queries-{}", uuid::Uuid::new_v4()));
+        let options = Options {
+            port: 0,
+            page: String::new(),
+            out: out.clone(),
+            seconds: 0,
+            redact_network: true,
+            screenshots: false,
+            body_limit: 0,
+            max_bytes: 1048576,
+            follow_popups: false,
+            checkpoints: false,
+        };
+        let mut storage = storage::Storage::new(&options).unwrap();
+        for query in &queries {
+            storage
+                .append("evidence/stack-queries.jsonl", query)
+                .unwrap();
+        }
+        let rows: Vec<Value> = std::fs::read_to_string(out.join("evidence/stack-queries.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        std::fs::remove_dir_all(out).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], "ok");
+        assert_eq!(rows[0]["target_session"], "session-a");
+        assert_eq!(rows[0]["stack_trace_id"]["id"], "p1");
+        assert!(rows[0]["stack_trace_id"].get("debuggerId").is_none());
+        assert_eq!(
+            rows[0]["response"]["stackTrace"]["callFrames"][0]["scriptId"],
+            "2"
+        );
+        assert_eq!(rows[1]["target_session"], "session-b");
+        assert_eq!(rows[1]["stack_trace_id"]["debuggerId"], "dbg-b");
+        assert_eq!(
+            rows[1]["response"]["stackTrace"]["parent"]["description"],
+            "setTimeout"
+        );
     }
 
     #[test]
