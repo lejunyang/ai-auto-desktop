@@ -803,11 +803,19 @@ test('an async initiator chain is captured from a real page', async () => {
     assert.ok(request,'the async request must be recorded');
     assert.ok(request.stack_ref,'the request must point at its stack evidence');
     // A parent lookup is only written when Chromium externalises a parent
-    // stack. When it does, every row must carry the response and its session.
+    // stack. The local Chromium inlines the promise chain, so an empty file is
+    // expected here; a target Chromium that emits `parentId` is still pending.
+    // When a row exists, its raw response must satisfy Runtime.StackTrace.
     const queries=await jsonl(join(out,'evidence','stack-queries.jsonl')).catch(()=>[]);
     for(const query of queries){
-      assert.ok(query.stack_trace_id?.debuggerId,JSON.stringify(query));
-      if(query.status==='ok') assert.ok(query.response?.stackTrace,JSON.stringify(query));
+      assert.ok(query.stack_trace_id?.id,JSON.stringify(query));
+      if(query.status==='ok'){
+        assert.ok(Array.isArray(query.response?.stackTrace?.callFrames),JSON.stringify(query));
+      }else if(query.status==='error'){
+        assert.ok(query.error,JSON.stringify(query));
+      }else{
+        assert.equal(query.status,'unknown_debugger',JSON.stringify(query));
+      }
     }
   } finally {
     if(recorder) await recorder;
