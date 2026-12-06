@@ -1846,7 +1846,7 @@ impl Recorder {
             };
             if let Some(step) = self.steps.get_mut(step) {
                 if step.network.len() < 60 {
-                    step.network.push(json!({"ref":record["id"],"method":record["request"]["method"],"url":record["request"]["url"],"route":network::route(record["request"]["url"].as_str().unwrap_or("")),"status":record["response"]["status"],"count":record["count"],"body_status":record["body_status"],"polling":record["polling"]["state"],"attribution":{"state":record["attribution"]["state"],"confidence":record["attribution"]["confidence"],"reasons":record["attribution"]["reasons"]},"result":network::business_summary(&record["body"])}));
+                    step.network.push(json!({"ref":record["id"],"method":record["request"]["method"],"url":record["request"]["url"],"route":network::route(record["request"]["url"].as_str().unwrap_or("")),"type":record["type"],"status":record["response"]["status"],"count":record["count"],"body_status":record["body_status"],"lifecycle":lifecycle_state(&record),"polling":record["polling"]["state"],"attribution":{"state":record["attribution"]["state"],"confidence":record["attribution"]["confidence"],"reasons":record["attribution"]["reasons"]},"result":network::business_summary(&record["body"])}));
                 }
             }
         }
@@ -2702,6 +2702,18 @@ fn lifecycle_label(record: &Value) -> &'static str {
         Some("redirect") => "重定向",
         Some("session_ended_before_completion") | Some("pending_timeout") => "未完成",
         _ => "完成",
+    }
+}
+
+/// Machine-readable lifecycle for exported step summaries and wait candidates.
+fn lifecycle_state(record: &Value) -> &'static str {
+    if record["error"].is_string() {
+        return "failed";
+    }
+    match record["body_status"].as_str() {
+        Some("redirect") => "redirect",
+        Some("session_ended_before_completion") | Some("pending_timeout") => "unfinished",
+        _ => "finished",
     }
 }
 

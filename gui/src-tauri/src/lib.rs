@@ -568,6 +568,7 @@ mod tests {
             check: None,
             input: None,
             note: None,
+            request_wait_candidates: Vec::new(),
         }
     }
 

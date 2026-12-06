@@ -99,6 +99,11 @@ pub struct Step {
     /// What a person wrote about the step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Evidence-backed suggestions for a request to wait for after this step.
+    /// They are advisory: replay keeps its current behaviour unless a person
+    /// edits the workflow to consume one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_wait_candidates: Vec<Value>,
 }
 
 fn invalid(message: impl Into<String>) -> AutomationError {
@@ -903,6 +908,7 @@ pub fn from_windows_capture(
         check: None,
         input,
         note: captured["summary"].as_str().map(str::to_string),
+        request_wait_candidates: Vec::new(),
     })
 }
 
@@ -999,6 +1005,14 @@ pub fn workflow(name: &str, steps: &[Step]) -> Result<Value> {
             "risk": risk,
         }));
     }
+    // Request-wait suggestions stay advisory metadata: they follow the final
+    // step id but never enter the executed `with.step` contract.
+    let mut advisories = BTreeMap::new();
+    for step in steps {
+        if !step.request_wait_candidates.is_empty() {
+            advisories.insert(step.id.clone(), json!(step.request_wait_candidates));
+        }
+    }
     let mut document = json!({
         "apiVersion": API_VERSION,
         "kind": "Workflow",
@@ -1010,6 +1024,9 @@ pub fn workflow(name: &str, steps: &[Step]) -> Result<Value> {
         "budgets": {"max_duration": "10m", "max_executed_steps": steps.len()},
         "steps": compiled,
     });
+    if !advisories.is_empty() {
+        document["metadata"]["annotations"] = json!({"request_wait_candidates": advisories});
+    }
     if !inputs.is_empty() {
         document["inputs"] = json!(inputs);
     }
@@ -1176,5 +1193,23 @@ mod tests {
         assert_eq!(budget(Duration::from_millis(500)), "500 毫秒");
         assert_eq!(budget(Duration::from_millis(1500)), "1.5 秒");
         assert_eq!(budget(Duration::from_millis(1250)), "1.25 秒");
+    }
+
+    #[test]
+    fn request_wait_candidates_land_in_workflow_annotations() {
+        let step: Step = serde_json::from_value(json!({
+            "id": "rec1",
+            "app": {"provider": "browser.cdp", "url": "https://example.test/checkout"},
+            "locator": {"role": "button", "name": "Pay"},
+            "action": {"type": "click"},
+            "request_wait_candidates": [{"schema": 1, "id": "wait-rec1-req-1"}],
+        }))
+        .unwrap();
+        let document = workflow("recorded", &[step]).unwrap();
+        assert_eq!(
+            document["metadata"]["annotations"]["request_wait_candidates"]["rec1"][0]["id"],
+            "wait-rec1-req-1"
+        );
+        assert!(document["steps"][0]["with"]["step"]["request_wait_candidates"].is_array());
     }
 }
