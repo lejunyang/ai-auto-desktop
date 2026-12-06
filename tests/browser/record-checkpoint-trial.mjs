@@ -449,14 +449,14 @@ try {
   });
   assert.notEqual(rebind.marks[0].result.exit_code, 0);
   assert.equal(rebind.marks[0].json.error.code, 'RECORDING.CHECKPOINT_UNBOUND');
-  assert.equal(rebind.marks[0].json.error.details.reason.code, 'CONTROL.NOT_FOUND');
+  assert.equal(rebind.marks[0].json.error.reason.code, 'CONTROL.NOT_FOUND');
   assert.equal(rebind.marks[1].result.exit_code, 0, JSON.stringify(rebind.marks[1].result));
   const rebindRows = await jsonl(join(rebind.out, 'steps.jsonl'));
   assert.equal(rebindRows.filter(row => row.kind === 'checkpoint').length, 2);
   const rebindSteps = await ok(['browser', 'record', 'steps', '--out', rebind.out]);
   assert.equal(rebindSteps.count, 3);
   assert(rebindSteps.skipped.some(item => item.reason === 'checkpoint_superseded'
-    && item.source_row === rebind.marks[0].json.error.details.source_row), JSON.stringify(rebindSteps.skipped));
+    && item.source_row === rebind.marks[0].json.error.source_row), JSON.stringify(rebindSteps.skipped));
   assert.equal(rebindSteps.steps.filter(step => step.read).length, 1);
 
   // 5. An unbound declaration still in force at the end blocks conversion, and
@@ -473,7 +473,7 @@ try {
   const blocked = await failed(['browser', 'record', 'steps', '--out', unbound.out,
     '--save', 'validation-checkpoint', '--overwrite']);
   assert.equal(blocked.json.error.code, 'RECORDING.CHECKPOINT_INVALID');
-  assert.equal(blocked.json.error.details.checkpoints[0].source_row, unbound.marks[0].json.error.details.source_row);
+  assert.equal(blocked.json.error.checkpoints[0].source_row, unbound.marks[0].json.error.source_row);
   assert.deepEqual(await readFile(mainWorkflow), beforeWorkflow);
   assert.deepEqual(await readFile(join(store, 'validation-checkpoint.recording.json')), beforeRecording);
   assert.equal(await exists(join(store, 'checkpoint-unbound.recording.json')), false);
@@ -491,12 +491,12 @@ try {
   });
   assert.notEqual(ambiguous.marks[0].result.exit_code, 0);
   assert.equal(ambiguous.marks[0].json.error.code, 'RECORDING.CHECKPOINT_UNBOUND');
-  assert.equal(ambiguous.marks[0].json.error.details.reason.code, 'CONTROL.AMBIGUOUS');
+  assert.equal(ambiguous.marks[0].json.error.reason.code, 'CONTROL.AMBIGUOUS');
   assert.equal(ambiguous.marks[1].result.exit_code, 0, JSON.stringify(ambiguous.marks[1].result));
   const ambiguousSteps = await ok(['browser', 'record', 'steps', '--out', ambiguous.out]);
   assert.equal(ambiguousSteps.count, 3);
   assert(ambiguousSteps.skipped.some(item => item.reason === 'checkpoint_superseded'
-    && item.source_row === ambiguous.marks[0].json.error.details.source_row), JSON.stringify(ambiguousSteps.skipped));
+    && item.source_row === ambiguous.marks[0].json.error.source_row), JSON.stringify(ambiguousSteps.skipped));
   assert.equal(ambiguousSteps.steps.filter(step => step.read).length, 1);
 
   // 7. An old recording without the capability refuses the declaration before
