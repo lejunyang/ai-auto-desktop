@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import ctypes as c
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,58 @@ PROVIDER = "desktop.linux_atspi"
 def emit(stream, kind, **data):
     print(json.dumps(dict(monotonic_ns=time.monotonic_ns(), kind=kind, **data)),
           file=stream, flush=True)
+
+
+def log_event(stream, kind, **data):
+    """Emit one fixture event, refusing to repeat the event name as a field.
+
+    ``event("mutated", kind=...)`` used to bind ``kind`` twice and raise a
+    TypeError after the field had already been mutated, so the expected event
+    was never logged. Keep the conflict a hard error and name the mutation
+    field ``mutation_kind`` instead.
+    """
+    if "kind" in data:
+        raise TypeError("event() got multiple values for argument 'kind'")
+    emit(stream, kind, **data)
+
+
+def emit_mutated(stream, case, role, entry, mutation_kind):
+    """Log a field mutation with its kind and the caret/selection it left."""
+    has_selection, start, end = entry.get_selection_bounds()
+    log_event(stream, "mutated", case=case, role=role, mutation_kind=mutation_kind,
+              caret=entry.get_position(),
+              selection_start=start if has_selection else None,
+              selection_end=end if has_selection else None)
+
+
+def self_test_mutation_event():
+    """Offline: a mutation event must carry its kind without repeating it."""
+    class Entry:
+        def __init__(self, position, bounds):
+            self.position, self.bounds = position, bounds
+
+        def get_position(self):
+            return self.position
+
+        def get_selection_bounds(self):
+            return self.bounds
+
+    stream = io.StringIO()
+    emit_mutated(stream, "case", "owner", Entry(3, (False, 0, 0)), "caret")
+    row = json.loads(stream.getvalue())
+    assert row["kind"] == "mutated" and row["mutation_kind"] == "caret", row
+    assert row["caret"] == 3 and row["selection_start"] is None, row
+    stream = io.StringIO()
+    emit_mutated(stream, "case", "owner", Entry(4, (True, 0, 4)), "selection")
+    row = json.loads(stream.getvalue())
+    assert row["mutation_kind"] == "selection", row
+    assert (row["selection_start"], row["selection_end"]) == (0, 4), row
+    # The original parameter conflict must keep failing, not be silently renamed.
+    try:
+        log_event(io.StringIO(), "mutated", kind="caret")
+    except TypeError:
+        return
+    raise AssertionError('the original event("mutated", kind=...) conflict was accepted')
 
 
 class X11:
@@ -97,7 +150,7 @@ def fixture(role, state_file):
 
     def event(kind, **data):
         current = json.loads(state_file.read_text())
-        emit(sys.stdout, kind, case=current["case"], role=role, **data)
+        log_event(sys.stdout, kind, case=current["case"], role=role, **data)
         return current
 
     def delay_x_events(current, source):
@@ -144,7 +197,7 @@ def fixture(role, state_file):
             entry.set_text(entry.get_text() + spec.get("append", "!"))
         else:
             raise AssertionError(f"unknown mutation {kind}")
-        event("mutated", kind=kind)
+        emit_mutated(sys.stdout, current["case"], role, entry, kind)
 
     def perform_switch(current, tag):
         if current["case"] in switched:
@@ -755,7 +808,10 @@ def trial(aad, helper, out, baseline, scenario):
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else None
-    if mode == "fixture":
+    if mode == "self-test":
+        self_test_mutation_event()
+        print("PASS self-test-mutation-event: mutation_kind is logged and the original kind= conflict still fails")
+    elif mode == "fixture":
         fixture(sys.argv[2], Path(sys.argv[3]))
     elif mode == "helper-proxy":
         sys.exit(helper_proxy(Path(sys.argv[2]), sys.argv[3], sys.argv[4:]))

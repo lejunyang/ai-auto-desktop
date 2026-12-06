@@ -15,7 +15,8 @@ import tempfile
 import time
 import traceback
 
-from verify_x11_element_focus import MCP, PROVIDER, X11, emit, fixture, install_helper_proxy, read_rows, stop, until
+from verify_x11_element_focus import (MCP, PROVIDER, X11, emit, fixture, install_helper_proxy,
+                                      read_rows, self_test_mutation_event, stop, until)
 
 TARGET = "Target entry"
 SIBLING = "Sibling entry"
@@ -75,6 +76,19 @@ def run(aad, helper, out, group):
         checks = stack.enter_context((out / "checks.ndjson").open("w"))
         rpc = stack.enter_context((out / "mcp.ndjson").open("w"))
         diagnostics = stack.enter_context((out / "diagnostics.log").open("w"))
+        diagnostics_seen = [0]
+
+        def fixture_exception():
+            """Return fresh fixture/helper stderr that carries a traceback.
+
+            A GTK callback that raises only reaches the fixture's stderr, so a
+            case that looks green must still fail when its fixture crashed.
+            """
+            with (out / "diagnostics.log").open() as handle:
+                handle.seek(diagnostics_seen[0])
+                fresh = handle.read()
+                diagnostics_seen[0] = handle.tell()
+            return fresh if "Traceback (most recent call last):" in fresh else ""
 
         def set_case(case, **options):
             replacement = state.with_suffix(".tmp")
@@ -281,6 +295,8 @@ def run(aad, helper, out, group):
                     normal(f"default-{mode}-{index + 1}", text, mode, None)
             for via in ("steps", "saved", "recipe", "durable-fallback"):
                 normal(f"default-{via}", SAMPLES[0], "keys", None, via)
+            raised = fixture_exception()
+            assert not raised, ("fixture raised an exception", raised)
             return
 
         def interrupted(case):
@@ -419,6 +435,13 @@ def run(aad, helper, out, group):
                 emit(checks, "failure", case=case, error=str(error))
                 print(f"FAIL {case}", file=sys.stderr, flush=True)
                 traceback.print_exc()
+            else:
+                raised = fixture_exception()
+                if raised:
+                    failures.append(case)
+                    emit(checks, "failure", case=case,
+                         error="fixture raised an exception; see diagnostics.log", stderr=raised)
+                    print(f"FAIL {case}: fixture exception in diagnostics.log", file=sys.stderr, flush=True)
 
         # --- Timed (human-like) typing acceptance group ---
         TIMED_PLANNER = 2
@@ -699,6 +722,18 @@ def run(aad, helper, out, group):
                 assert details.get("mutation_kind") == mutation["kind"], reply
                 assert details.get("correction_pending") is True, reply
             actual, owner, sink = timed_readback(case)
+            if mutation:
+                # The fixture must log the change it actually made, named by
+                # mutation_kind, after the wrong key and before any stop.
+                mutations = [row for row in owner if row["kind"] == "mutated"]
+                assert len(mutations) == 1, ("missing or repeated mutated event", owner)
+                assert mutations[0]["mutation_kind"] == mutation["kind"], mutations
+                index = owner.index(mutations[0])
+                ups = [position for position, row in enumerate(owner)
+                       if row["kind"] == "key_up" and row["key"] == wrong]
+                assert ups and ups[0] < index, ("mutation logged before the wrong key release", owner)
+                assert not any(row["kind"] == "key_down" and row["key"] not in {"Shift_L", "Shift_R"}
+                               for row in owner[index + 1:]), ("key pressed after the mutation", owner)
             expected = text[:typo_index] + wrong
             if mutation and mutation["kind"] == "text":
                 expected += mutation.get("append", "!")
@@ -881,8 +916,10 @@ def run(aad, helper, out, group):
                  {"kind": "focus_trigger", "monotonic_ns": 200}], [], "a"))
             must_fail("a missing release around the trigger", lambda: timed_trigger_between(
                 [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5}], [], "a"))
+            self_test_mutation_event()
             print("PASS timed-pairing-self-test: fixed rhythm, hold/gap drift, missing trigger, "
-                  "trigger after release and missing release are rejected", flush=True)
+                  "trigger after release, missing release and the original kind= mutation "
+                  "conflict are rejected", flush=True)
 
         def timed_group():
             check("timed-pairing-self-test", timed_pairing_self_test)
@@ -909,6 +946,8 @@ def run(aad, helper, out, group):
 
         if group == "timed":
             timed_group()
+            raised = fixture_exception()
+            assert not raised, ("fixture raised an exception", raised)
             assert not failures, failures
             return
 
@@ -951,6 +990,8 @@ def run(aad, helper, out, group):
         check("delayed-final-key", delayed_text, "汉", 150, 1500, pause_before_first_stroke=True)
         check("delayed-35-characters", delayed_text, "ab" + "a" * 32 + "汉", 50, 10520,
               helper_start_remaining_ms=9950, queue_delay_ms=220, queue_delay_strokes=2)
+        raised = fixture_exception()
+        assert not raised, ("fixture raised an exception", raised)
         assert not failures, failures
 
 
