@@ -37,6 +37,11 @@ pub struct Facts<'a> {
     /// The callback's scheduling site does not name which action started the
     /// timer, so a timer is not, by itself, evidence of an action instance.
     pub timer: bool,
+    /// The request's own initiator was dispatched from a cross-window message
+    /// handler (its async parent names `postMessage`). Only such a request can
+    /// be explained by a message receipt; a click handler that happens to run
+    /// near a message is not message-triggered.
+    pub message_dispatch: bool,
     /// Cross-frame message receipts that arrived just before this request.
     pub message: Option<MessageEvidence>,
     /// The request's own source time, mapping status and evidence version.
@@ -49,11 +54,11 @@ pub struct Facts<'a> {
 /// `None` element means the sender was cross-origin, so its identity could not
 /// be verified.
 pub struct MessageEvidence {
+    /// The specific receipt the decision used, so a positive result cites the
+    /// message dispatch it relied on instead of only a receive time.
+    pub reference: String,
     pub sources: Vec<Option<String>>,
-    /// When the receipt was delivered, on the recorder timeline. A request that
-    /// follows a message is explained by that dispatch only when the message is
-    /// at least as recent as the most recent action; a message that predates the
-    /// user's click is nearby noise, not the trigger.
+    /// When the receipt was delivered, on the recorder timeline.
     pub at_ms: f64,
 }
 
@@ -175,39 +180,36 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             vec!["timer_initiator".to_string()],
         );
     }
-    // A cross-frame message receipt names the window that delivered it. Only a
-    // candidate from that exact document can be the action that sent it. A
-    // receipt whose sender is cross-origin has no verifiable identity, so it
-    // must stay ambiguous instead of being handed to the nearest action.
-    //
-    // A receipt only explains a request when the message dispatch is the more
-    // recent cause. A message that predates the user's click (for example an
-    // iframe that only updated the UI before the user clicked a main button)
-    // must not pull the request to the sender; the click is the trigger, so let
-    // the action paths decide.
-    if let Some(message) = facts.message.as_ref() {
-        let newest_action = matched
-            .iter()
-            .map(|candidate| candidate.lo_ms)
-            .fold(f64::NEG_INFINITY, f64::max);
-        if message.at_ms + super::clock::PRECISION_FLOOR_MS >= newest_action {
+    // A cross-frame message can only explain a request whose own initiator was
+    // dispatched from a message handler. The request's async parent naming
+    // `postMessage` is that evidence; a click handler that merely runs near a
+    // message is not message-triggered and must let the action paths decide.
+    // Residual user activation after a click does not turn a message-dispatched
+    // request into a click request, so gesture alone is not a conflict.
+    if facts.message_dispatch {
+        if let Some(message) = facts.message.as_ref() {
+            let with_message = |mut value: Value| {
+                value["message_ref"] = json!(message.reference);
+                value["message_at_ms"] = json!(message.at_ms);
+                value
+            };
             let sender = match message.sources.as_slice() {
                 [Some(document)] => Some(document.as_str()),
                 _ => None,
             };
             let Some(sender) = sender else {
-                return build(
+                return with_message(build(
                     "ambiguous",
                     None,
                     "low",
                     vec!["message_source_unverified".to_string()],
-                );
+                ));
             };
             let by_sender: Vec<&&Candidate> = matched
                 .iter()
                 .filter(|candidate| candidate.document_id.as_deref() == Some(sender))
                 .collect();
-            return match by_sender.as_slice() {
+            return with_message(match by_sender.as_slice() {
                 [only] => match only.step_id {
                     Some(step) if only.clock.is_mapped() => {
                         let reasons = vec![
@@ -237,7 +239,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
                     "low",
                     vec!["message_multiple_actions".to_string()],
                 ),
-            };
+            });
         }
     }
     // The recorder traced the top script frame to a different document than
@@ -398,6 +400,7 @@ mod tests {
             gesture: true,
             background: false,
             timer: false,
+            message_dispatch: false,
             message: None,
             clock: mapped_clock(lo, hi),
             evidence: vec!["stack-1".into()],
@@ -496,13 +499,19 @@ mod tests {
         )];
         let a = decide(&f, &c);
         assert_eq!(a["state"], "ambiguous");
+        // The request's own initiator is a message dispatch, so the receipt can
+        // explain it.
+        f.message_dispatch = true;
+        f.gesture = false;
         f.message = Some(MessageEvidence {
+            reference: "message-1".into(),
             sources: vec![Some("doc-a".into())],
             at_ms: 960.0,
         });
         let a = decide(&f, &c);
         assert_eq!(a["state"], "assigned");
         assert_eq!(a["step_id"], 2);
+        assert_eq!(a["message_ref"], "message-1");
     }
 
     #[test]
@@ -510,7 +519,10 @@ mod tests {
         // Cross-origin senders cannot expose their document id, so a unique
         // cross-frame candidate is still not proof that this action sent it.
         let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message_dispatch = true;
+        f.gesture = false;
         f.message = Some(MessageEvidence {
+            reference: "message-1".into(),
             sources: vec![None],
             at_ms: 960.0,
         });
@@ -536,7 +548,10 @@ mod tests {
         // A is clicked, but the message that triggered the main-document fetch
         // came from B. A shared time window must not hand the request to A.
         let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message_dispatch = true;
+        f.gesture = false;
         f.message = Some(MessageEvidence {
+            reference: "message-1".into(),
             sources: vec![Some("doc-b".into())],
             at_ms: 960.0,
         });
@@ -563,7 +578,10 @@ mod tests {
         // recent, but the message that explains it came from an iframe. The
         // time-only same-frame shortcut must not win over the sender evidence.
         let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message_dispatch = true;
+        f.gesture = false;
         f.message = Some(MessageEvidence {
+            reference: "message-1".into(),
             sources: vec![Some("doc-b".into())],
             at_ms: 960.0,
         });
@@ -581,13 +599,14 @@ mod tests {
     }
 
     #[test]
-    fn a_message_older_than_the_click_does_not_steal_the_request() {
+    fn a_message_that_only_updates_the_ui_does_not_steal_a_click_request() {
         // An iframe B posts a message that only updates the UI, then the user
-        // clicks a main-document button whose handler fetches. The message
-        // predates the click, so it is not the trigger: the click is the more
-        // recent cause and must keep the request.
+        // clicks a main-document button whose own handler fetches. The request's
+        // initiator is the click, not a message dispatch, so the nearby receipt
+        // is noise and the click keeps the request.
         let mut f = facts("main", 1_000.0, 1_010.0);
         f.message = Some(MessageEvidence {
+            reference: "message-1".into(),
             sources: vec![Some("doc-b".into())],
             at_ms: 800.0,
         });
@@ -606,6 +625,64 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("user_gesture")));
+    }
+
+    #[test]
+    fn a_click_request_is_not_taken_by_a_competing_sender_action() {
+        // B is clicked and posts a message that only updates the UI; the user
+        // holds the main save button and releases it, and the main click
+        // handler fetches. Both B and the main button are in the request window
+        // and the message arrives after the main intent, but the request's own
+        // initiator is the main click, so the message must not hand it to B.
+        for message_at in [980.0_f64, 1_002.0] {
+            let mut f = facts("main", 1_006.0, 1_007.0);
+            f.stack_frame = Some("main".into());
+            f.message = Some(MessageEvidence {
+                reference: "message-9".into(),
+                sources: vec![Some("doc-b".into())],
+                at_ms: message_at,
+            });
+            let c = [
+                candidate_in_document("intent-b", "iframe-b", "doc-b", 900.0, 905.0, Some(2)),
+                candidate_in_document("intent-main", "main", "doc-main", 1_000.0, 1_005.0, Some(3)),
+            ];
+            let a = decide(&f, &c);
+            assert_eq!(a["state"], "assigned", "at {message_at}");
+            assert_eq!(a["step_id"], 3, "at {message_at}");
+            assert!(!a["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("message_receipt")));
+            assert_eq!(a["candidates_total"], 2, "both actions stay visible");
+        }
+    }
+
+    #[test]
+    fn a_message_dispatched_request_names_the_sending_action() {
+        // The request's own initiator is a postMessage dispatch and both the
+        // sender (B) and a main button are in the window. The sender's action
+        // is the only verifiable origin, so the decision names it and cites the
+        // receipt it used.
+        let mut f = facts("main", 1_006.0, 1_007.0);
+        f.message_dispatch = true;
+        f.gesture = false;
+        f.message = Some(MessageEvidence {
+            reference: "message-7".into(),
+            sources: vec![Some("doc-b".into())],
+            at_ms: 1_002.0,
+        });
+        let c = [
+            candidate_in_document("intent-b", "iframe-b", "doc-b", 900.0, 905.0, Some(2)),
+            candidate_in_document("intent-main", "main", "doc-main", 1_000.0, 1_005.0, Some(3)),
+        ];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "assigned");
+        assert_eq!(a["step_id"], 2);
+        assert_eq!(a["message_ref"], "message-7");
+        assert!(a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("message_receipt")));
     }
 
     #[test]
