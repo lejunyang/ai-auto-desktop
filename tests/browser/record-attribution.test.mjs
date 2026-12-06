@@ -971,6 +971,10 @@ test('more than 128 identical requests keep their total and each final revision'
       assert.ok(row.request_ref,JSON.stringify(row));
       assert.equal(row.final,true,JSON.stringify(row));
     }
+    // The read boundary must accept the recorder's own complete evidence.
+    const summary=await ok(['browser','record','summary','--out',out],env);
+    assert.equal(summary.needs_review,false,JSON.stringify(summary));
+    assert.ok(!summary.evidence_integrity,JSON.stringify(summary));
   } finally {
     if(recorder) await recorder;
     await f.close();
