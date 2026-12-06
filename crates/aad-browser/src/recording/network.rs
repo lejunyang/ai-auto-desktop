@@ -178,6 +178,12 @@ pub fn fingerprint(record: &Value) -> String {
         record["session"],
         record["frame_id"],
         record["step_id"],
+        // Two requests that look identical on the wire but were decided
+        // differently are not the same evidence; folding them would make the
+        // group head speak for another request's attribution.
+        record["association"],
+        record["attribution"]["confidence"],
+        record["attribution"]["reasons"],
         record["request"],
         record["response"]["status"],
         headers,

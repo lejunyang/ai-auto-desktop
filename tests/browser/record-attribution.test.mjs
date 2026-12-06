@@ -29,6 +29,63 @@ async function until(description,fn,ms=20000) {
 }
 const jsonl=async path=>(await readFile(path,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
 
+test('a long press keeps each repeated request on its own evidence', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const page=`<!doctype html><meta charset="UTF-8"><title>长按归属</title>
+<button id="hold" type="button">按住</button>
+<p id="status">idle</p>
+<script>
+  const hold=document.getElementById('hold');
+  const ping=()=>fetch('/api/press',{method:'POST'}).then(r=>r.json()).then(b=>{document.getElementById('status').textContent='pressed '+b.n;});
+  hold.addEventListener('pointerdown',()=>{ping();setTimeout(ping,3000);});
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/press'&&req.method==='POST'){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"n":1}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    const out=join(env.AAD_RECORDINGS_DIR,'long-press');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('hold');const r=b.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await delay(3500);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('both requests',()=>requests.filter(r=>r.url==='/api/press').length>=2);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const presses=network.filter(r=>r.request?.url?.endsWith('/api/press'));
+    assert.equal(presses.length,2,JSON.stringify(presses));
+    const assigned=presses.filter(r=>r.attribution?.state==='assigned');
+    const unassigned=presses.filter(r=>r.attribution?.state==='unassigned');
+    assert.equal(assigned.length,1,JSON.stringify(presses));
+    assert.equal(unassigned.length,1,JSON.stringify(presses));
+    assert.ok(unassigned[0].attribution?.reasons?.includes('no_action_in_window'),JSON.stringify(unassigned));
+    assert.notEqual(assigned[0].attribution?.evidence_refs?.[0],unassigned[0].attribution?.evidence_refs?.[0]);
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('a request stays attributed to its action after the document navigates', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
