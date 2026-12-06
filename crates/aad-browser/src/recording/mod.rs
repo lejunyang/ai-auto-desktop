@@ -210,6 +210,129 @@ fn is_timer_description(value: &Value) -> bool {
     )
 }
 
+/// The session that owns a referenced async parent. A `debuggerId` the recorder
+/// never saw cannot be mapped to a session; guessing the current session would
+/// invent a caller, so it stays unresolved instead.
+fn target_session<'a>(
+    debugger_ids: &'a HashMap<(String, String), String>,
+    page: &str,
+    parent_id: &Value,
+) -> Option<&'a str> {
+    let wanted = parent_id["debuggerId"].as_str()?;
+    debugger_ids
+        .iter()
+        .find(|((owner, _), id)| owner == page && id.as_str() == wanted)
+        .map(|((_, session), _)| session.as_str())
+}
+
+/// The bounded result of walking an initiator's async parent chain.
+struct ParentChain {
+    status: &'static str,
+    segments: usize,
+    frames: usize,
+    resolved: Vec<Value>,
+    unresolved: Vec<Value>,
+    parented: bool,
+    timer: bool,
+}
+
+/// Walk an initiator stack into bounded evidence. Inline parents expand
+/// directly; `parentId` lookups are limited in count and time, and any gap
+/// keeps the unresolved id instead of inventing a caller. Kept free of the CDP
+/// client so the protocol wrapper and nested-parent handling can be tested with
+/// a fixture.
+fn resolve_parent_chain<F>(initiator: &Value, ready: bool, mut query: F) -> ParentChain
+where
+    F: FnMut(&Value) -> std::result::Result<Value, String>,
+{
+    let mut chain = ParentChain {
+        status: if ready { "complete" } else { "unsupported" },
+        segments: 0,
+        frames: 0,
+        resolved: Vec::new(),
+        unresolved: Vec::new(),
+        parented: false,
+        timer: false,
+    };
+    let Some(mut current) = initiator
+        .get("stack")
+        .filter(|stack| !stack.is_null())
+        .cloned()
+    else {
+        chain.status = if ready { "missing" } else { "unsupported" };
+        return chain;
+    };
+    let mut queries = 0usize;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        chain.segments += 1;
+        if chain.segments > 8 {
+            chain.status = "truncated";
+            break;
+        }
+        chain.frames += current["callFrames"].as_array().map(Vec::len).unwrap_or(0);
+        if chain.frames > 64 {
+            chain.status = "truncated";
+            break;
+        }
+        if let Some(parent) = current.get("parent").filter(|value| !value.is_null()) {
+            chain.parented = true;
+            if is_timer_description(&parent["description"]) {
+                chain.timer = true;
+            }
+            current = parent.clone();
+            continue;
+        }
+        let Some(parent_id) = current
+            .get("parentId")
+            .filter(|value| !value.is_null())
+            .cloned()
+        else {
+            break;
+        };
+        if !ready {
+            chain.status = "unsupported";
+            chain.unresolved.push(parent_id);
+            break;
+        }
+        if queries >= 4 || Instant::now() >= deadline {
+            chain.status = "truncated";
+            chain.unresolved.push(parent_id);
+            break;
+        }
+        queries += 1;
+        match query(&parent_id) {
+            Ok(next) => {
+                // `Debugger.getStackTrace` wraps the trace in a `stackTrace`
+                // field. Reading the wrapper as if it were the trace loses its
+                // call frames and any further parent id, so resolve the actual
+                // trace before continuing the chain.
+                let Some(trace) = parent_trace(&next) else {
+                    chain.status = "unresolved";
+                    chain.unresolved.push(parent_id);
+                    break;
+                };
+                chain.resolved.push(parent_id);
+                chain.parented = true;
+                if is_timer_description(&trace["description"]) {
+                    chain.timer = true;
+                }
+                current = trace.clone();
+            }
+            Err(label) => {
+                chain.status = if label == "unknown_debugger" {
+                    "unresolved"
+                } else {
+                    "expired"
+                };
+                chain.unresolved.push(parent_id);
+                break;
+            }
+        }
+    }
+    chain
+}
+
 /// A stable identity for a call site, used to spot a repeating background
 /// stack without inspecting URLs or response content.
 fn stack_fingerprint(initiator: &Value) -> String {
@@ -483,7 +606,7 @@ impl Recorder {
             "request_attribution":{
                 "schema":1,
                 "policy_version":attribution::POLICY_VERSION,
-                "files":["evidence/intent.jsonl","evidence/clocks.jsonl","evidence/initiator.jsonl","evidence/messages.jsonl","evidence/attribution.jsonl","evidence/network-requests.jsonl"],
+                "files":["evidence/intent.jsonl","evidence/clocks.jsonl","evidence/initiator.jsonl","evidence/stack-queries.jsonl","evidence/messages.jsonl","evidence/attribution.jsonl","evidence/network-requests.jsonl"],
                 "counts":{"intents":self.intents.len(),"stacks":self.stacks,"messages":self.messages,"requests":self.network_sequence,"groups":self.groups.records.len(),"evicted_attributions":self.evicted_attributions},
                 "evidence_complete":self.interruption.is_none() && self.gaps == 0 && self.evicted_attributions == 0
             },
@@ -963,9 +1086,9 @@ impl Recorder {
         Ok(())
     }
 
-    /// Walk an initiator stack into bounded evidence. Inline parents expand
-    /// directly; `parentId` lookups are limited in count and time, and any gap
-    /// keeps the unresolved id instead of inventing a caller.
+    /// Walk an initiator stack into bounded evidence and return the raw
+    /// `Debugger.getStackTrace` responses that were consumed, so each query can
+    /// be persisted with its owning debugger/session identity.
     fn capture_stack(
         &mut self,
         index: usize,
@@ -973,7 +1096,7 @@ impl Recorder {
         page: &str,
         initiator: &Value,
         has_user_gesture: &Value,
-    ) -> Option<Value> {
+    ) -> (Option<Value>, Vec<Value>) {
         let ready = self
             .debugger_ready
             .contains(&(page.to_string(), session.to_string()));
@@ -1007,113 +1130,78 @@ impl Recorder {
                 "status":status
             })
         };
-        let Some(mut current) = initiator.get("stack").filter(|s| !s.is_null()).cloned() else {
-            return Some(base(if ready { "missing" } else { "unsupported" }));
-        };
+        if initiator
+            .get("stack")
+            .filter(|stack| !stack.is_null())
+            .is_none()
+        {
+            return (
+                Some(base(if ready { "missing" } else { "unsupported" })),
+                Vec::new(),
+            );
+        }
         // `self.stacks` is a cumulative statistic, not a parsing budget. Every
         // request is parsed within the per-request depth/frame/query bounds
         // below; the resident template cache and the storage byte budget are
         // what bound memory, so a long run of background traffic cannot starve
         // a later action's stack.
         self.stacks += 1;
-        let mut status = if ready { "complete" } else { "unsupported" };
-        let mut segments = 0usize;
-        let mut frames = 0usize;
-        let mut resolved = Vec::new();
-        let mut unresolved = Vec::new();
-        let mut parented = false;
-        let mut timer = false;
-        let mut queries = 0usize;
-        let deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            segments += 1;
-            if segments > 8 {
-                status = "truncated";
-                break;
-            }
-            frames += current["callFrames"].as_array().map(Vec::len).unwrap_or(0);
-            if frames > 64 {
-                status = "truncated";
-                break;
-            }
-            if let Some(parent) = current.get("parent").filter(|v| !v.is_null()) {
-                parented = true;
-                if is_timer_description(&parent["description"]) {
-                    timer = true;
-                }
-                current = parent.clone();
-                continue;
-            }
-            let Some(parent_id) = current.get("parentId").filter(|v| !v.is_null()).cloned() else {
-                break;
-            };
-            if !ready {
-                status = "unsupported";
-                unresolved.push(parent_id);
-                break;
-            }
-            if queries >= 4 || Instant::now() >= deadline {
-                status = "truncated";
-                unresolved.push(parent_id);
-                break;
-            }
-            queries += 1;
+        let mut queries = Vec::new();
+        let chain = resolve_parent_chain(initiator, ready, |parent_id| {
             let id = parent_id["id"].as_str().unwrap_or("");
             let debugger_id = parent_id["debuggerId"].as_str();
-            let target = debugger_id
-                .and_then(|wanted| {
-                    self.debugger_ids
-                        .iter()
-                        .find(|((owner, _), id)| owner == page && id.as_str() == wanted)
-                        .map(|((_, session), _)| session.clone())
-                })
-                .unwrap_or_else(|| session.to_string());
+            let Some(target) = target_session(&self.debugger_ids, page, parent_id) else {
+                queries.push(json!({
+                    "page":page,"session":session,"target_session":Value::Null,
+                    "stack_trace_id":{"id":id,"debuggerId":debugger_id},
+                    "status":"unknown_debugger"
+                }));
+                return Err("unknown_debugger".to_string());
+            };
+            let target = target.to_string();
             match self.pages[index].client.session_command(
                 session_arg(&target),
                 "Debugger.getStackTrace",
                 json!({"stackTraceId":{"id":id,"debuggerId":debugger_id}}),
             ) {
-                Ok(next) => {
-                    // `Debugger.getStackTrace` wraps the stack trace in a
-                    // `stackTrace` field. Reading the wrapper as if it were the
-                    // trace loses its call frames and any further parent id, so
-                    // resolve the actual trace before continuing the chain.
-                    let Some(trace) = parent_trace(&next) else {
-                        status = "expired";
-                        unresolved.push(parent_id);
-                        break;
-                    };
-                    resolved.push(parent_id);
-                    parented = true;
-                    if is_timer_description(&trace["description"]) {
-                        timer = true;
-                    }
-                    current = trace.clone();
+                Ok(response) => {
+                    queries.push(json!({
+                        "page":page,"session":session,"target_session":target,
+                        "stack_trace_id":{"id":id,"debuggerId":debugger_id},
+                        "status":"ok","response":response
+                    }));
+                    Ok(response)
                 }
-                Err(_) => {
-                    status = "expired";
-                    unresolved.push(parent_id);
-                    break;
+                Err(error) => {
+                    queries.push(json!({
+                        "page":page,"session":session,"target_session":target,
+                        "stack_trace_id":{"id":id,"debuggerId":debugger_id},
+                        "status":"error","error":error.to_string()
+                    }));
+                    Err("error".to_string())
                 }
             }
-        }
-        let source = if timer {
+        });
+        let source = if chain.timer {
             "timer"
-        } else if parented {
+        } else if chain.parented {
             "async"
         } else {
             "sync"
         };
-        Some(json!({
-            "ref":format!("stack-{}",self.network_sequence),
-            "session":session,"debugger_ready":ready,
-            "initiator":initiator,"has_user_gesture":has_user_gesture,
-            "fingerprint":fingerprint,"async":parented,"frame":stack_frame,
-            "source":source,
-            "segments":segments,"frames":frames,
-            "resolved_parents":resolved,"unresolved_parent_ids":unresolved,
-            "status":status
-        }))
+        (
+            Some(json!({
+                "ref":format!("stack-{}",self.network_sequence),
+                "session":session,"debugger_ready":ready,
+                "initiator":initiator,"has_user_gesture":has_user_gesture,
+                "fingerprint":fingerprint,"async":chain.parented,"frame":stack_frame,
+                "source":source,
+                "segments":chain.segments,"frames":chain.frames,
+                "resolved_parents":chain.resolved,"unresolved_parent_ids":chain.unresolved,
+                "status":chain.status
+            })),
+            queries,
+        )
     }
 
     fn poll(&mut self, held: &mut Option<download::Held>) -> Result<()> {
@@ -1743,9 +1831,20 @@ impl Recorder {
                 record["clock_status"] = json!(clock_status);
                 // Keep bounded stack evidence beside the request; attribution
                 // reads it later instead of guessing from the nearest step.
-                if let Some(stack) =
-                    self.capture_stack(index, session, &page, &p["initiator"], &p["hasUserGesture"])
-                {
+                let (stack, stack_queries) = self.capture_stack(
+                    index,
+                    session,
+                    &page,
+                    &p["initiator"],
+                    &p["hasUserGesture"],
+                );
+                // Every parent lookup keeps its raw response and the
+                // debugger/session it came from, so an offline reader can check
+                // how the async chain was resolved.
+                for query in &stack_queries {
+                    self.storage.append("evidence/stack-queries.jsonl", query)?;
+                }
+                if let Some(stack) = stack {
                     record["stack_ref"] = stack["ref"].clone();
                     record["stack_status"] = stack["status"].clone();
                     record["stack_async"] = stack["async"].clone();
@@ -2891,6 +2990,9 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
     }
     // The clock journal is optional; it only needs to parse when present.
     read_optional_evidence(out, "evidence/clocks.jsonl", &mut problems);
+    // Parent-stack queries are only written when a `parentId` had to be
+    // resolved; they are optional evidence, not a per-request row.
+    read_optional_evidence(out, "evidence/stack-queries.jsonl", &mut problems);
 
     if requests > 0 {
         let phases = read_required_evidence(out, "evidence/network-requests.jsonl", &mut problems);
@@ -4060,5 +4162,96 @@ mod checkpoint_export_tests {
         // A bare response without the wrapper is not a stack trace.
         assert!(parent_trace(&json!({"callFrames": []})).is_none());
         assert!(parent_trace(&json!({"stackTrace": null})).is_none());
+    }
+
+    #[test]
+    fn a_parent_id_chain_continues_through_nested_stack_traces() {
+        let initiator = json!({"stack": {
+            "callFrames": [{"scriptId": "1"}],
+            "parentId": {"id": "p1", "debuggerId": "dbg"}
+        }});
+        let mut seen = Vec::new();
+        let chain = resolve_parent_chain(&initiator, true, |parent_id| {
+            let id = parent_id["id"].as_str().unwrap_or("").to_string();
+            seen.push(id.clone());
+            Ok(match id.as_str() {
+                "p1" => json!({"stackTrace": {
+                    "callFrames": [{"scriptId": "2"}],
+                    "parentId": {"id": "p2", "debuggerId": "dbg"}
+                }}),
+                "p2" => json!({"stackTrace": {
+                    "callFrames": [{"scriptId": "3"}],
+                    "parent": {"description": "setTimeout", "callFrames": []}
+                }}),
+                _ => unreachable!(),
+            })
+        });
+        assert_eq!(seen, ["p1", "p2"]);
+        assert_eq!(chain.status, "complete");
+        assert_eq!(chain.resolved.len(), 2);
+        assert!(chain.parented);
+        assert!(chain.timer);
+        assert_eq!(chain.frames, 3);
+    }
+
+    #[test]
+    fn a_parent_query_without_a_stack_trace_stays_unresolved() {
+        let initiator = json!({"stack": {
+            "callFrames": [],
+            "parentId": {"id": "p1", "debuggerId": "dbg"}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| Ok(json!({"callFrames": []})));
+        assert_eq!(chain.status, "unresolved");
+        assert_eq!(chain.unresolved.len(), 1);
+        assert!(chain.resolved.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_debugger_id_stays_unresolved() {
+        let initiator = json!({"stack": {
+            "callFrames": [],
+            "parentId": {"id": "p1", "debuggerId": "missing"}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| Err("unknown_debugger".to_string()));
+        assert_eq!(chain.status, "unresolved");
+        assert_eq!(chain.unresolved.len(), 1);
+    }
+
+    #[test]
+    fn a_parent_query_before_the_debugger_is_ready_does_not_guess() {
+        let initiator = json!({"stack": {
+            "callFrames": [],
+            "parentId": {"id": "p1", "debuggerId": "dbg"}
+        }});
+        let mut called = false;
+        let chain = resolve_parent_chain(&initiator, false, |_| {
+            called = true;
+            Ok(json!({}))
+        });
+        assert!(!called);
+        assert_eq!(chain.status, "unsupported");
+        assert_eq!(chain.unresolved.len(), 1);
+    }
+
+    #[test]
+    fn a_parent_debugger_id_maps_only_to_a_known_session() {
+        let mut ids = HashMap::new();
+        ids.insert(
+            ("page".to_string(), "session".to_string()),
+            "dbg-1".to_string(),
+        );
+        assert_eq!(
+            target_session(&ids, "page", &json!({"id": "p", "debuggerId": "dbg-1"})),
+            Some("session")
+        );
+        assert_eq!(
+            target_session(&ids, "page", &json!({"id": "p", "debuggerId": "dbg-2"})),
+            None
+        );
+        assert_eq!(target_session(&ids, "page", &json!({"id": "p"})), None);
+        assert_eq!(
+            target_session(&ids, "other", &json!({"id": "p", "debuggerId": "dbg-1"})),
+            None
+        );
     }
 }
