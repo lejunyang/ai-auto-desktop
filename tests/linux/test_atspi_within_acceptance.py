@@ -7,6 +7,8 @@ acceptance run could report a false pass and proves the harness now catches it:
 * a reused artifact directory keeps an old PNG after a capture wrote nothing;
 * a stock lookup accepts the identically named sales button;
 * a control/MCP session observes a resource it never listed;
+* the stale write probe captures or re-observes before the act, so the
+  refusal only proves the observation is gone;
 * the pwsh7 dispatcher swallows a failing external exit code.
 """
 import base64
@@ -184,6 +186,73 @@ class SessionRegistration(unittest.TestCase):
         listed = trial.register_mcp_targets(
             FakeMcp([{"resource_id": "r1", "metadata": {"process_id": 42}}]), "r1", 42)
         self.assertEqual(listed["resource_id"], "r1")
+
+
+class FakeStaleControl:
+    """Records control requests and answers with a refused stale write."""
+
+    def __init__(self):
+        self.sent = []
+
+    def mark(self):
+        return len(self.sent)
+
+    def since(self, mark):
+        return list(self.sent[mark:])
+
+    def tool(self, method, **arguments):
+        self.sent.append({"operation": {"method": method, **arguments}})
+        return {"error": {"code": "DRIVER.STALE_SNAPSHOT"}, "effect": "not_applied"}
+
+
+class StaleActOrder(unittest.TestCase):
+    """The act must be the first request after the rename/move/replace."""
+
+    def probe(self, mutate):
+        with tempfile.TemporaryDirectory() as temp:
+            return trial.stale_act_probe(
+                FakeStaleControl(), {"node_id": "n"}, mutate,
+                Path(temp) / "presses.jsonl")
+
+    def test_capture_before_the_act_is_rejected(self):
+        client = FakeStaleControl()
+
+        def mutate_then_capture():
+            client.tool("capture", target={"node_id": "n"})
+
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(AssertionError):
+                trial.stale_act_probe(
+                    client, {"node_id": "n"}, mutate_then_capture,
+                    Path(temp) / "presses.jsonl")
+
+    def test_reobserve_before_the_act_is_rejected(self):
+        client = FakeStaleControl()
+
+        def mutate_then_observe():
+            client.tool("observe", resource_id="r")
+
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(AssertionError):
+                trial.stale_act_probe(
+                    client, {"node_id": "n"}, mutate_then_observe,
+                    Path(temp) / "presses.jsonl")
+
+    def test_the_act_alone_is_accepted(self):
+        acted, sequence = self.probe(lambda: None)
+        self.assertEqual(sequence, ["act"])
+        self.assertEqual(acted["error"]["code"], "DRIVER.STALE_SNAPSHOT")
+        self.assertEqual(acted["effect"], "not_applied")
+
+    def test_sequence_checker_rejects_a_request_before_the_act(self):
+        self.assertEqual(
+            trial.request_sequence([{"operation": {"method": "act"}}]), ["act"])
+        for wrong in ("capture", "observe", "find"):
+            with self.assertRaises(AssertionError):
+                trial.assert_stale_act_is_immediate([
+                    {"operation": {"method": wrong}},
+                    {"operation": {"method": "act"}},
+                ])
 
 
 class PowerShellDispatch(unittest.TestCase):
