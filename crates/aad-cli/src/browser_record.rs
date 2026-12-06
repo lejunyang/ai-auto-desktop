@@ -468,10 +468,19 @@ fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
         .ok_or("invalid filtered request count")?;
     let recorded = std::fs::read_to_string(out.join("steps.jsonl")).unwrap_or_default();
     let integrity = recording::steps_integrity(&recorded, steps);
+    let capability = recording::capability_integrity(out)?;
+    let evidence_ok = capability
+        .as_ref()
+        .is_none_or(|capability| capability.consistent && capability.complete);
     let mut summary = json!({"kind":"RecordingSummary","status":status,"steps":steps,"gaps":gaps,
-        "needs_review":status=="incomplete" || gaps!=0 || !integrity.consistent(),"filtered_requests":filtered});
+        "needs_review":status=="incomplete" || gaps!=0 || !integrity.consistent() || !evidence_ok,"filtered_requests":filtered});
     if !integrity.consistent() {
         summary["integrity"] = integrity.report();
+    }
+    if let Some(capability) = capability {
+        if !capability.consistent || !capability.complete {
+            summary["evidence_integrity"] = capability.report();
+        }
     }
     Ok(summary)
 }
@@ -479,6 +488,14 @@ fn share_summary(out: &std::path::Path) -> recording::Result<Value> {
 /// Refuse to rebuild or save from a finished recording whose steps stream no
 /// longer matches the manifest, before the caller consumes that stream.
 fn verify_steps(out: &std::path::Path, contents: &str) -> recording::Result<()> {
+    // A new recording also promises request-attribution evidence. Check it
+    // before any derived product is written; legacy directories have no such
+    // capability and keep their old path.
+    if let Some(capability) = recording::capability_integrity(out)? {
+        if !capability.consistent {
+            return Err(recording::EvidenceInconsistent(capability).into());
+        }
+    }
     let Some(expected) = finished_step_count(out)? else {
         return Ok(());
     };

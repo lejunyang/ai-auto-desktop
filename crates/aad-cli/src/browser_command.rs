@@ -74,6 +74,18 @@ pub fn record(command: &browser_record::Command) -> (Value, u8) {
                     EXIT_FAILED,
                 );
             }
+            if let Some(problem) =
+                error.downcast_ref::<aad_browser::recording::EvidenceInconsistent>()
+            {
+                return (
+                    failure(
+                        "RECORDING.EVIDENCE_INCONSISTENT",
+                        &problem.0.message(),
+                        Some(problem.0.report()),
+                    ),
+                    EXIT_FAILED,
+                );
+            }
             if let Some(automation) = error.downcast_ref::<aad_core::AutomationError>() {
                 let details = (!automation.details.is_empty())
                     .then(|| Value::Object(automation.details.clone()));

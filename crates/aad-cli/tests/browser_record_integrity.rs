@@ -52,6 +52,324 @@ fn write_recording(dir: &Path, steps: &[Value], expected: u64) {
     fs::write(dir.join("steps.jsonl"), rows.join("\n") + "\n").unwrap();
 }
 
+/// A finished recording that declares the request-attribution capability.
+fn attribution_manifest(
+    steps: u64,
+    requests: u64,
+    intents: u64,
+    stacks: u64,
+    complete: bool,
+) -> Value {
+    json!({"kind": "BrowserRecording", "version": 1, "session_id": "s", "status": "complete",
+    "started_ms": 0, "updated_ms": 0, "options": {}, "pid": 1, "steps": steps,
+    "bytes": 0, "gaps": 0, "filtered_requests": {},
+    "request_attribution": {
+        "schema": 1, "policy_version": "action-window-1",
+        "files": ["evidence/intent.jsonl", "evidence/clocks.jsonl",
+            "evidence/initiator.jsonl", "evidence/messages.jsonl",
+            "evidence/attribution.jsonl", "evidence/network-requests.jsonl"],
+        "counts": {"intents": intents, "stacks": stacks, "messages": 0,
+            "requests": requests, "groups": 1, "evicted_attributions": 0},
+        "evidence_complete": complete
+    }})
+}
+
+struct AttributionFixture {
+    requests: u64,
+    intents: u64,
+    stacks: u64,
+}
+
+impl AttributionFixture {
+    fn new(requests: u64) -> Self {
+        Self {
+            requests,
+            intents: 1,
+            stacks: 1,
+        }
+    }
+
+    fn write(&self, dir: &Path, steps: &[Value], expected: u64) {
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&attribution_manifest(
+                expected,
+                self.requests,
+                self.intents,
+                self.stacks,
+                true,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let rows: Vec<String> = steps.iter().map(Value::to_string).collect();
+        fs::write(dir.join("steps.jsonl"), rows.join("\n") + "\n").unwrap();
+        fs::create_dir_all(dir.join("evidence")).unwrap();
+        if self.intents > 0 {
+            fs::write(
+                dir.join("evidence/intent.jsonl"),
+                "{\"ref\":\"intent-1\",\"phase\":\"begin\"}\n",
+            )
+            .unwrap();
+        }
+        if self.stacks > 0 {
+            fs::write(
+                dir.join("evidence/initiator.jsonl"),
+                "{\"ref\":\"stack-1\",\"status\":\"complete\"}\n",
+            )
+            .unwrap();
+        }
+        let phases: Vec<String> = (1..=self.requests)
+            .map(|id| {
+                json!({"ref": format!("req-{id}"), "wire_key": format!("page|s|{id}"),
+                    "hop": 0, "phase": "start"})
+                .to_string()
+            })
+            .collect();
+        fs::write(
+            dir.join("evidence/network-requests.jsonl"),
+            phases.join("\n") + "\n",
+        )
+        .unwrap();
+        let members: Vec<String> = (1..=self.requests).map(|id| format!("req-{id}")).collect();
+        let mut group = json!({"id": "req-1", "step_id": 1, "count": self.requests,
+            "member_count": self.requests, "members": members, "members_truncated": false,
+            "request": {"method": "POST", "url": "https://example.test/api"},
+            "response": {"status": 200}, "body_status": "ok",
+            "attribution": {"state": "assigned", "confidence": "medium", "reasons": ["same_frame"]}});
+        if self.stacks > 0 {
+            group["stack_ref"] = json!("stack-1");
+        }
+        fs::write(dir.join("evidence/network.jsonl"), group.to_string() + "\n").unwrap();
+        let attributions: Vec<String> = (1..=self.requests)
+            .map(|id| {
+                json!({"request_ref": format!("req-{id}"), "state": "assigned", "step_id": 1})
+                    .to_string()
+            })
+            .collect();
+        fs::write(
+            dir.join("evidence/attribution.jsonl"),
+            attributions.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+}
+
+fn assert_evidence_refused(dir: &Path, recordings: &Path, sentinel: &[u8]) {
+    for args in [
+        vec!["browser", "record", "export", "--out", "."],
+        vec!["browser", "record", "steps", "--out", "."],
+        vec![
+            "browser",
+            "record",
+            "steps",
+            "--out",
+            ".",
+            "--save",
+            "incomplete-evidence",
+        ],
+    ] {
+        let out = run(dir, &args, Some(recordings));
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        let body = json(&out);
+        assert_eq!(body["error"]["code"], "RECORDING.EVIDENCE_INCONSISTENT");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("complete copy of the original recording directory"),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        fs::read(dir.join("walkthrough.md")).unwrap(),
+        sentinel,
+        "a refused export must leave the old walkthrough untouched"
+    );
+    assert_eq!(
+        fs::read_dir(recordings).unwrap().count(),
+        0,
+        "a refused conversion must not save a recording or workflow"
+    );
+}
+
+#[test]
+fn an_intact_attribution_recording_exports_and_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    assert_eq!(summary.status.code(), Some(0), "{summary:?}");
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], false);
+    assert!(summary.get("evidence_integrity").is_none(), "{summary}");
+
+    let export = run(
+        temp.path(),
+        &["browser", "record", "export", "--out", "."],
+        None,
+    );
+    assert_eq!(export.status.code(), Some(0), "{export:?}");
+    assert!(temp.path().join("walkthrough.md").exists());
+
+    let recordings = tempfile::tempdir().unwrap();
+    let steps = run(
+        temp.path(),
+        &[
+            "browser", "record", "steps", "--out", ".", "--save", "intact",
+        ],
+        Some(recordings.path()),
+    );
+    assert_eq!(steps.status.code(), Some(0), "{steps:?}");
+    assert_eq!(json(&steps)["count"], 3);
+    assert_eq!(fs::read_dir(recordings.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_missing_attribution_journal_fails_summary_export_and_save() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    fs::remove_file(temp.path().join("evidence/attribution.jsonl")).unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    assert_eq!(summary.status.code(), Some(0), "{summary:?}");
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert_eq!(summary["evidence_integrity"]["consistent"], false);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem
+                .as_str()
+                .unwrap()
+                .contains("evidence/attribution.jsonl is missing")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_missing_initiator_journal_fails_export_and_save() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    fs::remove_file(temp.path().join("evidence/initiator.jsonl")).unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem
+                .as_str()
+                .unwrap()
+                .contains("evidence/initiator.jsonl is missing")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_dropped_network_group_line_fails_export_and_save() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // The manifest records two requests, but the folded projection lost one.
+    let group = json!({"id": "req-1", "step_id": 1, "count": 1, "member_count": 1,
+        "members": ["req-1"], "members_truncated": false, "stack_ref": "stack-1",
+        "request": {"method": "POST", "url": "https://example.test/api"},
+        "response": {"status": 200}, "body_status": "ok",
+        "attribution": {"state": "assigned", "confidence": "medium", "reasons": ["same_frame"]}});
+    fs::write(
+        temp.path().join("evidence/network.jsonl"),
+        group.to_string() + "\n",
+    )
+    .unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem
+                .as_str()
+                .unwrap()
+                .contains("evidence/network.jsonl folds 1 requests but manifest records 2")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_corrupt_network_line_fails_export_and_save() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    let text = fs::read_to_string(temp.path().join("evidence/network.jsonl")).unwrap();
+    fs::write(
+        temp.path().join("evidence/network.jsonl"),
+        format!("{text}{{\"id\":\"req-2\""),
+    )
+    .unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem
+                .as_str()
+                .unwrap()
+                .contains("evidence/network.jsonl line 2 is not valid JSON")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
 fn run(dir: &Path, args: &[&str], recordings: Option<&Path>) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_aad"));
     command.current_dir(dir).args(args);
