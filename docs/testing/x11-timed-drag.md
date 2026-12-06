@@ -125,8 +125,16 @@ GUI 交接后只补跑这两组（`verify-x11-timed-drag-gui.ps1 -Only mcp-and-w
 | CLI `aad run` | (45,109) → (65,249)，Δ(20,140) | 源行 (90,278)→(110,418)，目标槽 (538,278)→(558,418) | (178,446) / (626,447)，分别是新观察的源/目标中心 | 一次放置，`seed=42`、`speed=1`，同上 |
 
 其余成功矩阵沿用上一轮同一产品二进制与 helper 的结果（`feat/x11-timed-drag@a0b1698`），本轮
-未重跑；产品二进制与 helper 的 SHA-256 记在本次 `environment.json`。脚本新增的身份与 surface
-校验由 `--probe` 的无显示负例覆盖。
+未重跑；脚本新增的身份与 surface 校验由 `--probe` 的无显示负例覆盖。
+
+本次受测版本按实际哈希记录：MCP/CLI 两组用的 `target/debug/aad` SHA-256 为
+`78232e511bf5ddecb97ad8fca1b4c0c7a1c976b846a9e3f1cd9835d0352c7b22`，`x11_xtest_helper` 为
+`3c540b5e01f69072e742c2a63e16f43f013e13957204df91c4ed217d17a9a695`；测试脚本
+`verify_x11_timed_drag.py`、`verify-x11-decorated-input.py` 和 `x11_pointer_events.c` 的哈希
+（`7a24ba7c…`、`d54bfb93…`、`96a27ea6…`）与交付提交一致。从 `a0b1698` 到交付提交只改了三份
+测试脚本和本文档，`crates/` 与 `plugins/` 没有产品源码增量，所以沿用的矩阵结果仍对应同一产品
+源码。之后按检查命令重编会得到不同的 `aad` 二进制哈希（构建非确定性），那份产物不是本次受测
+二进制，也不影响本记录。
 
 原 `drag-evidence.zip` 在工作区外用固定源码目录各跑一份 `run.ps1 -Build`（含 `full`）与
 `run.ps1 diagnostic`，默认图标热点保持原样：
