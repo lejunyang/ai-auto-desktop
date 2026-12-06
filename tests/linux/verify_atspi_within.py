@@ -768,32 +768,49 @@ def phase_original(out, fixture):
         wm_context.__exit__(None, None, None)
 
 
+def write_truth(path, phase, value):
+    """Persist one fixture phase the moment it is read.
+
+    The per-session truth file has to survive a probe assertion, so both the
+    pre-mutation and post-mutation state are written at the read boundary
+    instead of after the case completes.
+    """
+    truth = {}
+    if path.stat().st_size:
+        truth = json.loads(path.read_text())
+    truth[phase] = value
+    path.write_text(json.dumps(truth, ensure_ascii=False, indent=2) + "\n")
+
+
 def launch_cases(out, fixture, mode, session="run"):
-    """Start the cases fixture in `mode` and read its pre-mutation truth."""
+    """Start the cases fixture in `mode` and record its pre-mutation truth."""
     truth = out / f"cases-{mode}-{session}-truth.json"
     truth.write_text("")
     press_log = out / f"cases-{mode}-{session}-presses.jsonl"
     press_log.unlink(missing_ok=True)
+    stderr = open(out / f"cases-{mode}-{session}.stderr", "wb")
     process = subprocess.Popen(
         [str(fixture), str(out), mode, str(press_log)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=open(out / f"cases-{mode}-{session}.stderr", "wb"),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
         text=True, encoding="utf-8")
+    process.fixture_stderr = stderr
     line = process.stdout.readline()
     if not line:
         raise RuntimeError(f"{mode} fixture produced no truth line")
     before = json.loads(line)
+    write_truth(truth, "before", before)
     assert before["phase"] == "before", before
-    return process, press_log
+    return process, press_log, truth
 
 
-def mutate_cases(process, mode):
+def mutate_cases(process, mode, truth):
     process.stdin.write("go\n")
     process.stdin.flush()
     line = process.stdout.readline()
     if not line:
         raise RuntimeError(f"{mode} fixture produced no post-mutation line")
     after = json.loads(line)
+    write_truth(truth, "after", after)
     assert after["phase"] == "after", after
     return after
 
@@ -823,6 +840,11 @@ def stop_process(process):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+    if process.stdout:
+        process.stdout.close()
+    stderr = getattr(process, "fixture_stderr", None)
+    if stderr is not None:
+        stderr.close()
 
 
 def select_stock_target(client, process):
@@ -847,20 +869,21 @@ def run_stale_case(out, fixture, mode, expected_change):
     """
     record = {"expected": expected_change, "sessions": {}}
 
-    process, press_log = launch_cases(out, fixture, mode, "act")
+    process, press_log, truth_path = launch_cases(out, fixture, mode, "act")
     control, client = start_control(out, f"cases-{mode}-act-transcript.jsonl")
     try:
         _, target = select_stock_target(client, process)
         truth = {}
 
         def mutate_act():
-            truth.update(mutate_cases(process, mode))
+            truth.update(mutate_cases(process, mode, truth_path))
             time.sleep(0.7)
 
         acted, sequence = stale_act_probe(client, target, mutate_act, press_log)
         record["sessions"]["act"] = {
             "sequence": sequence,
             "press_log": press_log.name,
+            "truth_file": truth_path.name,
             "truth_after": truth,
             "error": acted["error"],
             "effect": acted.get("effect"),
@@ -870,7 +893,7 @@ def run_stale_case(out, fixture, mode, expected_change):
         stop_process(control)
         stop_process(process)
 
-    process, press_log = launch_cases(out, fixture, mode, "capture")
+    process, press_log, truth_path = launch_cases(out, fixture, mode, "capture")
     control, client = start_control(out, f"cases-{mode}-capture-transcript.jsonl",
                                     allow_input=False)
     try:
@@ -878,13 +901,14 @@ def run_stale_case(out, fixture, mode, expected_change):
         truth = {}
 
         def mutate_capture():
-            truth.update(mutate_cases(process, mode))
+            truth.update(mutate_cases(process, mode, truth_path))
             time.sleep(0.7)
 
         stale, sequence = stale_capture_probe(client, target, mutate_capture)
         record["sessions"]["capture"] = {
             "sequence": sequence,
             "press_log": press_log.name,
+            "truth_file": truth_path.name,
             "truth_after": truth,
             "error": stale["error"],
             "effect": stale.get("effect"),
@@ -931,7 +955,7 @@ def phase_cases(out, fixture):
 
         # ---- duplicate container / duplicate leaf / missing container
         for mode in ("dup-container", "dup-leaf", "missing-container"):
-            process, _ = launch_cases(out, fixture, mode)
+            process, _, _ = launch_cases(out, fixture, mode)
             control, client = start_control(out, "cases-control-transcript.jsonl")
             try:
                 app = list_fixture(process.pid)
