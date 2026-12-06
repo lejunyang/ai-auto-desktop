@@ -274,6 +274,54 @@ def assert_same_native(actual, expected):
             key, actual_prov.get(key), expected_prov.get(key))
 
 
+def request_sequence(requests):
+    """Request methods sent between two marks."""
+    return [request["operation"]["method"] for request in requests]
+
+
+def assert_stale_act_is_immediate(requests):
+    """The stale act must be the only request after the mutation.
+
+    A capture, observe or find in that window retires the observation, so the
+    refusal would only prove the observation is gone.  It would not prove the
+    driver revalidated the renamed, moved or replaced native objects.
+    """
+    sequence = request_sequence(requests)
+    assert sequence == ["act"], sequence
+    return sequence
+
+
+def stale_act_probe(client, target, mutate, press_log):
+    """Mutate, then act on the pre-mutation target as the very next request."""
+    mark = client.mark()
+    mutate()
+    acted = client.tool("act", target=target, action={"type": "invoke"})
+    sequence = assert_stale_act_is_immediate(client.since(mark))
+    assert "error" in acted, acted
+    assert acted["error"]["code"] == "DRIVER.STALE_SNAPSHOT", acted
+    assert acted.get("effect") == "not_applied", acted
+    presses = read_presses(press_log)
+    assert presses == [], presses
+    return acted, sequence
+
+
+def stale_capture_probe(client, target, mutate):
+    """Mutate, then capture the pre-mutation target as the next request.
+
+    This runs in its own session and fixture, so it cannot retire the
+    observation the act probe depends on.
+    """
+    mark = client.mark()
+    mutate()
+    stale = client.tool("capture", target=target)
+    sequence = request_sequence(client.since(mark))
+    assert sequence == ["capture"], sequence
+    assert "error" in stale, stale
+    assert stale["error"]["code"] == "DRIVER.STALE_SNAPSHOT", stale
+    assert stale.get("effect") == "not_applied", stale
+    return stale, sequence
+
+
 # ------------------------------------------------------------ session setup
 def enable_accessibility():
     env = os.environ
@@ -324,8 +372,17 @@ class Control:
         self.logfile = logfile
         self.index = 0
         self.session_id = None
+        self.sent = []
+
+    def mark(self):
+        """Index of the next request, so `since` can return the tail."""
+        return len(self.sent)
+
+    def since(self, mark):
+        return list(self.sent[mark:])
 
     def send(self, request, reply=True):
+        self.sent.append(request)
         add_record(self.logfile, {"sent": request})
         self.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
         self.process.stdin.flush()
@@ -711,6 +768,156 @@ def phase_original(out, fixture):
         wm_context.__exit__(None, None, None)
 
 
+def launch_cases(out, fixture, mode, session="run"):
+    """Start the cases fixture in `mode` and read its pre-mutation truth."""
+    truth = out / f"cases-{mode}-{session}-truth.json"
+    truth.write_text("")
+    press_log = out / f"cases-{mode}-{session}-presses.jsonl"
+    press_log.unlink(missing_ok=True)
+    process = subprocess.Popen(
+        [str(fixture), str(out), mode, str(press_log)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=open(out / f"cases-{mode}-{session}.stderr", "wb"),
+        text=True, encoding="utf-8")
+    line = process.stdout.readline()
+    if not line:
+        raise RuntimeError(f"{mode} fixture produced no truth line")
+    before = json.loads(line)
+    assert before["phase"] == "before", before
+    return process, press_log
+
+
+def mutate_cases(process, mode):
+    process.stdin.write("go\n")
+    process.stdin.flush()
+    line = process.stdout.readline()
+    if not line:
+        raise RuntimeError(f"{mode} fixture produced no post-mutation line")
+    after = json.loads(line)
+    assert after["phase"] == "after", after
+    return after
+
+
+def start_control(out, log, allow_input=True):
+    argv = [str(AAD), "control", "serve"]
+    if allow_input:
+        argv.append("--allow-input")
+    (out / log).write_text("")
+    process = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=open(out / "cases-control.stderr", "ab"), text=True, encoding="utf-8")
+    client = Control(process, log)
+    client.data("capabilities")
+    return process, client
+
+
+def stop_process(process):
+    if process.stdin:
+        process.stdin.close()
+    try:
+        process.wait(0.5)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def select_stock_target(client, process):
+    """Observe the fixture and return its stock 详情 target."""
+    app = list_fixture(process.pid)
+    resource = app["resource_id"]
+    register_targets(client, resource, process.pid)
+    outline = client.data("observe", resource_id=resource)
+    found = client.data("find", observation_id=outline["observation_id"],
+                        locator={**LOCATOR, "within": {"name": STOCK}})
+    target = found["target"]
+    assert stock_node(outline["nodes"])["node_id"] == target["node_id"], found
+    return outline, target
+
+
+def run_stale_case(out, fixture, mode, expected_change):
+    """Act first after the mutation; verify the capture refusal separately.
+
+    The act session must not capture or re-observe between the mutation and
+    the write: either would retire the observation, and the refusal would stop
+    proving the driver revalidated the original native objects.
+    """
+    record = {"expected": expected_change, "sessions": {}}
+
+    process, press_log = launch_cases(out, fixture, mode, "act")
+    control, client = start_control(out, f"cases-{mode}-act-transcript.jsonl")
+    try:
+        _, target = select_stock_target(client, process)
+        truth = {}
+
+        def mutate_act():
+            truth.update(mutate_cases(process, mode))
+            time.sleep(0.7)
+
+        acted, sequence = stale_act_probe(client, target, mutate_act, press_log)
+        record["sessions"]["act"] = {
+            "sequence": sequence,
+            "press_log": press_log.name,
+            "truth_after": truth,
+            "error": acted["error"],
+            "effect": acted.get("effect"),
+            "presses": read_presses(press_log),
+        }
+    finally:
+        stop_process(control)
+        stop_process(process)
+
+    process, press_log = launch_cases(out, fixture, mode, "capture")
+    control, client = start_control(out, f"cases-{mode}-capture-transcript.jsonl",
+                                    allow_input=False)
+    try:
+        _, target = select_stock_target(client, process)
+        truth = {}
+
+        def mutate_capture():
+            truth.update(mutate_cases(process, mode))
+            time.sleep(0.7)
+
+        stale, sequence = stale_capture_probe(client, target, mutate_capture)
+        record["sessions"]["capture"] = {
+            "sequence": sequence,
+            "press_log": press_log.name,
+            "truth_after": truth,
+            "error": stale["error"],
+            "effect": stale.get("effect"),
+            "presses": read_presses(press_log),
+        }
+        assert read_presses(press_log) == [], read_presses(press_log)
+    finally:
+        stop_process(control)
+        stop_process(process)
+
+    return record
+
+
+def run_stale_cases(out, fixture):
+    return {mode: run_stale_case(out, fixture, mode, expected)
+            for mode, expected in [("rename", "container renamed"),
+                                   ("move", "leaf moved out"),
+                                   ("replace", "container replaced")]}
+
+
+def phase_stale(out, fixture):
+    """Only the three stale write cases, for the post-handoff GUI rerun."""
+    wm_context, _ = start_window_manager()
+    summary = {"cases": {}}
+    try:
+        enable_accessibility()
+        summary["cases"] = run_stale_cases(out, fixture)
+        save("phase-stale-summary.json", summary)
+        return summary
+    finally:
+        wm_context.__exit__(None, None, None)
+
+
 def phase_cases(out, fixture):
     """Stale, duplicate, missing and truncation cases on the cases fixture."""
     wm_context, _ = start_window_manager()
@@ -718,99 +925,14 @@ def phase_cases(out, fixture):
     try:
         enable_accessibility()
 
-        def launch(mode):
-            truth = out / f"cases-{mode}-truth.json"
-            truth.write_text("")
-            press_log = out / f"cases-{mode}-presses.jsonl"
-            press_log.unlink(missing_ok=True)
-            process = subprocess.Popen(
-                [str(fixture), str(out), mode, str(press_log)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=open(out / f"cases-{mode}.stderr", "wb"),
-                text=True, encoding="utf-8")
-            line = process.stdout.readline()
-            if not line:
-                raise RuntimeError(f"{mode} fixture produced no truth line")
-            before = json.loads(line)
-            assert before["phase"] == "before", before
-            return process, press_log
-
-        def mutate(process, mode):
-            process.stdin.write("go\n")
-            process.stdin.flush()
-            line = process.stdout.readline()
-            if not line:
-                raise RuntimeError(f"{mode} fixture produced no post-mutation line")
-            after = json.loads(line)
-            assert after["phase"] == "after", after
-            return after
-
-        def start_control():
-            process = subprocess.Popen(
-                [str(AAD), "control", "serve", "--allow-input"], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=open(out / "cases-control.stderr", "ab"), text=True, encoding="utf-8")
-            log = "cases-control-transcript.jsonl"
-            client = Control(process, log)
-            client.data("capabilities")
-            return process, client
-
-        def stop(process):
-            if process.stdin:
-                process.stdin.close()
-            try:
-                process.wait(0.5)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-
-        # ---- stale cases: observe, find within, mutate, capture and a write
-        # must both refuse and the app must receive no press.
-        for mode, expected_change in [("rename", "container renamed"),
-                                      ("move", "leaf moved out"),
-                                      ("replace", "container replaced")]:
-            process, press_log = launch(mode)
-            control, client = start_control()
-            try:
-                app = list_fixture(process.pid)
-                resource = app["resource_id"]
-                register_targets(client, resource, process.pid)
-                outline = client.data("observe", resource_id=resource)
-                found = client.data("find", observation_id=outline["observation_id"],
-                                    locator={**LOCATOR, "within": {"name": STOCK}})
-                target = found["target"]
-                assert stock_node(outline["nodes"])["node_id"] == target["node_id"], found
-                after = mutate(process, mode)
-                time.sleep(0.7)
-                stale = client.tool("capture", target=target)
-                assert "error" in stale, stale
-                assert stale["error"]["code"] == "DRIVER.STALE_SNAPSHOT", stale
-                assert stale["effect"] == "not_applied", stale
-                acted = client.tool("act", target=target, action={"type": "invoke"})
-                assert "error" in acted, acted
-                assert acted["error"]["code"] == "DRIVER.STALE_SNAPSHOT", acted
-                assert acted["effect"] == "not_applied", acted
-                presses = read_presses(press_log)
-                assert presses == [], presses
-                summary["cases"][mode] = {
-                    "expected": expected_change,
-                    "truth_after": after,
-                    "capture_error": stale["error"],
-                    "act_error": acted["error"],
-                    "presses": presses,
-                }
-            finally:
-                stop(control)
-                stop(process)
+        # ---- stale cases: the write after the mutation must be the act itself;
+        # the capture refusal is checked in its own session.
+        summary["cases"].update(run_stale_cases(out, fixture))
 
         # ---- duplicate container / duplicate leaf / missing container
         for mode in ("dup-container", "dup-leaf", "missing-container"):
-            process, _ = launch(mode)
-            control, client = start_control()
+            process, _ = launch_cases(out, fixture, mode)
+            control, client = start_control(out, "cases-control-transcript.jsonl")
             try:
                 app = list_fixture(process.pid)
                 resource = app["resource_id"]
@@ -870,8 +992,8 @@ def phase_cases(out, fixture):
                 record["error"] = found.get("error")
                 summary["cases"][mode] = record
             finally:
-                stop(control)
-                stop(process)
+                stop_process(control)
+                stop_process(process)
 
         save("phase-cases-summary.json", summary)
         return summary
@@ -1082,11 +1204,18 @@ def outer():
         })
         for directory in ("runtime", "config", "cache", "data"):
             (work / directory).mkdir(mode=0o700)
-        plan = [
-            ("original", fixtures["two-details"]),
-            ("cases", fixtures["within-cases"]),
-            ("reorder", fixtures["order"]),
-        ]
+        available = {
+            "original": fixtures["two-details"],
+            "cases": fixtures["within-cases"],
+            "reorder": fixtures["order"],
+            # Only the three stale write cases; used for the post-handoff rerun.
+            "stale": fixtures["within-cases"],
+        }
+        only = [name.strip() for name in os.environ.get("T7_PHASES", "").split(",")
+                if name.strip()]
+        unknown = set(only) - set(available)
+        assert not unknown, unknown
+        plan = [(name, available[name]) for name in (only or ["original", "cases", "reorder"])]
         results = {}
         for phase, fixture in plan:
             display = 150 + len(results)
@@ -1112,6 +1241,8 @@ def inside(phase, fixture):
         phase_cases(OUT, Path(fixture))
     elif phase == "reorder":
         phase_reorder(OUT, Path(fixture))
+    elif phase == "stale":
+        phase_stale(OUT, Path(fixture))
     else:
         raise SystemExit(f"unknown phase {phase}")
 
