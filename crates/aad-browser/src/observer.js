@@ -194,6 +194,17 @@
     if (editIntent?.element !== el) editIntent = startIntent('edit', el, event.type);
   });
   listen('blur', event => { if (editIntent?.element === targetOf(event)) editIntent = null; });
+  // Passive cross-frame message receipt: never read message data and never wrap
+  // postMessage. Only receive time and a verifiable source relationship are kept.
+  listen('message', event => {
+    if (!event.isTrusted) return;
+    const el = document.body || document.documentElement;
+    if (!el) return;
+    const source_status = event.source == null ? 'unavailable' : event.source === globalThis ? 'same_window' : 'other_window';
+    emit('message', el, null, true, 'message',
+      {node_id:null,role:null,name:'',tag:null,control:{},protected:true,value:null},
+      {origin:event.origin, source_status});
+  });
   const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => { dirty = true; }) : null;
   if (binding) observer?.observe(document, {subtree:true,childList:true,attributes:true,characterData:true});
   const snapshot = () => {

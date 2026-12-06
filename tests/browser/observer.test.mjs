@@ -69,6 +69,23 @@ test('a cancelled press is aborted and does not link a later click',()=>{
   context.__aadCdp.stop();
 });
 
+test('message receipts keep only source relationship and timing',()=>{
+  const handlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker,body:{}},NodeFilter,location:{href:'fixture'},performance};
+  vm.runInNewContext(script,context);
+  const post=extra=>handlers.get('message')({isTrusted:true,origin:'https://example.test',source:null,data:'secret',...extra});
+  post({source:vm.runInNewContext('globalThis',context)});
+  post({source:{}});
+  const events=context.__aadCdp.takeReport().events;
+  assert.equal(events.map(e=>e.kind).join(','),'message,message');
+  assert.equal(events[0].source_status,'same_window');
+  assert.equal(events[1].source_status,'other_window');
+  assert.equal(events[0].origin,'https://example.test');
+  assert.equal(events[0].data,undefined);
+  assert.ok(!JSON.stringify(events).includes('secret'));
+  context.__aadCdp.stop();
+});
+
 test('file outcomes never inspect file data or use post-selection names',()=>{
   const handlers=new Map();
   const context={document:{addEventListener:(n,f)=>handlers.set(n,f),createTreeWalker},NodeFilter,location:{href:'fixture'},performance};

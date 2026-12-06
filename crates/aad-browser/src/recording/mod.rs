@@ -95,6 +95,14 @@ pub struct Recorder {
     intents: Vec<Value>,
     intent_index: HashMap<String, usize>,
     intent_count: u64,
+    /// Sessions where `Debugger.enable` succeeded, so initiator stacks carry
+    /// call frames; and the debugger id used to route `parentId` lookups.
+    debugger_ready: HashSet<(String, String)>,
+    debugger_ids: HashMap<(String, String), String>,
+    /// `scriptId -> executionContextId`, bounded, for cross-frame stack identity.
+    script_contexts: HashMap<(String, String, String), i64>,
+    stacks: u64,
+    messages: u64,
     open_choosers: HashMap<(String, String), usize>,
     downloads: download::Downloads,
     pending: HashMap<String, Pending>,
@@ -263,6 +271,11 @@ impl Recorder {
             intents: Vec::new(),
             intent_index: HashMap::new(),
             intent_count: 0,
+            debugger_ready: HashSet::new(),
+            debugger_ids: HashMap::new(),
+            script_contexts: HashMap::new(),
+            stacks: 0,
+            messages: 0,
             open_choosers: HashMap::new(),
             downloads: Default::default(),
             pending: HashMap::new(),
@@ -329,6 +342,29 @@ impl Recorder {
         client.session_command(session_arg(session),"Network.enable",json!({"maxTotalBufferSize":8*1024*1024,"maxResourceBufferSize":self.options.body_limit.max(65536),"maxPostDataSize":self.options.body_limit}))?;
         // Keep the monotonic clock readable for attribution samples.
         client.session_command(session_arg(session), "Performance.enable", json!({}))?;
+        // Passive stack evidence: enabling the debugger makes request initiators
+        // carry call frames. Async chains stay shallow and bounded; a session
+        // that refuses the capability records unsupported stacks instead.
+        match client.session_command(
+            session_arg(session),
+            "Debugger.enable",
+            json!({"maxScriptsCacheSize":8*1024*1024}),
+        ) {
+            Ok(debugger) => {
+                let _ = client.session_command(
+                    session_arg(session),
+                    "Debugger.setAsyncCallStackDepth",
+                    json!({"maxDepth":8}),
+                );
+                self.debugger_ready
+                    .insert((page_id.clone(), session.to_string()));
+                if let Some(id) = debugger["debuggerId"].as_str() {
+                    self.debugger_ids
+                        .insert((page_id.clone(), session.to_string()), id.to_string());
+                }
+            }
+            Err(_) => {}
+        }
         client.session_command(
             session_arg(session),
             "Runtime.addBinding",
@@ -662,6 +698,134 @@ impl Recorder {
         Ok(())
     }
 
+    /// Persist a passive cross-frame message receipt. Only receive time and the
+    /// verifiable source relationship are kept; message data is never read.
+    fn record_message(
+        &mut self,
+        page: &str,
+        frame: &str,
+        session: &str,
+        action: &Value,
+    ) -> Result<()> {
+        if self.messages >= 256 {
+            self.gap("message_limit", json!({"page":page}))?;
+            return Ok(());
+        }
+        self.messages += 1;
+        let record = json!({
+            "ref":format!("message-{}",self.messages),
+            "page_id":page,"session":session,"frame_id":frame,
+            "document_id":action["document_id"],"sequence":action["sequence"],
+            "origin":action["origin"],"source_status":action["source_status"],
+            "at_ms":action["at_ms"],"monotonic_ms":action["monotonic_ms"],
+            "time_origin_ms":action["time_origin_ms"]
+        });
+        self.storage.append("evidence/messages.jsonl", &record)?;
+        Ok(())
+    }
+
+    /// Walk an initiator stack into bounded evidence. Inline parents expand
+    /// directly; `parentId` lookups are limited in count and time, and any gap
+    /// keeps the unresolved id instead of inventing a caller.
+    fn capture_stack(
+        &mut self,
+        index: usize,
+        session: &str,
+        page: &str,
+        initiator: &Value,
+        has_user_gesture: &Value,
+    ) -> Option<Value> {
+        let ready = self
+            .debugger_ready
+            .contains(&(page.to_string(), session.to_string()));
+        let base = |status: &str| {
+            json!({
+                "ref":format!("stack-{}",self.network_sequence),
+                "session":session,"debugger_ready":ready,
+                "initiator":initiator,"has_user_gesture":has_user_gesture,
+                "segments":0,"frames":0,"resolved_parents":[],"unresolved_parent_ids":[],
+                "status":status
+            })
+        };
+        let Some(mut current) = initiator.get("stack").filter(|s| !s.is_null()).cloned() else {
+            return Some(base(if ready { "missing" } else { "unsupported" }));
+        };
+        if self.stacks >= 128 {
+            return Some(base("truncated"));
+        }
+        self.stacks += 1;
+        let mut status = if ready { "complete" } else { "unsupported" };
+        let mut segments = 0usize;
+        let mut frames = 0usize;
+        let mut resolved = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut queries = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            segments += 1;
+            if segments > 8 {
+                status = "truncated";
+                break;
+            }
+            frames += current["callFrames"].as_array().map(Vec::len).unwrap_or(0);
+            if frames > 64 {
+                status = "truncated";
+                break;
+            }
+            if let Some(parent) = current.get("parent").filter(|v| !v.is_null()) {
+                current = parent.clone();
+                continue;
+            }
+            let Some(parent_id) = current.get("parentId").filter(|v| !v.is_null()).cloned() else {
+                break;
+            };
+            if !ready {
+                status = "unsupported";
+                unresolved.push(parent_id);
+                break;
+            }
+            if queries >= 4 || Instant::now() >= deadline {
+                status = "truncated";
+                unresolved.push(parent_id);
+                break;
+            }
+            queries += 1;
+            let id = parent_id["id"].as_str().unwrap_or("");
+            let debugger_id = parent_id["debuggerId"].as_str();
+            let target = debugger_id
+                .and_then(|wanted| {
+                    self.debugger_ids
+                        .iter()
+                        .find(|((owner, _), id)| owner == page && id.as_str() == wanted)
+                        .map(|((_, session), _)| session.clone())
+                })
+                .unwrap_or_else(|| session.to_string());
+            match self.pages[index].client.session_command(
+                session_arg(&target),
+                "Debugger.getStackTrace",
+                json!({"stackTraceId":{"id":id,"debuggerId":debugger_id}}),
+            ) {
+                Ok(next) => {
+                    resolved.push(parent_id);
+                    current = next;
+                }
+                Err(_) => {
+                    status = "expired";
+                    unresolved.push(parent_id);
+                    break;
+                }
+            }
+        }
+        Some(json!({
+            "ref":format!("stack-{}",self.network_sequence),
+            "session":session,"debugger_ready":ready,
+            "initiator":initiator,"has_user_gesture":has_user_gesture,
+            "segments":segments,"frames":frames,
+            "resolved_parents":resolved,"unresolved_parent_ids":unresolved,
+            "status":status
+        }))
+    }
+
     fn poll(&mut self, held: &mut Option<download::Held>) -> Result<()> {
         let mut closed = Vec::new();
         for index in 0..self.pages.len() {
@@ -843,6 +1007,13 @@ impl Recorder {
                     self.record_intent(&page_id, &frame, session, &action)?;
                     return Ok(());
                 }
+                // Passive cross-frame message evidence. The page never reads
+                // message data or wraps postMessage; only receive time and the
+                // verifiable source relationship are kept.
+                if action["kind"] == "message" {
+                    self.record_message(&page_id, &frame, session, &action)?;
+                    return Ok(());
+                }
                 if self.downloads.waiting() {
                     self.downloads.invalidate(self.steps.len());
                 }
@@ -910,6 +1081,20 @@ impl Recorder {
                 let step = self.step_for(&page_id, frame);
                 self.change(step,json!({"kind":"navigation","url":p["frame"]["url"].as_str().or_else(||p["url"].as_str())}))?;
                 self.pages[index].pending_shot = true;
+            }
+            "Debugger.scriptParsed" => {
+                // Bounded script -> context map so a stack frame can be traced
+                // to the document that executed it.
+                if let (Some(script), Some(context)) =
+                    (p["scriptId"].as_str(), p["executionContextId"].as_i64())
+                {
+                    if context > 0 && self.script_contexts.len() < 4096 {
+                        self.script_contexts.insert(
+                            (page_id.clone(), session.to_string(), script.to_string()),
+                            context,
+                        );
+                    }
+                }
             }
             _ if method.starts_with("Network.") => self.network(index, session, method, p)?,
             _ => {}
@@ -1220,7 +1405,16 @@ impl Recorder {
                     req["postData"] = json!(body);
                     req["postDataTruncated"] = json!(truncated);
                 }
-                let record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":step,"association":"temporal/frame; inferred","request":req,"initiator":p["initiator"],"started_ms":now(),"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
+                let mut record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":step,"association":"temporal/frame; inferred","request":req,"initiator":p["initiator"],"has_user_gesture":p["hasUserGesture"],"started_ms":now(),"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
+                // Keep bounded stack evidence beside the request; attribution
+                // reads it later instead of guessing from the nearest step.
+                if let Some(stack) =
+                    self.capture_stack(index, session, &page, &p["initiator"], &p["hasUserGesture"])
+                {
+                    record["stack_ref"] = stack["ref"].clone();
+                    record["stack_status"] = stack["status"].clone();
+                    self.storage.append("evidence/initiator.jsonl", &stack)?;
+                }
                 self.pending.insert(
                     key,
                     Pending {
@@ -1565,6 +1759,18 @@ impl Recorder {
                 let _ =
                     page.client
                         .session_command(session_arg(session), "Network.disable", json!({}));
+                // Only close the debugger this recorder enabled; leave any
+                // pre-existing debugger state alone.
+                if self
+                    .debugger_ready
+                    .contains(&(page.id.clone(), session.clone()))
+                {
+                    let _ = page.client.session_command(
+                        session_arg(session),
+                        "Debugger.disable",
+                        json!({}),
+                    );
+                }
                 let _ = page.client.session_command(
                     session_arg(session),
                     "Target.setAutoAttach",
