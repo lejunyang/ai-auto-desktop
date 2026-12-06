@@ -252,6 +252,82 @@ fn revision_unavailable(reference: &str) -> Value {
         "candidates_truncated":false,"policy_version":attribution::POLICY_VERSION,
         "revision":1,"final":false})
 }
+/// The per-request fields a start row persists so a request whose full decision
+/// input was evicted can still be projected from its own evidence rather than
+/// the display group head's.
+const START_EVIDENCE_KEYS: [&str; 18] = [
+    "started_ms",
+    "source_timestamp",
+    "clock_status",
+    "clock_version",
+    "clock_sample_ref",
+    "clock_source",
+    "clock_source_identity",
+    "clock_source_ms",
+    "mapped_lo_ms",
+    "mapped_hi_ms",
+    "request_id",
+    "stack_ref",
+    "stack_status",
+    "stack_async",
+    "stack_frame",
+    "stack_source",
+    "stack_fingerprint",
+    "has_user_gesture",
+];
+
+/// Copy a request's own start-row evidence over the display template, which
+/// carries the group head's values. A field the start row does not carry is
+/// cleared when this request is not the group head, so a folded member never
+/// keeps the head's stack; the group head keeps its own template because the
+/// template is that request. Returns whether a borrowed stack had to be cleared
+/// so the caller can record the gap.
+fn apply_start_evidence(record: &mut Value, start: Option<&Value>, is_head: bool) -> bool {
+    let mut cleared_stack = false;
+    for key in START_EVIDENCE_KEYS {
+        match start.and_then(|start| start.get(key)) {
+            Some(value) => record[key] = value.clone(),
+            None if is_head => {}
+            None => {
+                if key == "stack_ref" && !record["stack_ref"].is_null() {
+                    cleared_stack = true;
+                }
+                record[key] = Value::Null;
+            }
+        }
+    }
+    cleared_stack
+}
+
+/// Finish an evicted request from its own completion-time decision. The display
+/// template is the group head's, so a member's raw initiator is dropped rather
+/// than presented as this request's; its stack stays reachable through the
+/// `stack_ref` restored from the start row. Returns whether the initiator was
+/// cleared.
+fn apply_evicted_decision(
+    record: &mut Value,
+    own: Option<&Value>,
+    reference: &str,
+    is_head: bool,
+) -> bool {
+    if !is_head {
+        record["initiator"] = Value::Null;
+    }
+    let mut own = own
+        .cloned()
+        .unwrap_or_else(|| revision_unavailable(reference));
+    if own["final"].as_bool() != Some(true) {
+        own["final"] = json!(false);
+        if let Some(reasons) = own["reasons"].as_array_mut() {
+            reasons.push(json!("revision_evicted"));
+        }
+    }
+    record["step_id"] = own["step_id"].clone();
+    record["association"] = own["state"].clone();
+    record["attribution"] = own;
+    !is_head
+}
+
 /// Intent identity is page + CDP session + document + source sequence, so a
 /// completion in one document cannot link an intent from another.
 fn intent_key(page: &str, session: &str, document: &str, sequence: u64) -> String {
@@ -1993,7 +2069,18 @@ impl Recorder {
                         "clock_source_identity":record["clock_source_identity"],
                         "clock_source_ms":record.get("clock_source_ms").cloned().unwrap_or(Value::Null),
                         "mapped_lo_ms":record.get("mapped_lo_ms").cloned().unwrap_or(Value::Null),
-                        "mapped_hi_ms":record.get("mapped_hi_ms").cloned().unwrap_or(Value::Null)}),
+                        "mapped_hi_ms":record.get("mapped_hi_ms").cloned().unwrap_or(Value::Null),
+                        // The per-request stack identity, so a request whose
+                        // decision input was evicted can still restore its own
+                        // top-level evidence instead of the group head's.
+                        "request_id":record["request_id"],
+                        "stack_ref":record.get("stack_ref").cloned().unwrap_or(Value::Null),
+                        "stack_status":record.get("stack_status").cloned().unwrap_or(Value::Null),
+                        "stack_async":record.get("stack_async").cloned().unwrap_or(Value::Null),
+                        "stack_frame":record.get("stack_frame").cloned().unwrap_or(Value::Null),
+                        "stack_source":record.get("stack_source").cloned().unwrap_or(Value::Null),
+                        "stack_fingerprint":record.get("stack_fingerprint").cloned().unwrap_or(Value::Null),
+                        "has_user_gesture":record.get("has_user_gesture").cloned().unwrap_or(Value::Null)}),
                 )?;
                 self.pending.insert(
                     key,
@@ -2444,6 +2531,8 @@ impl Recorder {
 
         let mut records: Vec<Value> = Vec::new();
         let mut no_template = 0usize;
+        let mut evicted_initiator = 0usize;
+        let mut borrowed_stack = 0usize;
         for reference in refs {
             let head = index
                 .get(&reference)
@@ -2467,25 +2556,16 @@ impl Recorder {
             record["member_count"] = json!(1);
             record["members"] = json!([reference]);
             record["members_truncated"] = json!(false);
-            // Restore this request's own start time and clock identity even when
-            // its full decision input was evicted.
-            if let Some(start) = start_rows.get(&reference) {
-                for key in [
-                    "started_ms",
-                    "source_timestamp",
-                    "clock_status",
-                    "clock_version",
-                    "clock_sample_ref",
-                    "clock_source",
-                    "clock_source_identity",
-                    "clock_source_ms",
-                    "mapped_lo_ms",
-                    "mapped_hi_ms",
-                ] {
-                    if let Some(value) = start.get(key) {
-                        record[key] = value.clone();
-                    }
-                }
+            // A request that is its own group head owns the template; a folded
+            // member only owns what its start row and journal decision carry.
+            let is_head = member_head
+                .get(&reference)
+                .map(|head| head == &reference)
+                .unwrap_or_else(|| group_by_head.contains_key(&reference));
+            // Restore this request's own start time, clock and stack identity
+            // even when its full decision input was evicted.
+            if apply_start_evidence(&mut record, start_rows.get(&reference), is_head) {
+                borrowed_stack += 1;
             }
             match self
                 .request_inputs
@@ -2504,19 +2584,14 @@ impl Recorder {
                     // The input was evicted under the resident bound. Restore
                     // this request's own completion-time decision, never the
                     // group head's, and report that it was not re-decided.
-                    let mut own = prior
-                        .get(&reference)
-                        .cloned()
-                        .unwrap_or_else(|| revision_unavailable(&reference));
-                    if own["final"].as_bool() != Some(true) {
-                        own["final"] = json!(false);
-                        if let Some(reasons) = own["reasons"].as_array_mut() {
-                            reasons.push(json!("revision_evicted"));
-                        }
+                    if apply_evicted_decision(
+                        &mut record,
+                        prior.get(&reference),
+                        &reference,
+                        is_head,
+                    ) {
+                        evicted_initiator += 1;
                     }
-                    record["step_id"] = own["step_id"].clone();
-                    record["association"] = own["state"].clone();
-                    record["attribution"] = own;
                 }
             }
             records.push(record);
@@ -2553,6 +2628,12 @@ impl Recorder {
         self.groups.records = final_groups;
         if no_template > 0 {
             self.gap("request_template_missing", json!({"requests":no_template}))?;
+        }
+        if evicted_initiator > 0 {
+            self.gap("initiator_evicted", json!({"requests":evicted_initiator}))?;
+        }
+        if borrowed_stack > 0 {
+            self.gap("stack_evidence_missing", json!({"requests":borrowed_stack}))?;
         }
         self.rebuild_step_network();
         Ok(())
@@ -4811,4 +4892,79 @@ mod checkpoint_export_tests {
         assert!(decision["request_clock"]["interval"].is_null());
     }
 
+    fn head_template() -> Value {
+        json!({
+            "id":"req-1","count":128,"member_count":128,"members":["req-1"],
+            "started_ms":100,"request_id":"wire-1",
+            "stack_ref":"stack-1","stack_status":"complete","stack_async":false,
+            "stack_frame":"frame-main","stack_source":"script","stack_fingerprint":"fp-1",
+            "has_user_gesture":true,
+            "initiator":{"stack":{"callFrames":[{"scriptId":"1"}]}},
+            "attribution":{"request_ref":"req-1","state":"assigned","step_id":1,
+                "confidence":"medium","reasons":["same_frame"],
+                "evidence_refs":["stack-1"],"candidates":[]},
+            "step_id":1,"association":"assigned"
+        })
+    }
+
+    fn start_row_for(reference: &str, number: u64) -> Value {
+        json!({
+            "ref":reference,"phase":"start","started_ms":number * 100,
+            "source_timestamp":number * 100,
+            "clock_status":"mapped","clock_version":3,"clock_sample_ref":"clock-3",
+            "clock_source":"cdp","clock_source_identity":"cdp:page:session",
+            "clock_source_ms":number * 100 + 1,"mapped_lo_ms":10.0,"mapped_hi_ms":12.0,
+            "request_id":format!("wire-{number}"),
+            "stack_ref":format!("stack-{number}"),"stack_status":"complete",
+            "stack_async":false,"stack_frame":"frame-main","stack_source":"script",
+            "stack_fingerprint":format!("fp-{number}"),"has_user_gesture":true
+        })
+    }
+
+    #[test]
+    fn an_evicted_member_restores_its_own_stack_and_drops_the_borrowed_initiator() {
+        let start = start_row_for("req-2", 2);
+        let prior = json!({"request_ref":"req-2","state":"unassigned","step_id":null,
+            "confidence":"none","reasons":["outside_window"],
+            "evidence_refs":["stack-2"],"candidates":[],"final":true,"revision":1});
+        let mut record = head_template();
+        record["id"] = json!("req-2");
+        assert!(!apply_start_evidence(&mut record, Some(&start), false));
+        let cleared = apply_evicted_decision(&mut record, Some(&prior), "req-2", false);
+        assert!(cleared);
+        assert_eq!(record["stack_ref"], "stack-2");
+        assert_eq!(record["stack_fingerprint"], "fp-2");
+        assert_eq!(record["request_id"], "wire-2");
+        assert_eq!(record["clock_source_identity"], "cdp:page:session");
+        assert_eq!(record["clock_sample_ref"], "clock-3");
+        assert!(record["initiator"].is_null(), "a folded member must not keep the head's initiator");
+        assert_eq!(record["attribution"]["request_ref"], "req-2");
+        assert_eq!(record["attribution"]["evidence_refs"], json!(["stack-2"]));
+        assert_eq!(record["step_id"], Value::Null);
+        assert_eq!(record["association"], "unassigned");
+    }
+
+    #[test]
+    fn an_evicted_member_without_its_own_stack_clears_the_borrowed_one() {
+        // An older start row predates the per-request stack fields. The template
+        // still names the head's stack, so it must be cleared instead of kept.
+        let start = json!({"ref":"req-2","phase":"start","started_ms":200,"request_id":"wire-2"});
+        let mut record = head_template();
+        record["id"] = json!("req-2");
+        assert!(apply_start_evidence(&mut record, Some(&start), false));
+        assert!(record["stack_ref"].is_null());
+        assert!(record["stack_status"].is_null());
+        assert_eq!(record["request_id"], "wire-2");
+    }
+
+    #[test]
+    fn a_group_head_keeps_its_own_template_when_the_start_row_is_old() {
+        // The head's template is its own evidence, so an old start row that
+        // lacks the stack fields must not erase it.
+        let start = json!({"ref":"req-1","phase":"start","started_ms":100,"request_id":"wire-1"});
+        let mut record = head_template();
+        assert!(!apply_start_evidence(&mut record, Some(&start), true));
+        assert_eq!(record["stack_ref"], "stack-1");
+        assert!(record["initiator"].is_object());
+    }
 }
