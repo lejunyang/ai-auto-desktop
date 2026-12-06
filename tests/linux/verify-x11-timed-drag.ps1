@@ -12,6 +12,8 @@ $flags = ((& pkg-config --cflags --libs x11 xtst xext) -split '\s+') | Where-Obj
 if ($LASTEXITCODE -ne 0) { throw 'X11/XTest development packages unavailable' }
 & g++ -std=c++17 -O2 -Wall -Wextra -Werror (Join-Path $root 'tests/linux/x11_timed_drag_test.cpp') -o $binary @flags
 if ($LASTEXITCODE -ne 0) { throw 'X11 timed drag test build failed' }
+& python3 (Join-Path $PSScriptRoot 'verify_x11_timed_drag.py') --probe
+if ($LASTEXITCODE -ne 0) { throw 'X11 timed drag pipe probe failed' }
 if (-not $BuildOnly) {
     & xvfb-run -a --server-args='-screen 0 640x480x24 -nolisten tcp' $binary
     if ($LASTEXITCODE -ne 0) { throw 'X11 timed drag test failed' }

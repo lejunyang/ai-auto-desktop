@@ -38,6 +38,28 @@ ORIGINAL_FIXTURE = HERE / "verify-x11-decorated-input.py"
 LOCK = "/tmp/aad-study-gui.lock"
 
 
+def readline_bounded(stream, timeout, description):
+    """Read one line from a pipe, failing instead of blocking forever."""
+    if not select.select([stream], [], [], timeout)[0]:
+        raise AssertionError(f"timed out: {description}")
+    line = stream.readline()
+    if not line:
+        raise AssertionError(f"closed: {description}")
+    return line
+
+
+def wait_for(read, predicate, description, timeout=5):
+    """Poll ``read`` until ``predicate`` accepts a state.
+
+    The state is read before the predicate runs; the previous inline walrus
+    form evaluated the predicate first and raised UnboundLocalError.
+    """
+    def poll():
+        value = read()
+        return value if predicate(value) else None
+    return until(poll, description, timeout)
+
+
 class Fixture:
     """The unchanged decorated-input drag fixture, driven over stdin/stdout."""
 
@@ -49,12 +71,10 @@ class Fixture:
     def read(self):
         self.child.stdin.write(b"read\n")
         self.child.stdin.flush()
-        assert select([self.child.stdout], [], [], 5)[0], "fixture read timed out"
-        return json.loads(self.child.stdout.readline())
+        return json.loads(readline_bounded(self.child.stdout, 5, "fixture read"))
 
     def wait(self, predicate, description, timeout=5):
-        return until(lambda: (state := self.read()) if predicate(state) else None,
-                     description, timeout)
+        return wait_for(self.read, predicate, description, timeout)
 
 
 class DragControl(Control):
@@ -138,51 +158,87 @@ def place_pointer(surface):
     return point
 
 
-def parse_trace(output):
-    return [tuple(map(int, line.split())) for line in output.splitlines() if line.strip()]
+def record(recorder, perform, continuous=False, settle=None):
+    """Run one action under XRecord and return its reply and timestamped trace.
 
-
-def record(recorder, perform):
-    """Run one action under XRecord and return its reply and timestamped trace."""
-    with subprocess.Popen([str(recorder)], stdout=subprocess.PIPE, text=True) as observer:
-        assert observer.stdout.readline() == "ready\n", "XRecord setup failed"
+    The recorder lives in the shared ``process`` manager, so a rejection that
+    raises before any press still ends within a bounded time instead of
+    waiting forever for a release that will never arrive.
+    """
+    argv = [str(recorder)] + (["--continuous"] if continuous else [])
+    with recorder_session(argv) as observer:
         reply = perform()
-        try:
-            output, _ = observer.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            observer.terminate()
-            output, _ = observer.communicate(timeout=5)
-    return reply, parse_trace(output)
+        if settle is not None:
+            observer.settle(quiet=settle)
+        return reply, observer.finish()
+
+
+@contextmanager
+def recorder_session(argv, ready_timeout=5):
+    """Start the XRecord reader under bounded process management."""
+    with process(argv, stdout=subprocess.PIPE, text=True, bufsize=1) as child:
+        line = readline_bounded(child.stdout, ready_timeout, "XRecord setup")
+        assert line == "ready\n", f"XRecord setup failed: {line!r}"
+        yield Recorder(child)
 
 
 class Recorder:
-    """Watch the XRecord stream live so a cancellation can follow a real event."""
+    """Read the XRecord stream from a managed child; never owns its process."""
 
-    def __init__(self, path):
-        self.child = subprocess.Popen([str(path)], stdout=subprocess.PIPE, text=True, bufsize=1)
-        assert self.child.stdout.readline() == "ready\n", "XRecord setup failed"
+    def __init__(self, child):
+        self.child = child
         self.events = []
+        self.closed = False
+
+    def _pump(self, timeout):
+        if self.closed or not select.select([self.child.stdout], [], [], timeout)[0]:
+            return False
+        line = self.child.stdout.readline()
+        if not line:
+            self.closed = True
+            return False
+        self.events.append(tuple(map(int, line.split())))
+        return True
 
     def wait(self, predicate, description, timeout=8):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if select([self.child.stdout], [], [], 0.02)[0]:
-                line = self.child.stdout.readline()
-                if not line:
-                    break
-                event = tuple(map(int, line.split()))
-                self.events.append(event)
-                if predicate(event):
-                    return event
+            if self._pump(0.02) and predicate(self.events[-1]):
+                return self.events[-1]
         raise AssertionError(f"timed out: {description}")
 
-    def finish(self):
-        try:
-            output, _ = self.child.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
+    def settle(self, quiet=0.3, timeout=3):
+        """Keep reading until the stream has been quiet for ``quiet`` seconds."""
+        deadline = time.monotonic() + timeout
+        quiet_since = time.monotonic()
+        while time.monotonic() < deadline:
+            if self._pump(0.02):
+                quiet_since = time.monotonic()
+            elif time.monotonic() - quiet_since >= quiet:
+                break
+        return self.events
+
+    def finish(self, timeout=2, quiet=0.2):
+        """Drain, then stop the reader within a bounded time."""
+        deadline = time.monotonic() + timeout
+        quiet_since = time.monotonic()
+        while time.monotonic() < deadline and not self.closed:
+            if self._pump(0.02):
+                quiet_since = time.monotonic()
+            elif self.child.poll() is not None or \
+                    time.monotonic() - quiet_since >= quiet:
+                break
+        if self.child.poll() is None:
             self.child.terminate()
-            output, _ = self.child.communicate(timeout=5)
-        self.events.extend(parse_trace(output))
+            try:
+                self.child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
+        for line in self.child.stdout:
+            if line.strip():
+                self.events.append(tuple(map(int, line.split())))
+        self.closed = True
         return self.events
 
 
@@ -319,6 +375,61 @@ def occluder_mode(x, y, width, height):
     Gtk.main()
 
 
+def probe():
+    """Headless checks for the pipe polling and managed recorder lifecycle."""
+    import threading
+
+    def pipe():
+        read_fd, write_fd = os.pipe()
+        return os.fdopen(read_fd, "r"), os.fdopen(write_fd, "w")
+
+    reader, writer = pipe()
+    writer.write("not ready\nready\n")
+    writer.flush()
+    assert readline_bounded(reader, 1, "ready") == "not ready\n"
+    states = iter([{"placements": 0}, {"placements": 1}])
+    assert wait_for(lambda: next(states), lambda value: value["placements"] == 1,
+                    "placement", 1) == {"placements": 1}
+    reader.close()
+    writer.close()
+
+    reader, writer = pipe()
+    threading.Timer(0.2, lambda: (writer.write("ready\n"), writer.flush())).start()
+    assert readline_bounded(reader, 2, "delayed ready") == "ready\n"
+    reader.close()
+    writer.close()
+
+    reader, writer = pipe()
+    try:
+        readline_bounded(reader, 0.2, "silent ready")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("a silent pipe must time out")
+    reader.close()
+    writer.close()
+
+    start = time.monotonic()
+    try:
+        with recorder_session([sys.executable, "-c",
+                               "import time; print('ready', flush=True); time.sleep(60)"],
+                              ready_timeout=2):
+            raise AssertionError("pre-press rejection")
+    except AssertionError as error:
+        assert str(error) == "pre-press rejection", error
+    assert time.monotonic() - start < 5, "recorder cleanup was not bounded"
+
+    start = time.monotonic()
+    try:
+        with recorder_session([sys.executable, "-c", "import time; time.sleep(60)"],
+                              ready_timeout=0.3):
+            raise AssertionError("unreachable")
+    except AssertionError as error:
+        assert "XRecord setup" in str(error), error
+    assert time.monotonic() - start < 5, "ready timeout was not bounded"
+    print(json.dumps({"probe": "passed"}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("aad", type=Path)
@@ -425,8 +536,7 @@ def main():
                 surface, row, slot = anchors(control, resource, f"cancel-{phase}")
                 place_pointer(surface)
                 action = drag_action(surface, row, slot, 0.5)
-                observer = Recorder(recorder)
-                try:
+                with recorder_session([str(recorder), "--continuous"]) as observer:
                     ticket = control.request("act", f"cancel-{phase}",
                                              target=surface["target"], action=action)
                     if phase == "before-press":
@@ -437,10 +547,8 @@ def main():
                     assert control.call("cancel", f"cancel-{phase}",
                                         request_id=ticket)["cancellation_requested"]
                     response = control.read(ticket, f"cancel-{phase}")
+                    observer.settle(quiet=0.3)
                     trace = observer.finish()
-                finally:
-                    if observer.child.poll() is None:
-                        observer.child.terminate()
                 samples.write(json.dumps({"name": f"cancel-{phase}", "reply": response,
                                           "trace": trace}) + "\n")
                 verify_interrupted(fixture, response, trace, center(slot),
@@ -606,7 +714,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "--occluder":
+    if sys.argv[1:2] == ["--probe"]:
+        probe()
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--occluder":
         occluder_mode(*(int(value) for value in sys.argv[2:6]))
     else:
         try:
