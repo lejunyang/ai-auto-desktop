@@ -196,6 +196,8 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 后台定时请求按动作前的周期样本识别：同一执行上下文里同一栈指纹在最早一次动作意图之前已出现、且至少出现两次的请求，视为动作前就在运行的背景模板，标 `unassigned` / `background_or_timer`。判定用的是动作前样本，不靠 URL 关键词，也不因请求恰好落在时间窗内就归给点击。
 
+每条请求、意图和消息在到达时保存换算后的时间区间。之后页面导航、上下文清除或会话断开会让实时时钟映射失效，但旧证据仍用它自己的区间参与判定，不会被新时钟重算成 `clock_missing`。
+
 `aad browser record steps` 会把归属为 `assigned`、置信度 `medium`、生命周期 `finished` 的 XHR/Fetch 请求，作为 `request_wait_candidates` 附在最终回放步骤上，每步最多 8 项。候选只是建议，写明匹配的方法和完整 URL、完成条件 `loadingFinished`、失败即失败、默认 5 秒超时，以及 `business_completion:false`。轮询类请求也会生成候选，但带 `polling_requires_page_checkpoint`，表示传输结束不等于业务就绪。`--save` 会把候选保留在 Recording 的步骤里，并写入 Workflow 的 `metadata.annotations.request_wait_candidates`。当前 `aad run` 不会自动等待：人/AI 按 `request_refs` 核对证据后显式改写工作流才会生效。HTTP 200 不代表业务完成，业务就绪仍用 `mark --wait-name`、`read` 和 `expect`。
 
 ### 画布上的对象移动后，仍点击同一个对象
