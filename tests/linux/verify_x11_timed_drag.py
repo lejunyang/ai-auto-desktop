@@ -92,6 +92,48 @@ def find_window(pid):
     return lines[-1] if result.returncode == 0 and lines else None
 
 
+def active_window():
+    result = subprocess.run(["xdotool", "getactivewindow"],
+                            capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def activate(xid, timeout=5):
+    """Raise and focus a window, bounding the wait for the WM to confirm it.
+
+    ``xdotool windowactivate --sync`` waits for a manager-confirmed transition
+    and can spend its whole process timeout when the window is already active
+    or xfwm4 ignores a request sent right after a move. Short-circuit an already
+    active window, bound the ``--sync`` call, then poll for the activation.
+    """
+    if active_window() == xid:
+        return
+    try:
+        subprocess.run(["xdotool", "windowactivate", "--sync", xid],
+                       timeout=timeout, check=True)
+        return
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if active_window() == xid:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"window {xid} did not become active")
+
+
+def raise_window(xid):
+    """Put a moved window back on top without depending on WM focus.
+
+    Pointer events reach the window under the cursor, so a replay only needs the
+    fixture stacked after ``windowmove``. ``windowactivate --sync`` can stall
+    when xfwm4 declines a focus request for an already-mapped GTK window, so
+    raise and focus best-effort and let the drag assertions judge the window.
+    """
+    subprocess.run(["xdotool", "windowraise", xid], timeout=5)
+    subprocess.run(["xdotool", "windowfocus", xid], timeout=5)
+
+
 @contextmanager
 def fixture_session(control, errors, obstructed=False, second_dnd=None):
     """Start one original-sample fixture at a fixed position and stop it after."""
@@ -103,7 +145,7 @@ def fixture_session(control, errors, obstructed=False, second_dnd=None):
         # A fixed client position keeps the seeded plan reproducible across
         # the repeated samples.
         run("xdotool", "windowmove", xid, "40", "80")
-        run("xdotool", "windowactivate", "--sync", xid)
+        activate(xid)
         time.sleep(0.2)
         resource = until(lambda: next(
             (row for row in control.call("targets", provider=PROVIDER)["resources"]
@@ -134,6 +176,24 @@ def anchors(control, resource, sample=None):
 def center(node):
     bounds = node["bounds"]
     return bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2
+
+
+def stop_control(control):
+    """Stop the acting server so its OS-level input lease is released.
+
+    The matrix acts through one long-lived ``aad control serve`` session, which
+    keeps the ``desktop-input`` flock until the server stops. ``Operation::Close``
+    would also stop it, but closing is terminal; the CLI/MCP/native checks only
+    need a read-only observer afterwards, so terminate and let ``main`` start a
+    fresh server. The lock is an ``flock``, so process exit frees it.
+    """
+    if control.child.poll() is None:
+        control.child.terminate()
+        try:
+            control.child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            control.child.kill()
+            control.child.wait()
 
 
 def contains(bounds, point):
@@ -278,6 +338,18 @@ def record(recorder, perform, continuous=False, settle=None):
         if settle is not None:
             observer.settle(quiet=settle)
         return reply, observer.finish()
+
+
+def run_json(*argv):
+    """Run a CLI command that prints one JSON value and surface its refusal.
+
+    ``aad do`` prints its error object to stdout and exits non-zero, so a plain
+    ``check_output`` would abort the whole matrix with an opaque traceback.
+    """
+    completed = subprocess.run(argv, text=True, capture_output=True, timeout=20)
+    assert completed.returncode == 0, (
+        completed.returncode, completed.stdout.strip(), completed.stderr.strip())
+    return json.loads(completed.stdout)
 
 
 @contextmanager
@@ -594,7 +666,7 @@ def trace_spans(trace):
     down_index, _ = downs[0]
     approach = [event for index, event in enumerate(trace)
                 if index < down_index and event[0] == 6]
-    ups = [event for index, event in enumerate(trace)
+    ups = [(index, event) for index, event in enumerate(trace)
            if index > down_index and event[0] == 5 and event[3] == 1]
     up_index, _ = ups[0]
     carry = [event for index, event in enumerate(trace)
@@ -674,22 +746,24 @@ def matrix(control, errors, recorder, samples, sample_count):
 
     def determinism():
         for speed, repeated in plans.items():
-            assert len(repeated) == sample_count and all(p == repeated[0] for p in repeated), \
-                (speed, repeated)
+            assert len(repeated) == sample_count, (speed, len(repeated), sample_count)
+            assert all(p == repeated[0] for p in repeated), (speed, repeated)
         # The seed must reproduce the held path itself, not only the receipt.
         for speed, traces in recorded.items():
             paths = [carry_points(trace) for trace in traces]
-            assert len(paths) == sample_count and all(path == paths[0] for path in paths), \
-                (speed, paths)
+            assert len(paths) == sample_count, (speed, len(paths), sample_count)
+            assert all(path == paths[0] for path in paths), (speed, paths)
 
     check("seed-determinism", determinism)
 
     def ordering():
         # Planned durations and the spans the server actually measured must
         # both shrink at speed 2; the receipt alone cannot prove the dispatch.
+        assert plans[1.0] and plans[2.0], ("a speed group produced no sample", plans)
         for field in ("carry_ms", "approach_ms"):
             assert statistics.median(p[field] for p in plans[2.0]) < \
                    statistics.median(p[field] for p in plans[1.0]), (field, plans)
+        assert recorded[1.0] and recorded[2.0], ("a speed group recorded no trace", recorded)
         for index in (0, 1):
             fast = statistics.median(trace_spans(trace)[index] for trace in recorded[2.0])
             slow = statistics.median(trace_spans(trace)[index] for trace in recorded[1.0])
@@ -838,6 +912,11 @@ def probe():
             (6, 200, 80, 0, BUTTON1_MASK, 120), (6, 300, 100, 0, BUTTON1_MASK, 150),
             (5, 300, 100, 1, BUTTON1_MASK, 160)]
     assert_success_events(good, source, destination, receipt, progress)
+    # The speed/seed ordering compares the server-measured approach and carry
+    # spans, so those helpers must split the same real trace. An earlier
+    # version kept whole events instead of (index, event) pairs (#2973).
+    assert trace_spans(good) == (40, 60), trace_spans(good)
+    assert carry_points(good) == [(150, 90), (200, 80), (300, 100)], carry_points(good)
     instant = [event[:5] + (60,) for event in good]
     rejects(lambda: assert_success_events(instant, source, destination, receipt, progress),
             "an instantaneous trace")
@@ -1103,15 +1182,23 @@ def main():
 
         check("recovery-after-interruptions", recovery)
 
+        # The acting server still holds the exclusive ``desktop-input`` flock.
+        # The CLI/MCP/native checks each start their own process that must take
+        # it, so stop the actor and observe through a fresh read-only server.
+        stop_control(control)
+        control = DragControl(stack.enter_context(process(
+            [str(args.aad), "control", "serve", "--allow-input", "--provider", PROVIDER],
+            **options)), log)
+
         def cli_entry():
             with fixture_session(control, errors) as (fixture, resource):
                 surface, row, slot = anchors(control, resource, "cli")
                 place_pointer(surface)
-                result, trace = record(recorder, lambda: json.loads(run(
+                result, trace = record(recorder, lambda: run_json(
                     str(args.aad), "do", "drag", resource, "--name", ROW,
                     "--to-name", SLOT, "--fx", "0.5", "--fy", "0.5",
                     "--to-fx", "0.5", "--to-fy", "0.5", "--human", "--seed", str(SEED),
-                    "--speed", "1")))
+                    "--speed", "1"))
                 data = result["result"]
                 samples.write(json.dumps({"name": "cli", "reply": data, "trace": trace}) + "\n")
                 receipt, progress = backend_of(data)
@@ -1157,7 +1244,13 @@ def main():
                                           "trace": trace}) + "\n")
                 receipt, progress = backend_of(body["data"])
                 verify_success(fixture, trace, center(row), center(slot), receipt, progress)
-                assert node(SLOT)["bounds"], "destination stays observable"
+                # An input attempt retires the observation it acted from, so the
+                # destination must be found again through a fresh capture.
+                fresh = mcp.tool("control_observe", {"resource_id": resource})["data"]
+                assert mcp.tool("control_find", {
+                    "observation_id": fresh["observation_id"],
+                    "locator": {"name": SLOT}})["data"]["node"]["bounds"], \
+                    "destination stays observable"
 
             with fixture_session(control, errors) as (fixture, resource):
                 surface, row, slot = anchors(control, resource, "mcp-inline")
@@ -1182,7 +1275,7 @@ def main():
             with fixture_session(control, errors) as (fixture, resource):
                 # The saved step resolves the same names at a new window position.
                 run("xdotool", "windowmove", fixture.xid, "140", "180")
-                run("xdotool", "windowactivate", "--sync", fixture.xid)
+                raise_window(fixture.xid)
                 time.sleep(0.2)
                 surface, row, slot = anchors(control, resource, "mcp-replay")
                 place_pointer(surface)
@@ -1198,7 +1291,7 @@ def main():
 
             with fixture_session(control, errors) as (fixture, resource):
                 run("xdotool", "windowmove", fixture.xid, "60", "220")
-                run("xdotool", "windowactivate", "--sync", fixture.xid)
+                raise_window(fixture.xid)
                 time.sleep(0.2)
                 surface, row, slot = anchors(control, resource, "cli-replay")
                 place_pointer(surface)
