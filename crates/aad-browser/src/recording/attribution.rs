@@ -91,7 +91,20 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
     };
     let mut matched: Vec<&Candidate> = candidates
         .iter()
-        .filter(|c| facts.hi_ms >= c.lo_ms && facts.lo_ms <= c.hi_ms + window)
+        .filter(|c| {
+            // A candidate whose own clock could not be mapped is located only
+            // by the recorder's arrival stamp, which lags the browser event time
+            // by up to the clock precision floor. Allow that much before the
+            // locator so a synchronous request still names the failed intent;
+            // an unmapped clock can never assign, so this only keeps the
+            // failure reason visible.
+            let lag = if c.clock.is_mapped() {
+                0.0
+            } else {
+                super::clock::PRECISION_FLOOR_MS
+            };
+            facts.hi_ms >= c.lo_ms - lag && facts.lo_ms <= c.hi_ms + window
+        })
         .collect();
     // Same-frame candidates are the strongest; report them first.
     matched.sort_by_key(|c| !c.same_frame(facts));
@@ -754,5 +767,26 @@ mod tests {
         let a = decide(&f, &c);
         assert_eq!(a["state"], "unassigned");
         assert_eq!(a["reasons"][0], "clock_uncertain");
+    }
+
+    #[test]
+    fn an_unmapped_intent_locator_just_after_the_request_is_still_a_candidate() {
+        // The recorder stamps an unmapped intent on arrival, which can lag the
+        // browser event time by about a millisecond, so a synchronous request
+        // can end just before the locator. It must still be reported as the
+        // candidate that explains the request, with the clock failure reason.
+        let f = facts("frame-a", 999.0, 1_000.0);
+        let c = [candidate_with_clock(
+            "intent-1",
+            "frame-a",
+            1_001.0,
+            1_001.0,
+            Some(2),
+            unmapped_clock(super::super::clock::ClockStatus::Conflict),
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["reasons"][0], "clock_conflict");
+        assert_eq!(a["candidates"].as_array().unwrap().len(), 1);
     }
 }
