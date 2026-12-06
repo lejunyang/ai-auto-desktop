@@ -165,16 +165,6 @@ fn now() -> u64 {
 fn mono_ms(base: Instant) -> f64 {
     base.elapsed().as_secs_f64() * 1000.0
 }
-/// Translate a persisted clock status string back into its trust level.
-fn clock_trust(status: Option<&str>) -> attribution::ClockTrust {
-    match status {
-        Some("mapped") => attribution::ClockTrust::Mapped,
-        Some("conflict") => attribution::ClockTrust::Conflict,
-        Some("uncertain") => attribution::ClockTrust::Uncertain,
-        Some("stale") => attribution::ClockTrust::Stale,
-        _ => attribution::ClockTrust::Missing,
-    }
-}
 /// Translate a persisted clock status string into the `ClockStatus` used when a
 /// request's own clock could not be mapped.
 fn clock_status(status: Option<&str>) -> clock::ClockStatus {
@@ -183,6 +173,37 @@ fn clock_status(status: Option<&str>) -> clock::ClockStatus {
         Some("uncertain") => clock::ClockStatus::Uncertain,
         Some("stale") => clock::ClockStatus::Stale,
         _ => clock::ClockStatus::Missing,
+    }
+}
+/// Rebuild a request's clock evidence from what was persisted at arrival. A
+/// missing mapping keeps its original source value, status, version and sample
+/// ref instead of collapsing to a zero-width interval.
+fn request_clock(record: &Value) -> clock::ClockEvidence {
+    let interval = record["mapped_lo_ms"]
+        .as_f64()
+        .zip(record["mapped_hi_ms"].as_f64())
+        .map(|(lo, hi)| clock::MappedTime {
+            lo_ms: lo,
+            hi_ms: hi,
+        });
+    clock::ClockEvidence {
+        source: match record["clock_source"].as_str() {
+            Some("performance") => clock::ClockSource::Performance,
+            _ => clock::ClockSource::Cdp,
+        },
+        source_identity: record["clock_source_identity"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        source_ms: record["clock_source_ms"].as_f64().unwrap_or(0.0),
+        status: if interval.is_some() {
+            clock::ClockStatus::Mapped
+        } else {
+            clock_status(record["clock_status"].as_str())
+        },
+        version: record["clock_version"].as_u64().unwrap_or(0),
+        sample_ref: record["clock_sample_ref"].as_str().map(str::to_string),
+        interval,
     }
 }
 fn wire(page: &str, session: &str, request: &str) -> String {
@@ -409,7 +430,7 @@ fn candidate_json(candidates: &[attribution::Candidate]) -> (Vec<Value>, usize) 
                 "step_id":candidate.step_id,
                 "frame_id":candidate.frame_id,
                 "document_id":candidate.document_id,
-                "clock":candidate.clock.as_str()
+                "clock":candidate.clock.to_json()
             })
         })
         .collect();
@@ -704,18 +725,29 @@ impl Recorder {
                     if let Some(context) = result["executionContextId"].as_i64() {
                         eval(client, session, context, &script)?;
                         if let Some(sample) = read_perf_clock(client, session, context, base) {
-                            let _ = self.storage.append(
-                                "evidence/clocks.jsonl",
-                                &json!({"source":"performance","session":session,"document_id":sample.0,
-                                    "host_before_ms":sample.1.host_before_ms,"host_after_ms":sample.1.host_after_ms,
-                                    "source_ms":sample.1.source_ms}),
-                            );
-                            self.clocks.add_perf(
-                                session,
-                                &sample.0,
-                                sample.1,
-                                sample.1.host_after_ms,
-                            );
+                            let version = self.clocks.version() + 1;
+                            let row = json!({"ref":clock::sample_ref(version),"version":version,
+                                "source":"performance","session":session,"document_id":sample.0,
+                                "host_before_ms":sample.1.host_before_ms,"host_after_ms":sample.1.host_after_ms,
+                                "source_ms":sample.1.source_ms});
+                            if let Err(error) = self.storage.append("evidence/clocks.jsonl", &row) {
+                                // A sample that is not on disk must not back an
+                                // in-memory mapping; record the downgrade.
+                                self.gaps += 1;
+                                let _ = self.storage.append(
+                                    "evidence/health.jsonl",
+                                    &json!({"at_ms":now(),"kind":"clock_sample_write_failed",
+                                        "detail":{"source":"performance","session":session,
+                                            "document_id":sample.0,"error":error.to_string()}}),
+                                );
+                            } else {
+                                self.clocks.add_perf(
+                                    session,
+                                    &sample.0,
+                                    sample.1,
+                                    sample.1.host_after_ms,
+                                );
+                            }
                         }
                         page.contexts.insert(
                             (session.into(), context),
@@ -782,26 +814,41 @@ impl Recorder {
     }
 
     /// Persist a bracketed page-clock sample beside the in-memory map. The
-    /// journal is best-effort: losing one sample must not stop a recording.
+    /// sample gets the version and ref a later mapping can cite. A sample that
+    /// cannot be written is not added to the map, so a mapping never claims
+    /// evidence that is absent from the recording.
     fn journal_perf(&mut self, session: &str, document: &str, sample: clock::ClockSample) {
-        let _ = self.storage.append(
-            "evidence/clocks.jsonl",
-            &json!({"source":"performance","session":session,"document_id":document,
-                "host_before_ms":sample.host_before_ms,"host_after_ms":sample.host_after_ms,
-                "source_ms":sample.source_ms}),
-        );
+        let version = self.clocks.version() + 1;
+        let row = json!({"ref":clock::sample_ref(version),"version":version,
+            "source":"performance","session":session,"document_id":document,
+            "host_before_ms":sample.host_before_ms,"host_after_ms":sample.host_after_ms,
+            "source_ms":sample.source_ms});
+        if let Err(error) = self.storage.append("evidence/clocks.jsonl", &row) {
+            let _ = self.gap(
+                "clock_sample_write_failed",
+                json!({"source":"performance","session":session,"document_id":document,"error":error.to_string()}),
+            );
+            return;
+        }
         self.clocks
             .add_perf(session, document, sample, sample.host_after_ms);
     }
 
-    /// Persist a bracketed CDP monotonic sample beside the in-memory map.
+    /// Persist a bracketed CDP monotonic sample beside the in-memory map. A
+    /// sample that cannot be written is not added to the map.
     fn journal_cdp(&mut self, page: &str, session: &str, sample: clock::ClockSample) {
-        let _ = self.storage.append(
-            "evidence/clocks.jsonl",
-            &json!({"source":"cdp","page":page,"session":session,
-                "host_before_ms":sample.host_before_ms,"host_after_ms":sample.host_after_ms,
-                "source_ms":sample.source_ms}),
-        );
+        let version = self.clocks.version() + 1;
+        let row = json!({"ref":clock::sample_ref(version),"version":version,
+            "source":"cdp","page":page,"session":session,
+            "host_before_ms":sample.host_before_ms,"host_after_ms":sample.host_after_ms,
+            "source_ms":sample.source_ms});
+        if let Err(error) = self.storage.append("evidence/clocks.jsonl", &row) {
+            let _ = self.gap(
+                "clock_sample_write_failed",
+                json!({"source":"cdp","page":page,"session":session,"error":error.to_string()}),
+            );
+            return;
+        }
         self.clocks
             .add_cdp(page, session, sample, sample.host_after_ms);
     }
@@ -963,28 +1010,36 @@ impl Recorder {
                 "mono_ms":mono_ms,
                 "step_id":null,"completion_sequence":null
             });
-            // Persist the mapping status even when it fails: an intent whose
-            // page clock cannot be mapped stays a candidate locator, never a
-            // trusted interval that could assign a request.
-            let clock_status = match record["time_origin_ms"].as_f64() {
-                Some(origin) => {
-                    let clock_ms = origin + record["monotonic_ms"].as_f64().unwrap_or(0.0);
-                    match self
-                        .clocks
-                        .map_perf_version(session, &document, clock_ms, mono_ms)
-                    {
-                        Ok((mapped, version)) => {
-                            record["mapped_lo_ms"] = json!(mapped.lo_ms);
-                            record["mapped_hi_ms"] = json!(mapped.hi_ms);
-                            record["clock_version"] = json!(version);
-                            "mapped"
-                        }
-                        Err(status) => status.as_str(),
-                    }
-                }
-                None => clock::ClockStatus::Missing.as_str(),
-            };
-            record["clock_status"] = json!(clock_status);
+            // Persist the clock evidence even when the mapping fails: an intent
+            // whose page clock cannot be mapped stays a candidate locator,
+            // never a trusted interval that could assign a request. The source
+            // value, status, evidence version and sample ref are all kept so an
+            // offline reader can see which calibration produced this record.
+            let clock_ms = record["time_origin_ms"]
+                .as_f64()
+                .map(|origin| origin + record["monotonic_ms"].as_f64().unwrap_or(0.0));
+            let evidence = clock_ms.map(|clock_ms| {
+                self.clocks
+                    .evidence_perf(session, &document, clock_ms, mono_ms)
+            });
+            record["clock_status"] = json!(evidence
+                .as_ref()
+                .map_or(clock::ClockStatus::Missing, |e| e.status)
+                .as_str());
+            record["clock_version"] = json!(evidence
+                .as_ref()
+                .map_or(self.clocks.version(), |e| e.version));
+            record["clock_sample_ref"] =
+                json!(evidence.as_ref().and_then(|e| e.sample_ref.clone()));
+            record["clock_source"] = json!(clock::ClockSource::Performance.as_str());
+            record["clock_source_identity"] = json!(format!("perf:{session}:{document}"));
+            if let Some(clock_ms) = clock_ms {
+                record["clock_source_ms"] = json!(clock_ms);
+            }
+            if let Some(interval) = evidence.as_ref().and_then(|e| e.interval) {
+                record["mapped_lo_ms"] = json!(interval.lo_ms);
+                record["mapped_hi_ms"] = json!(interval.hi_ms);
+            }
             self.storage.append("evidence/intent.jsonl", &record)?;
             self.intent_index.insert(
                 intent_key(page, session, &document, sequence),
@@ -1809,26 +1864,32 @@ impl Recorder {
                 // UI step; leave it unassigned until the decision is made.
                 let started_mono_ms = self.host_now();
                 let mut record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":null,"association":"pending","request":req,"initiator":p["initiator"],"has_user_gesture":p["hasUserGesture"],"started_ms":now(),"started_mono_ms":started_mono_ms as u64,"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
-                // Record the mapped monotonic interval at arrival. The clock map
-                // may be dropped by a later navigation or detach, but this
-                // request's original uncertainty must stay with its evidence.
-                let clock_status = match p["timestamp"].as_f64() {
-                    Some(seconds) => {
-                        match self
-                            .clocks
-                            .map_cdp(&page, session, seconds, started_mono_ms)
-                        {
-                            Ok(mapped) => {
-                                record["mapped_lo_ms"] = json!(mapped.lo_ms);
-                                record["mapped_hi_ms"] = json!(mapped.hi_ms);
-                                "mapped"
-                            }
-                            Err(status) => status.as_str(),
-                        }
-                    }
-                    None => clock::ClockStatus::Missing.as_str(),
-                };
-                record["clock_status"] = json!(clock_status);
+                // Record the clock evidence at arrival. The clock map may be
+                // dropped by a later navigation or detach, but this request's
+                // original source value, mapping status, evidence version and
+                // sample ref must stay with its evidence.
+                let evidence = p["timestamp"].as_f64().map(|seconds| {
+                    self.clocks
+                        .evidence_cdp(&page, session, seconds, started_mono_ms)
+                });
+                record["clock_status"] = json!(evidence
+                    .as_ref()
+                    .map_or(clock::ClockStatus::Missing, |e| e.status)
+                    .as_str());
+                record["clock_version"] = json!(evidence
+                    .as_ref()
+                    .map_or(self.clocks.version(), |e| e.version));
+                record["clock_sample_ref"] =
+                    json!(evidence.as_ref().and_then(|e| e.sample_ref.clone()));
+                record["clock_source"] = json!(clock::ClockSource::Cdp.as_str());
+                record["clock_source_identity"] = json!(format!("cdp:{page}:{session}"));
+                if let Some(seconds) = p["timestamp"].as_f64() {
+                    record["clock_source_ms"] = json!(seconds * 1000.0);
+                }
+                if let Some(interval) = evidence.as_ref().and_then(|e| e.interval) {
+                    record["mapped_lo_ms"] = json!(interval.lo_ms);
+                    record["mapped_hi_ms"] = json!(interval.hi_ms);
+                }
                 // Keep bounded stack evidence beside the request; attribution
                 // reads it later instead of guessing from the nearest step.
                 let (stack, stack_queries) = self.capture_stack(
@@ -1875,6 +1936,9 @@ impl Recorder {
                     "evidence/network-requests.jsonl",
                     &json!({"ref":record["id"],"wire_key":&key,"hop":0,"phase":"start",
                         "started_ms":record["started_ms"],"source_timestamp":record["source_timestamp"],
+                        "clock_status":record["clock_status"],"clock_version":record["clock_version"],
+                        "clock_sample_ref":record["clock_sample_ref"],"clock_source":record["clock_source"],
+                        "clock_source_ms":record.get("clock_source_ms").cloned().unwrap_or(Value::Null),
                         "mapped_lo_ms":record.get("mapped_lo_ms").cloned().unwrap_or(Value::Null),
                         "mapped_hi_ms":record.get("mapped_hi_ms").cloned().unwrap_or(Value::Null)}),
                 )?;
@@ -2023,26 +2087,46 @@ impl Recorder {
     /// the one captured when the intent arrived; a missing mapping is reported
     /// with its status and only locates the candidate, it is never re-derived
     /// from live clock state at decision time.
-    fn intent_interval(&self, intent: &Value) -> (f64, f64, attribution::ClockTrust) {
-        // Reuse the interval captured when the intent arrived, so navigation or
+    fn intent_interval(&self, intent: &Value) -> (f64, f64, clock::ClockEvidence) {
+        // Reuse the evidence captured when the intent arrived, so navigation or
         // detach that drops the live clock map does not change old evidence.
-        if let Some((lo, hi)) = intent["mapped_lo_ms"]
+        let interval = intent["mapped_lo_ms"]
             .as_f64()
             .zip(intent["mapped_hi_ms"].as_f64())
-        {
-            return (lo, hi, attribution::ClockTrust::Mapped);
+            .map(|(lo, hi)| clock::MappedTime {
+                lo_ms: lo,
+                hi_ms: hi,
+            });
+        let status = if interval.is_some() {
+            clock::ClockStatus::Mapped
+        } else {
+            clock_status(intent["clock_status"].as_str())
+        };
+        let evidence = clock::ClockEvidence {
+            source: clock::ClockSource::Performance,
+            source_identity: intent["clock_source_identity"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            source_ms: intent["clock_source_ms"].as_f64().unwrap_or(0.0),
+            status,
+            version: intent["clock_version"].as_u64().unwrap_or(0),
+            sample_ref: intent["clock_sample_ref"].as_str().map(str::to_string),
+            interval,
+        };
+        match interval {
+            Some(interval) => (interval.lo_ms, interval.hi_ms, evidence),
+            None => {
+                // No stored interval: the intent's clock could not be mapped
+                // when it arrived. The arrival monotonic stamp is a candidate
+                // locator only; `status` keeps the failure reason.
+                let locator = intent["mono_ms"]
+                    .as_f64()
+                    .or_else(|| intent["at_ms"].as_f64())
+                    .unwrap_or(0.0);
+                (locator, locator, evidence)
+            }
         }
-        // No stored interval: the intent's clock could not be mapped when it
-        // arrived. The arrival monotonic stamp is a candidate locator only.
-        let locator = intent["mono_ms"]
-            .as_f64()
-            .or_else(|| intent["at_ms"].as_f64())
-            .unwrap_or(0.0);
-        (
-            locator,
-            locator,
-            clock_trust(intent["clock_status"].as_str()),
-        )
     }
 
     /// Every intent on this page that could explain a request, with its mapped
@@ -2205,6 +2289,7 @@ impl Recorder {
             message: self
                 .nearby_message(&page, &frame, lo_ms, hi_ms)
                 .map(|sources| attribution::MessageEvidence { sources }),
+            clock: request_clock(record),
             evidence,
         };
         let decided = match record.get("redirect_root").filter(|root| !root.is_null()) {

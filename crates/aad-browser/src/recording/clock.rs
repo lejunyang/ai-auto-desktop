@@ -7,11 +7,14 @@
 //! never a point. Missing, stale, conflicting or wide intervals stay visible
 //! instead of being smoothed away with a wall-clock guess.
 
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// Why a source time cannot be mapped to a bounded host interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockStatus {
+    /// The interval is backed by a persisted sample.
+    Mapped,
     /// No sample for this source yet.
     Missing,
     /// Samples disagree (for example a wall-clock jump).
@@ -23,15 +26,80 @@ pub enum ClockStatus {
 }
 
 impl ClockStatus {
-    #[allow(dead_code)] // consumed by the attribution engine
     pub fn as_str(self) -> &'static str {
         match self {
+            ClockStatus::Mapped => "mapped",
             ClockStatus::Missing => "missing",
             ClockStatus::Conflict => "conflict",
             ClockStatus::Uncertain => "uncertain",
             ClockStatus::Stale => "stale",
         }
     }
+}
+
+/// Which source clock a time came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSource {
+    /// CDP `Network.*.timestamp` / `Performance.getMetrics` monotonic seconds.
+    Cdp,
+    /// Page `performance.timeOrigin + performance.now()`.
+    Performance,
+}
+
+impl ClockSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClockSource::Cdp => "cdp",
+            ClockSource::Performance => "performance",
+        }
+    }
+}
+
+/// The single contract for a time used in attribution: the original source
+/// value, which source it came from, whether it could be mapped, the version of
+/// the clock map it was computed from and the sample that established that
+/// version, and the optional mapped interval. A missing or conflicted mapping
+/// keeps its identity and version so a decision can be audited offline instead
+/// of being re-derived from live state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockEvidence {
+    pub source: ClockSource,
+    /// Stable identity of the sampled source, e.g. `cdp:page:session`.
+    pub source_identity: String,
+    /// The original source clock value, in milliseconds.
+    pub source_ms: f64,
+    pub status: ClockStatus,
+    /// Version of the clock map this evidence was computed from.
+    pub version: u64,
+    /// Reference of the persisted sample that established this version.
+    pub sample_ref: Option<String>,
+    /// The mapped host interval when `status` is `Mapped`.
+    pub interval: Option<MappedTime>,
+}
+
+impl ClockEvidence {
+    pub fn is_mapped(&self) -> bool {
+        self.status == ClockStatus::Mapped
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "source":self.source.as_str(),
+            "source_identity":self.source_identity,
+            "source_ms":self.source_ms,
+            "status":self.status.as_str(),
+            "version":self.version,
+            "sample_ref":self.sample_ref,
+            "interval":self.interval.map(|mapped| json!({
+                "lo_ms":mapped.lo_ms,"hi_ms":mapped.hi_ms
+            })),
+        })
+    }
+}
+
+/// The ref a persisted clock sample is written under.
+pub fn sample_ref(version: u64) -> Option<String> {
+    (version > 0).then(|| format!("clock-{version}"))
 }
 
 /// A mapped host-time interval, in milliseconds.
@@ -108,26 +176,37 @@ impl ClockMap {
         }
     }
 
-    pub fn add_cdp(&mut self, page: &str, session: &str, sample: ClockSample, host_now_ms: f64) {
+    /// Store a CDP sample and return the clock evidence version it established.
+    pub fn add_cdp(
+        &mut self,
+        page: &str,
+        session: &str,
+        sample: ClockSample,
+        host_now_ms: f64,
+    ) -> u64 {
         let key = (page.to_string(), session.to_string());
         Self::remember(self.cdp.entry(key).or_default(), sample);
         self.newest
             .insert(format!("cdp:{page}:{session}"), host_now_ms);
         self.version += 1;
+        self.version
     }
 
+    /// Store a performance sample and return the clock evidence version it
+    /// established.
     pub fn add_perf(
         &mut self,
         session: &str,
         document_id: &str,
         sample: ClockSample,
         host_now_ms: f64,
-    ) {
+    ) -> u64 {
         let key = (session.to_string(), document_id.to_string());
         Self::remember(self.perf.entry(key).or_default(), sample);
         self.newest
             .insert(format!("perf:{session}:{document_id}"), host_now_ms);
         self.version += 1;
+        self.version
     }
 
     /// The version of the clock evidence currently held. Mappings name it so a
@@ -187,6 +266,19 @@ impl ClockMap {
         seconds: f64,
         host_now_ms: f64,
     ) -> Result<MappedTime, ClockStatus> {
+        self.map_cdp_version(page, session, seconds, host_now_ms)
+            .map(|(mapped, _)| mapped)
+    }
+
+    /// Same as [`map_cdp`], also returning the clock evidence version the
+    /// interval was computed from.
+    pub fn map_cdp_version(
+        &self,
+        page: &str,
+        session: &str,
+        seconds: f64,
+        host_now_ms: f64,
+    ) -> Result<(MappedTime, u64), ClockStatus> {
         let key = (page.to_string(), session.to_string());
         let (lo, hi) = Self::interval(
             self.cdp.get(&key),
@@ -194,10 +286,76 @@ impl ClockMap {
             host_now_ms,
         )?;
         let source_ms = seconds * 1000.0;
-        Ok(MappedTime {
-            lo_ms: source_ms + lo,
-            hi_ms: source_ms + hi,
-        })
+        Ok((
+            MappedTime {
+                lo_ms: source_ms + lo,
+                hi_ms: source_ms + hi,
+            },
+            self.version,
+        ))
+    }
+
+    /// Build the clock evidence for one CDP source time. A failed mapping keeps
+    /// the source value, status, version and sample ref instead of collapsing
+    /// to a point.
+    pub fn evidence_cdp(
+        &self,
+        page: &str,
+        session: &str,
+        seconds: f64,
+        host_now_ms: f64,
+    ) -> ClockEvidence {
+        let source_ms = seconds * 1000.0;
+        match self.map_cdp_version(page, session, seconds, host_now_ms) {
+            Ok((interval, version)) => ClockEvidence {
+                source: ClockSource::Cdp,
+                source_identity: format!("cdp:{page}:{session}"),
+                source_ms,
+                status: ClockStatus::Mapped,
+                version,
+                sample_ref: sample_ref(version),
+                interval: Some(interval),
+            },
+            Err(status) => ClockEvidence {
+                source: ClockSource::Cdp,
+                source_identity: format!("cdp:{page}:{session}"),
+                source_ms,
+                status,
+                version: self.version,
+                sample_ref: sample_ref(self.version),
+                interval: None,
+            },
+        }
+    }
+
+    /// Build the clock evidence for one page performance source time.
+    pub fn evidence_perf(
+        &self,
+        session: &str,
+        document_id: &str,
+        clock_ms: f64,
+        host_now_ms: f64,
+    ) -> ClockEvidence {
+        match self.map_perf_version(session, document_id, clock_ms, host_now_ms) {
+            Ok((interval, version)) => ClockEvidence {
+                source: ClockSource::Performance,
+                source_identity: format!("perf:{session}:{document_id}"),
+                source_ms: clock_ms,
+                status: ClockStatus::Mapped,
+                version,
+                sample_ref: sample_ref(version),
+                interval: Some(interval),
+            },
+            Err(status) => ClockEvidence {
+                source: ClockSource::Performance,
+                source_identity: format!("perf:{session}:{document_id}"),
+                source_ms: clock_ms,
+                status,
+                version: self.version,
+                sample_ref: sample_ref(self.version),
+                interval: None,
+            },
+        }
     }
 
     /// Map a page performance clock value (timeOrigin + performance.now()).
@@ -330,6 +488,36 @@ mod tests {
             map.map_cdp("p", "s", 1.0, 1_000.0),
             Err(ClockStatus::Missing)
         );
+    }
+
+    #[test]
+    fn evidence_keeps_the_source_value_status_version_and_sample() {
+        let mut map = ClockMap::new();
+        assert_eq!(
+            map.add_cdp("p", "s", sample(1_000.0, 1_004.0, 500.0), 1_000.0),
+            1
+        );
+        let evidence = map.evidence_cdp("p", "s", 1.5, 1_002.0);
+        assert_eq!(evidence.status, ClockStatus::Mapped);
+        assert_eq!(evidence.version, 1);
+        assert_eq!(evidence.sample_ref.as_deref(), Some("clock-1"));
+        assert_eq!(evidence.source_ms, 1_500.0);
+        assert_eq!(evidence.source_identity, "cdp:p:s");
+        assert!(evidence.interval.is_some());
+    }
+
+    #[test]
+    fn a_failed_mapping_keeps_its_source_value_and_version() {
+        let mut map = ClockMap::new();
+        map.add_perf("s", "d", sample(1_000.0, 1_004.0, 500.0), 1_000.0);
+        // No sample for this document, so the mapping fails but the version of
+        // the clock map at decision time is still named.
+        let evidence = map.evidence_perf("s", "other", 510.0, 1_002.0);
+        assert_eq!(evidence.status, ClockStatus::Missing);
+        assert_eq!(evidence.version, 1);
+        assert_eq!(evidence.sample_ref.as_deref(), Some("clock-1"));
+        assert_eq!(evidence.source_ms, 510.0);
+        assert!(evidence.interval.is_none());
     }
 
     #[test]
