@@ -69,6 +69,21 @@ test('a cancelled press is aborted and does not link a later click',()=>{
   context.__aadCdp.stop();
 });
 
+test('an Enter activation binds its intent before the completion event',()=>{
+  const handlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},NodeFilter,location:{href:'fixture'},performance};
+  vm.runInNewContext(script,context);
+  const field={tagName:'INPUT',type:'text',value:'q',getAttribute:()=>null};
+  const key=(name,extra={})=>handlers.get(name)({target:field,type:name,isTrusted:true,key:'Enter',isComposing:false,repeat:false,...extra});
+  key('keydown');
+  const events=context.__aadCdp.takeReport().events;
+  assert.equal(events.map(e=>e.kind).join(','),'intent,enter');
+  assert.equal(events[0].intent_kind,'activation');
+  assert.equal(events[0].phase,'begin');
+  assert.equal(events[1].intent_sequence,events[0].sequence);
+  context.__aadCdp.stop();
+});
+
 test('message receipts keep only source relationship and timing',()=>{
   const handlers=new Map();
   const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker,body:{}},NodeFilter,location:{href:'fixture'},performance};

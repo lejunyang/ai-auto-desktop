@@ -155,15 +155,20 @@
   listen('keydown', event => {
     const el = targetOf(event);
     enter = null;
-    if (event.key === 'Enter' && !event.isComposing && el?.tagName && !isFile(el)) {
-      activation = {event, sequence:emit('enter', el, null, event.isTrusted)};
-      if (event.isTrusted) enter = {element:el,sequence:activation.sequence};
-    }
     const newlineKey = el?.tagName === 'TEXTAREA' || el?.isContentEditable;
     const activationKey = (event.key === 'Enter' && !newlineKey) ||
       ((event.key === ' ' || event.key === 'Spacebar') && !textEntry(el));
+    // Start the activation intent before the Enter completion so a request sent
+    // from the same keydown can bind to it. The Enter event names the intent
+    // explicitly instead of relying on a previous key's value.
     if (event.isTrusted && !event.isComposing && !event.repeat && activationKey && el?.tagName && !isFile(el)) {
       keyIntent = startIntent('activation', el, event.type);
+    }
+    if (event.key === 'Enter' && !event.isComposing && el?.tagName && !isFile(el)) {
+      const intent_sequence = event.isTrusted && keyIntent?.element === el ? keyIntent.sequence : undefined;
+      activation = {event, sequence:emit('enter', el, null, event.isTrusted, 'enter', describe(el),
+        intent_sequence != null ? {intent_sequence} : null)};
+      if (event.isTrusted) enter = {element:el,sequence:activation.sequence};
     }
   });
   listen('keyup', event => { if (event.key === 'Enter') enter = null; });
