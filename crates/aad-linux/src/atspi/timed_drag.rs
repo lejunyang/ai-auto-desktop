@@ -148,6 +148,9 @@ impl AtspiProvider {
         let process_id = process_id(node, fresh)?;
         let original = fresh.clone();
         let original_id = id.to_string();
+        // Node ids are ``n{index}`` and only meaningful inside one capture, so
+        // identity across a reobservation is pinned by the locator, native
+        // handle and fingerprint inside ``revalidate_target``, never by the id.
         let mut source_args = args.clone();
         source_args.insert("target".into(), super::target(fresh, id));
         let mut destination_args = Map::new();
@@ -179,9 +182,6 @@ impl AtspiProvider {
             )?;
             let (to_id, to_node, _) =
                 Self::revalidate_target(&destination_args, &original, &now, deadline)?;
-            if to_id != expected_destination {
-                return Err(stale("drag destination identity changed"));
-            }
             if parse_bounds(to_node.get("bounds"))? != destination_observed || !available(&to_node)
             {
                 return Err(stale("drag destination geometry or input state changed"));
@@ -193,9 +193,6 @@ impl AtspiProvider {
             } else {
                 let (id, source_node, _) =
                     Self::revalidate_target(&source_args, &original, &now, deadline)?;
-                if id != original_id {
-                    return Err(stale("drag source identity changed"));
-                }
                 if parse_bounds(source_node.get("bounds"))? != source_observed
                     || !available(&source_node)
                     || !exposes_drag(&source_node)
@@ -220,8 +217,18 @@ impl AtspiProvider {
                 .and_then(|id| now.handles.get(id))
                 .and_then(|native| visible(native));
             let destination_visible = now.handles.get(&to_id).and_then(|native| visible(native));
+            // Once the button is down the toolkit's drag feedback icon can sit
+            // over the path. The X11 helper has already proven top-level
+            // stacking for the held moves, so AT-SPI only has to reject
+            // obstructions inside the bound endpoint window. Pre-press phases
+            // keep the whole-tree check so a stale or foreign icon still fails.
+            let hit_window = if phase == TimedDragPhase::PreRelease {
+                Some(&expected_window.native)
+            } else {
+                None
+            };
             let check = |id: &str, point: DragPoint| {
-                validator.validate_path_point(visibility, id, point, None, deadline)
+                validator.validate_path_point(visibility, id, point, hit_window, deadline)
             };
             match phase {
                 TimedDragPhase::PreMove | TimedDragPhase::PrePress => {
