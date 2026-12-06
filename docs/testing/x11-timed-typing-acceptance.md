@@ -197,14 +197,19 @@ speed 2 时计划时长 3299→1653 ms、间隔中位 236→119 ms；seed 18 命
 - 运行环境：提交 `5f691e4`、`worktree_dirty=false`、`aad 41cebd6d…`、helper `e28509eb…`、`typing_plan fcfd673e…`、调用者 `DISPLAY=:10.0`。
   原始事件与回执在 `T19/timed`（失败原件保留在 `T19/timed-fix1`）。
 
-同一轮首次尝试还遇到两处已知的负载敏感项：`timed-defaults` 第 14 笔 GTK 持按 278 ms（计划 125 ms），
-`timed-public-control` 第 5/15 笔 `text_stroke_unconfirmed`。两者在随后同构建重跑均通过，
-与前述 `timed-repeat` 的客户端确认窗口敏感同类。
+同一轮首次尝试出现两处失败，随后同构建重跑均通过：
 
-一次高负载（load average ≈7–10，同时有其它构建）下 `timed-repeat` 在第 11/15 笔报
+- `timed-defaults` 第 14 笔 GTK 实测持按 278 ms（计划 125 ms），超出 ±20 ms 容差。
+- `timed-public-control` 第 5/15 笔报 `text_stroke_unconfirmed`。
+
+这两项首次尝试没有留下当时的负载值。
+
+另一次高负载（load average ≈7–10，同时有其它构建）下 `timed-repeat` 在第 11/15 笔报
 `DRIVER.UNKNOWN_EFFECT`/`helper_code=text_stroke_unconfirmed`：客户端在 250 ms 确认窗口内没有回应按键抬起，
-helper 按设计停发并已释放（`delivered=11`、`held_released=true`）。同一构建、同一命令重跑全通过；
-这是客户端确认窗口在负载下的敏感，不是数据损坏或错投。
+helper 按设计停发并已释放（`delivered=11`、`held_released=true`）。同一构建、同一命令重跑全通过。
+
+持按超差发生在按键按住阶段，确认超时发生在按键抬起之后，两者是不同阶段的事实；现有记录没有建立共同原因。
+两次失败都偶发且同构建重跑通过，负载可能相关，具体原因待定位。原失败原件与上述负载值保留。
 
 ### 固定节奏与持按失焦的加强断言（2026-12-06 15:33 CST）
 
