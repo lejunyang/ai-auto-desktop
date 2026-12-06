@@ -36,6 +36,39 @@ test('preserve action order, repeated clicks and distinct unlabeled fields; boun
   context.__aadCdp.stop();assert.equal(context.__aadCdp,undefined);
 });
 
+test('a press intent links the click that concludes it without adding a step',()=>{
+  const handlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},NodeFilter,location:{href:'fixture'},performance,PointerEvent:function(){}};
+  vm.runInNewContext(script,context);
+  const button={tagName:'BUTTON',textContent:'go',getAttribute:()=>null};
+  const fire=(name,extra={})=>handlers.get(name)({target:button,type:name,isTrusted:true,detail:1,...extra});
+  fire('pointerdown');
+  fire('click');
+  const events=context.__aadCdp.takeReport().events;
+  assert.equal(events.map(e=>e.kind).join(','),'intent,click');
+  assert.equal(events[0].intent_kind,'pointer');
+  assert.equal(events[0].phase,'begin');
+  assert.equal(events[1].intent_sequence,events[0].sequence);
+  context.__aadCdp.stop();
+});
+
+test('a cancelled press is aborted and does not link a later click',()=>{
+  const handlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},NodeFilter,location:{href:'fixture'},performance,PointerEvent:function(){}};
+  vm.runInNewContext(script,context);
+  const button={tagName:'BUTTON',textContent:'go',getAttribute:()=>null};
+  const fire=(name,extra={})=>handlers.get(name)({target:button,type:name,isTrusted:true,detail:1,...extra});
+  fire('pointerdown');
+  fire('pointercancel');
+  fire('click');
+  const events=context.__aadCdp.takeReport().events;
+  assert.equal(events.map(e=>e.kind).join(','),'intent,intent,click');
+  assert.equal(events[1].phase,'aborted');
+  assert.equal(events[1].intent_sequence,events[0].sequence);
+  assert.equal(events[2].intent_sequence,undefined);
+  context.__aadCdp.stop();
+});
+
 test('file outcomes never inspect file data or use post-selection names',()=>{
   const handlers=new Map();
   const context={document:{addEventListener:(n,f)=>handlers.set(n,f),createTreeWalker},NodeFilter,location:{href:'fixture'},performance};
