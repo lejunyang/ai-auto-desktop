@@ -192,6 +192,10 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 录制器按动作意图的时间窗和脚本 initiator（含异步父链）判断请求属于哪一步，结果写入 `evidence/attribution.jsonl`，请求详情写入 `evidence/network.jsonl`。只有证据支持时才标 `assigned`，本版最高为 `medium`；时间窗外的后台请求、跨 frame 但缺少可核查消息来源的请求、以及与多个动作无法区分的请求，分别标 `unassigned` / `ambiguous`，不会硬塞给最近一步。`walkthrough.md` 在每步下列出方法、完整地址、状态、生命周期和是否轮询；未归属和歧义请求单列，并保留 `req-*` 证据引用。旧录制没有这些证据，按 `legacy` 说明，原动作和显式检查点照旧。
 
+跨 frame 时以发起脚本所在的 frame 为准：录制器从 initiator 栈顶 `scriptId` 查到执行上下文，再映射到所属 frame；若该 frame 与某个动作所在 frame 一致、时间窗内只有这一个匹配动作，则标 `assigned` / `medium`，理由包含 `cross_frame`、`stack_context`、`within_window`。请求自身的 `frame_id` 仍是实际发出它的文档，不会被改写；iframe 点击经主文档发请求时，两者分别记录。栈缺失或映射不到 frame 时不跨 frame 归属，保留 `unassigned`。
+
+后台定时请求按动作前的周期样本识别：同一执行上下文里同一栈指纹在最早一次动作意图之前已出现、且至少出现两次的请求，视为动作前就在运行的背景模板，标 `unassigned` / `background_or_timer`。判定用的是动作前样本，不靠 URL 关键词，也不因请求恰好落在时间窗内就归给点击。
+
 `aad browser record steps` 会把归属为 `assigned`、置信度 `medium`、生命周期 `finished` 的 XHR/Fetch 请求，作为 `request_wait_candidates` 附在最终回放步骤上，每步最多 8 项。候选只是建议，写明匹配的方法和完整 URL、完成条件 `loadingFinished`、失败即失败、默认 5 秒超时，以及 `business_completion:false`。轮询类请求也会生成候选，但带 `polling_requires_page_checkpoint`，表示传输结束不等于业务就绪。`--save` 会把候选保留在 Recording 的步骤里，并写入 Workflow 的 `metadata.annotations.request_wait_candidates`。当前 `aad run` 不会自动等待：人/AI 按 `request_refs` 核对证据后显式改写工作流才会生效。HTTP 200 不代表业务完成，业务就绪仍用 `mark --wait-name`、`read` 和 `expect`。
 
 ### 画布上的对象移动后，仍点击同一个对象
