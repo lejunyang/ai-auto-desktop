@@ -424,18 +424,29 @@ impl Groups {
     /// business key shared with the polling request may pick one, otherwise the
     /// link stays ambiguous with no root.
     fn related_root(&self, record: &Value) -> RootLink {
-        let Some(step) = record["step_id"].as_u64() else {
-            return RootLink::none();
-        };
+        let step = record["step_id"].as_u64();
         let Some(started) = record["started_ms"].as_u64() else {
             return RootLink::none();
         };
+        // A polling member may have no step of its own: a timer is never
+        // assigned on its stack. Its root is then an assigned request in the
+        // same session that precedes it. Without an assigned step the relation
+        // can only be inferred from a shared business key, never from order.
         let candidates: Vec<&Value> = self
             .records
             .values()
             .filter(|other| {
-                if other["step_id"].as_u64() != Some(step) {
-                    return false;
+                match step {
+                    Some(step) => {
+                        if other["step_id"].as_u64() != Some(step) {
+                            return false;
+                        }
+                    }
+                    None => {
+                        if other["step_id"].as_u64().is_none() {
+                            return false;
+                        }
+                    }
                 }
                 if other["session"] != record["session"] {
                     return false;
@@ -461,8 +472,8 @@ impl Groups {
                     Some(id) if !business_keys(only).is_disjoint(&polling_keys) => {
                         RootLink::one(id, "shared_business_key")
                     }
-                    Some(id) => RootLink::unverified(vec![id.to_string()]),
-                    None => RootLink::none(),
+                    Some(id) if step.is_some() => RootLink::unverified(vec![id.to_string()]),
+                    _ => RootLink::none(),
                 }
             }
             _ => {
@@ -476,6 +487,8 @@ impl Groups {
                         Some(id) => RootLink::one(id, "shared_business_key"),
                         None => RootLink::ambiguous(ids),
                     },
+                    // No business key can pick a root, or several share it.
+                    _ if step.is_none() && matching.is_empty() => RootLink::none(),
                     _ => RootLink::ambiguous(ids),
                 }
             }
@@ -897,6 +910,42 @@ mod tests {
         let status = status_group(&groups);
         assert_eq!(status["polling"]["related"], "inferred");
         assert_eq!(status["polling"]["root_request_ref"], "req-1");
+        assert!(status["polling"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("shared_business_key")));
+    }
+
+    #[test]
+    fn a_polling_member_without_a_step_links_to_an_earlier_assigned_post() {
+        // A timer polling member is never assigned on its stack, so it has no
+        // step. A shared business key still names the assigned POST that
+        // started the polling; order alone never does.
+        let mut groups = Groups::new();
+        let mut order = assigned_root(0, "POST", "https://example.com/api/order", 1_000, 4);
+        order["body"] = json!({"order_id":"ORD-9"});
+        groups.add(order);
+        for (id, started) in [(1, 1_100), (2, 1_200), (3, 1_300)] {
+            let mut poll = timer_record(
+                id,
+                "GET",
+                "https://example.com/api/status?order_id=ORD-9",
+                started,
+            );
+            poll["finished_ms"] = json!(started + 10);
+            groups.add(poll);
+        }
+        let status = groups
+            .records
+            .values()
+            .find(|record| {
+                record["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.contains("/api/status"))
+            })
+            .expect("polling group");
+        assert_eq!(status["polling"]["related"], "inferred");
+        assert_eq!(status["polling"]["root_request_ref"], "req-0");
         assert!(status["polling"]["reasons"]
             .as_array()
             .unwrap()
