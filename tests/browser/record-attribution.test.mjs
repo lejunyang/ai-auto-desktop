@@ -97,6 +97,30 @@ async function clickElement(root,label,url,port,env,{waitFor,holdMs}={}){
   assert.deepEqual(result.result,{clicked:true},JSON.stringify(result));
   return result;
 }
+// Read the walkthrough, run steps --save and read the saved workflow so each
+// normal-entry scenario can assert and persist the request-wait candidate.
+async function readStepsBack(out,env,name){
+  const walkthrough=await readFile(join(out,'walkthrough.md'),'utf8');
+  const answer=await ok(['browser','record','steps','--out',out,'--save',name,'--overwrite'],env,120000);
+  const workflowPath=answer.saved?.workflow_path;
+  const workflow=workflowPath?JSON.parse(await readFile(workflowPath,'utf8')):null;
+  return {walkthrough,answer,workflow,workflowPath};
+}
+// Persist one normal-entry scenario's recording, truth and readback. `facts`
+// carries the scenario-specific evidence the reviewer reads back: page/server
+// events and, for the hold and just-before-intent samples, the exact page
+// times or the receipt/gap the test actually selected.
+async function saveScenarioEvidence(evidenceDir,facts){
+  if(!evidenceDir) return;
+  await writeJson(evidenceDir,'observations.json',facts.observations);
+  await writeJson(evidenceDir,'intents.json',facts.intents);
+  await writeJson(evidenceDir,'messages.json',facts.messages);
+  await writeJson(evidenceDir,'initiator.json',facts.stacks);
+  await writeJson(evidenceDir,'decision.json',facts.decision);
+  await writeJson(evidenceDir,'steps-output.json',facts.stepsOutput);
+  await writeFile(join(evidenceDir,'walkthrough.md'),facts.walkthrough);
+  if(facts.workflowPath) await cp(facts.workflowPath,join(evidenceDir,'workflow.json'));
+}
 async function startRow(out,ref){
   const row=(await evidence(out,'network-requests.jsonl')).find(r=>r.phase==='start'&&r.ref===ref);
   assert.ok(row,`no start row for ${ref}`);
@@ -372,17 +396,23 @@ test('an iframe postMessage that makes the main document fetch is attributed to 
     assert.equal(initiator.message,true,'the initiator must name a postMessage dispatch');
     assert.equal(initiator.source,'async',JSON.stringify(initiator));
     assert.equal(initiator.message_frame,iframeIntent.frame_id,JSON.stringify({initiator,iframeIntent}));
+    const back=await readStepsBack(out,env,'postmessage');
+    const waitStep=back.answer.steps.find(s=>(s.request_wait_candidates||[]).some(c=>String(c.match?.url||'').endsWith('/api/from-message')));
+    assert.ok(waitStep,JSON.stringify(back.answer.steps.map(s=>({id:s.id,locator:s.locator,candidates:s.request_wait_candidates}))));
+    assert.equal(waitStep.locator?.name,'ifr消息',JSON.stringify(waitStep.locator));
+    assert.ok(walkthroughSection(back.walkthrough,iframeStep.id).includes('/api/from-message'),back.walkthrough);
     if(evidenceDir){
-      await writeJson(evidenceDir,'observations.json',{
-        head:process.env.AAD_TEST_HEAD||null,aad,aad_sha256:process.env.AAD_TEST_SHA256||null,
-        headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
-        flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
-        server_requests:requests,page_log:pageLog,start_row:start,approved_window:approvedWindow(start),
+      await saveScenarioEvidence(evidenceDir,{
+        observations:{
+          head:process.env.AAD_TEST_HEAD||null,aad,aad_sha256:process.env.AAD_TEST_SHA256||null,
+          headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
+          flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+          server_requests:requests,page_log:pageLog,start_row:start,approved_window:approvedWindow(start),
+          iframe_intent:iframeIntent,selected_message_ref:decision.message_ref,
+        },
+        intents,messages,stacks,decision,
+        stepsOutput:back.answer,walkthrough:back.walkthrough,workflowPath:back.workflowPath,
       });
-      await writeJson(evidenceDir,'intents.json',intents);
-      await writeJson(evidenceDir,'messages.json',messages);
-      await writeJson(evidenceDir,'initiator.json',stacks);
-      await writeJson(evidenceDir,'decision.json',decision);
     }
   } finally {
     if(recorder) await recorder;
@@ -730,9 +760,11 @@ test('an iframe message that arrives during a main-button hold does not take the
   };
   const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],{headed});
   let recorder;
+  const evidenceDir=process.env.AAD_TEST_EVIDENCE_DIR;
+  let out;
   try {
     env.AAD_CDP_PORT=String(f.port);
-    const out=join(env.AAD_RECORDINGS_DIR,'message-during-hold');
+    out=join(env.AAD_RECORDINGS_DIR,'message-during-hold');
     recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
     await until('recorder ready',async()=>{
       const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
@@ -761,6 +793,7 @@ test('an iframe message that arrives during a main-button hold does not take the
     const network=await jsonl(join(out,'evidence','network.jsonl'));
     const group=network.find(r=>r.request?.url?.endsWith('/api/from-main'));
     assert.ok(group,'the main-document request must be recorded');
+    const start=await startRow(out,group.id);
     const decision=await finalDecision(out,group.id);
     assert.equal(decision.state,'assigned',JSON.stringify(decision));
     assert.equal(decision.step_id,saveStep.id,JSON.stringify(decision));
@@ -786,9 +819,34 @@ test('an iframe message that arrives during a main-button hold does not take the
     const down=at('down'),message=at('message'),click=at('click');
     assert.ok(down&&message&&click,JSON.stringify(pageLog));
     assert.ok(down.at<=message.at&&message.at<=click.at,`the message must arrive inside the hold: ${JSON.stringify(pageLog)}`);
+    const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
+    const initiator=stacks.find(s=>s.ref===group.stack_ref);
+    assert.ok(initiator,'the request must point at its own initiator');
+    const back=await readStepsBack(out,env,'hold');
+    const waitStep=back.answer.steps.find(s=>(s.request_wait_candidates||[]).some(c=>String(c.match?.url||'').endsWith('/api/from-main')));
+    assert.ok(waitStep,JSON.stringify(back.answer.steps.map(s=>({id:s.id,locator:s.locator,candidates:s.request_wait_candidates}))));
+    assert.equal(waitStep.locator?.name,'保存',JSON.stringify(waitStep.locator));
+    assert.ok(walkthroughSection(back.walkthrough,saveStep.id).includes('/api/from-main'),back.walkthrough);
+    if(evidenceDir){
+      await saveScenarioEvidence(evidenceDir,{
+        observations:{
+          head:process.env.AAD_TEST_HEAD||null,aad,aad_sha256:process.env.AAD_TEST_SHA256||null,
+          headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
+          flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+          server_requests:requests,page_log:pageLog,hold_times:{down:down.at,message:message.at,click:click.at},
+          start_row:start,approved_window:approvedWindow(start),save_intent:saveIntent,
+        },
+        intents,messages,stacks,decision,
+        stepsOutput:back.answer,walkthrough:back.walkthrough,workflowPath:back.workflowPath,
+      });
+    }
   } finally {
     if(recorder) await recorder;
     await f.close();
+    if(evidenceDir&&out){
+      await mkdir(evidenceDir,{recursive:true});
+      await cp(out,join(evidenceDir,'recording'),{recursive:true,force:true});
+    }
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
@@ -832,9 +890,11 @@ test('an iframe message just before the main intent does not take the main click
   };
   const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],{headed});
   let recorder;
+  const evidenceDir=process.env.AAD_TEST_EVIDENCE_DIR;
+  let out;
   try {
     env.AAD_CDP_PORT=String(f.port);
-    const out=join(env.AAD_RECORDINGS_DIR,'message-near-intent');
+    out=join(env.AAD_RECORDINGS_DIR,'message-near-intent');
     recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
     await until('recorder ready',async()=>{
       const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
@@ -864,6 +924,7 @@ test('an iframe message just before the main intent does not take the main click
     const network=await jsonl(join(out,'evidence','network.jsonl'));
     const group=network.find(r=>r.request?.url?.endsWith('/api/from-main'));
     assert.ok(group,'the main-document request must be recorded');
+    const start=await startRow(out,group.id);
     const decision=await finalDecision(out,group.id);
     assert.equal(decision.state,'assigned',JSON.stringify(decision));
     assert.equal(decision.step_id,saveStep.id,JSON.stringify(decision));
@@ -886,9 +947,34 @@ test('an iframe message just before the main intent does not take the main click
     const receipt=pool.reduce((a,b)=>b.mapped_hi_ms>a.mapped_hi_ms?b:a);
     const gap=saveIntent.mapped_lo_ms-receipt.mapped_hi_ms;
     assert.ok(gap>=-5&&gap<50,`message must precede the main intent by under 50ms, got ${gap}ms`);
+    const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
+    const initiator=stacks.find(s=>s.ref===group.stack_ref);
+    assert.ok(initiator,'the request must point at its own initiator');
+    const back=await readStepsBack(out,env,'near-intent');
+    const waitStep=back.answer.steps.find(s=>(s.request_wait_candidates||[]).some(c=>String(c.match?.url||'').endsWith('/api/from-main')));
+    assert.ok(waitStep,JSON.stringify(back.answer.steps.map(s=>({id:s.id,locator:s.locator,candidates:s.request_wait_candidates}))));
+    assert.equal(waitStep.locator?.name,'保存',JSON.stringify(waitStep.locator));
+    assert.ok(walkthroughSection(back.walkthrough,saveStep.id).includes('/api/from-main'),back.walkthrough);
+    if(evidenceDir){
+      await saveScenarioEvidence(evidenceDir,{
+        observations:{
+          head:process.env.AAD_TEST_HEAD||null,aad,aad_sha256:process.env.AAD_TEST_SHA256||null,
+          headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
+          flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+          server_requests:requests,start_row:start,approved_window:approvedWindow(start),
+          save_intent:saveIntent,selected_receipt:receipt,gap_ms:gap,
+        },
+        intents,messages,stacks,decision,
+        stepsOutput:back.answer,walkthrough:back.walkthrough,workflowPath:back.workflowPath,
+      });
+    }
   } finally {
     if(recorder) await recorder;
     await f.close();
+    if(evidenceDir&&out){
+      await mkdir(evidenceDir,{recursive:true});
+      await cp(out,join(evidenceDir,'recording'),{recursive:true,force:true});
+    }
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
