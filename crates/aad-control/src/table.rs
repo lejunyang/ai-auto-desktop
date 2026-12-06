@@ -334,6 +334,7 @@ impl Session {
                 direction: Direction::Down,
                 notches: Some(1),
                 fraction: None,
+                input_timing: None,
             }
         } else {
             Action::click()
