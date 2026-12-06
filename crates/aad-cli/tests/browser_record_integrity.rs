@@ -67,7 +67,8 @@ fn attribution_manifest(
         "schema": 1, "policy_version": "action-window-1",
         "files": ["evidence/intent.jsonl", "evidence/clocks.jsonl",
             "evidence/initiator.jsonl", "evidence/messages.jsonl",
-            "evidence/attribution.jsonl", "evidence/network-requests.jsonl"],
+            "evidence/attribution.jsonl", "evidence/network-requests.jsonl",
+            "evidence/request-index.jsonl"],
         "counts": {"intents": intents, "stacks": stacks, "messages": 0,
             "requests": requests, "groups": 1, "evicted_attributions": 0},
         "evidence_complete": complete
@@ -131,20 +132,37 @@ impl AttributionFixture {
             phases.join("\n") + "\n",
         )
         .unwrap();
+        let index: Vec<String> = (1..=self.requests)
+            .map(|id| {
+                json!({"ref": format!("req-{id}"), "group_ref": "req-1",
+                    "wire_key": format!("page|s|{id}"), "hop": 0})
+                .to_string()
+            })
+            .collect();
+        fs::write(
+            dir.join("evidence/request-index.jsonl"),
+            index.join("\n") + "\n",
+        )
+        .unwrap();
         let members: Vec<String> = (1..=self.requests).map(|id| format!("req-{id}")).collect();
         let mut group = json!({"id": "req-1", "step_id": 1, "count": self.requests,
             "member_count": self.requests, "members": members, "members_truncated": false,
             "request": {"method": "POST", "url": "https://example.test/api"},
             "response": {"status": 200}, "body_status": "ok",
-            "attribution": {"state": "assigned", "confidence": "medium", "reasons": ["same_frame"]}});
+            "attribution": {"request_ref": "req-1", "state": "assigned", "step_id": 1,
+                "confidence": "medium", "reasons": ["same_frame"]}});
         if self.stacks > 0 {
             group["stack_ref"] = json!("stack-1");
         }
         fs::write(dir.join("evidence/network.jsonl"), group.to_string() + "\n").unwrap();
         let attributions: Vec<String> = (1..=self.requests)
             .map(|id| {
-                json!({"request_ref": format!("req-{id}"), "state": "assigned", "step_id": 1})
-                    .to_string()
+                json!({"schema": 1, "request_ref": format!("req-{id}"),
+                    "state": "assigned", "step_id": 1, "confidence": "medium",
+                    "reasons": ["same_frame"], "evidence_refs": [], "candidates": [],
+                    "candidates_total": 0, "candidates_truncated": false,
+                    "policy_version": "action-window-1", "revision": 2, "final": true})
+                .to_string()
             })
             .collect();
         fs::write(
@@ -465,6 +483,179 @@ fn a_corrupt_network_line_fails_export_and_save() {
                 .as_str()
                 .unwrap()
                 .contains("evidence/network.jsonl line 2 is not valid JSON")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_missing_member_stack_fails_export_and_save() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // The second request's own decision cites a stack the journal lost, even
+    // though the group head still has its own stack.
+    let path = temp.path().join("evidence/attribution.jsonl");
+    let rows: Vec<String> = (1..=2u64)
+        .map(|id| {
+            let evidence = if id == 2 {
+                json!(["stack-2"])
+            } else {
+                json!([])
+            };
+            json!({"schema": 1, "request_ref": format!("req-{id}"), "state": "assigned",
+                "step_id": 1, "confidence": "medium", "reasons": ["same_frame"],
+                "evidence_refs": evidence, "candidates": [], "candidates_total": 0,
+                "candidates_truncated": false, "policy_version": "action-window-1",
+                "revision": 2, "final": true})
+            .to_string()
+        })
+        .collect();
+    fs::write(&path, rows.join("\n") + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem.as_str().unwrap().contains("cites stack-2")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_missing_final_revision_fails_export_and_save() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // Keep the request ref but drop the final revision, as a copied directory
+    // that lost revision 2 would look.
+    let path = temp.path().join("evidence/attribution.jsonl");
+    let rows: Vec<String> = (1..=2u64)
+        .map(|id| {
+            let (revision, final_) = if id == 2 { (1, false) } else { (2, true) };
+            json!({"schema": 1, "request_ref": format!("req-{id}"), "state": "assigned",
+                "step_id": 1, "confidence": "medium", "reasons": ["same_frame"],
+                "evidence_refs": [], "candidates": [], "candidates_total": 0,
+                "candidates_truncated": false, "policy_version": "action-window-1",
+                "revision": revision, "final": final_})
+            .to_string()
+        })
+        .collect();
+    fs::write(&path, rows.join("\n") + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem
+                .as_str()
+                .unwrap()
+                .contains("without a final revision")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_dangling_candidate_intent_fails_export_and_save() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    let path = temp.path().join("evidence/attribution.jsonl");
+    let rows: Vec<String> = (1..=2u64)
+        .map(|id| {
+            let candidates = if id == 2 {
+                json!([{"intent_ref": "intent-9", "step_id": 1}])
+            } else {
+                json!([])
+            };
+            json!({"schema": 1, "request_ref": format!("req-{id}"), "state": "assigned",
+                "step_id": 1, "confidence": "medium", "reasons": ["same_frame"],
+                "evidence_refs": [], "candidates": candidates, "candidates_total": 1,
+                "candidates_truncated": false, "policy_version": "action-window-1",
+                "revision": 2, "final": true})
+            .to_string()
+        })
+        .collect();
+    fs::write(&path, rows.join("\n") + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem.as_str().unwrap().contains("cites intent intent-9")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_network_projection_that_disagrees_with_the_final_decision_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // The folded projection still says assigned while the final decision says
+    // the request was never assigned to the step.
+    let path = temp.path().join("evidence/network.jsonl");
+    let mut group: Value = serde_json::from_str(fs::read_to_string(&path).unwrap().trim()).unwrap();
+    group["attribution"]["state"] = json!("unassigned");
+    group["attribution"]["step_id"] = Value::Null;
+    fs::write(&path, group.to_string() + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| {
+                let problem = problem.as_str().unwrap();
+                problem.contains("group req-1 has attribution state=")
+                    && problem.contains("unassigned")
+            }),
         "{summary}"
     );
 

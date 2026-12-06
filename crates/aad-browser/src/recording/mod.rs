@@ -3221,11 +3221,11 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
     let requests = count("requests");
     let complete = capability["evidence_complete"].as_bool().unwrap_or(false);
 
-    if intents > 0 {
-        read_required_evidence(out, "evidence/intent.jsonl", &mut problems);
+    let intent_rows = if intents > 0 {
+        read_required_evidence(out, "evidence/intent.jsonl", &mut problems)
     } else {
-        read_optional_evidence(out, "evidence/intent.jsonl", &mut problems);
-    }
+        read_optional_evidence(out, "evidence/intent.jsonl", &mut problems)
+    };
     if messages > 0 {
         read_required_evidence(out, "evidence/messages.jsonl", &mut problems);
     } else {
@@ -3241,6 +3241,7 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
         let phases = read_required_evidence(out, "evidence/network-requests.jsonl", &mut problems);
         let groups = read_required_evidence(out, "evidence/network.jsonl", &mut problems);
         let attributions = read_required_evidence(out, "evidence/attribution.jsonl", &mut problems);
+        let index = read_required_evidence(out, "evidence/request-index.jsonl", &mut problems);
         let stack_rows = if stacks > 0 {
             read_required_evidence(out, "evidence/initiator.jsonl", &mut problems)
         } else {
@@ -3257,10 +3258,117 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
                 requests
             ));
         }
+        // The per-request index is what lets a folded group enumerate every
+        // request past the bounded member list. It must cover exactly the same
+        // request set and name a group for each.
+        let index_refs: HashSet<String> = index
+            .iter()
+            .filter_map(|row| row["ref"].as_str().map(str::to_string))
+            .collect();
+        if index_refs.len() as u64 != requests {
+            problems.push(format!(
+                "evidence/request-index.jsonl names {} requests but manifest records {}",
+                index_refs.len(),
+                requests
+            ));
+        }
+        for reference in phase_refs.difference(&index_refs) {
+            problems.push(format!(
+                "request {reference} has no row in evidence/request-index.jsonl"
+            ));
+        }
+        for row in &index {
+            if row["group_ref"].as_str().is_none_or(str::is_empty) {
+                problems.push("evidence/request-index.jsonl has a row without a group_ref".into());
+            }
+        }
         let stack_refs: HashSet<String> = stack_rows
             .iter()
             .filter_map(|row| row["ref"].as_str().map(str::to_string))
             .collect();
+        if stack_refs.len() as u64 != stacks {
+            problems.push(format!(
+                "evidence/initiator.jsonl records {} stacks but manifest records {}",
+                stack_refs.len(),
+                stacks
+            ));
+        }
+        let intent_refs: HashSet<String> = intent_rows
+            .iter()
+            .filter_map(|row| row["ref"].as_str().map(str::to_string))
+            .collect();
+        // Select the final revision per request_ref. A copy that dropped the
+        // revision-2 row would otherwise pass because the ref count is intact.
+        let mut final_by_ref: BTreeMap<String, &Value> = BTreeMap::new();
+        for row in &attributions {
+            let Some(reference) = row["request_ref"].as_str() else {
+                problems.push("evidence/attribution.jsonl has an entry without request_ref".into());
+                continue;
+            };
+            let revision = row["revision"].as_u64().unwrap_or(0);
+            let newer = final_by_ref
+                .get(reference)
+                .map(|old| revision >= old["revision"].as_u64().unwrap_or(0))
+                .unwrap_or(true);
+            if newer {
+                final_by_ref.insert(reference.to_string(), row);
+            }
+        }
+        if final_by_ref.len() as u64 != requests {
+            problems.push(format!(
+                "evidence/attribution.jsonl decides {} requests but manifest records {}",
+                final_by_ref.len(),
+                requests
+            ));
+        }
+        // A request without a final revision is only legitimate when the
+        // recorder reported an evicted decision input; the counts must agree.
+        let mut non_final = 0u64;
+        for (reference, row) in &final_by_ref {
+            if !phase_refs.contains(reference) {
+                problems.push(format!(
+                    "evidence/attribution.jsonl references request {reference} that evidence/network-requests.jsonl does not record"
+                ));
+            }
+            if row["final"].as_bool() != Some(true) {
+                non_final += 1;
+            }
+            // Every evidence ref a decision cites must resolve, including the
+            // stacks of members past the visible group list.
+            if let Some(list) = row["evidence_refs"].as_array() {
+                for evidence in list.iter().filter_map(Value::as_str) {
+                    if !stack_refs.contains(evidence) {
+                        problems.push(format!(
+                            "attribution for {reference} cites {evidence} that evidence/initiator.jsonl does not record"
+                        ));
+                    }
+                }
+            }
+            if let Some(candidates) = row["candidates"].as_array() {
+                for candidate in candidates {
+                    if let Some(intent) = candidate["intent_ref"].as_str() {
+                        if !intent_refs.contains(intent) {
+                            problems.push(format!(
+                                "attribution for {reference} cites intent {intent} that evidence/intent.jsonl does not record"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(root) = row["root_request_ref"].as_str() {
+                if !phase_refs.contains(root) {
+                    problems.push(format!(
+                        "attribution for {reference} inherits from request {root} that evidence/network-requests.jsonl does not record"
+                    ));
+                }
+            }
+        }
+        let evicted = count("evicted_attributions");
+        if non_final > evicted {
+            problems.push(format!(
+                "evidence/attribution.jsonl has {non_final} requests without a final revision but manifest reports only {evicted} evicted decisions"
+            ));
+        }
         let mut members = HashSet::new();
         let mut member_total = 0u64;
         for group in &groups {
@@ -3284,6 +3392,25 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
                     ));
                 }
             }
+            // The folded group speaks for its head request. Its projection must
+            // match that request's final decision instead of an older revision.
+            if let Some(head) = group["id"].as_str() {
+                match final_by_ref.get(head) {
+                    Some(decision) => {
+                        for key in ["state", "confidence", "step_id", "request_ref"] {
+                            if group["attribution"][key] != decision[key] {
+                                problems.push(format!(
+                                    "evidence/network.jsonl group {head} has attribution {key}={} but its final decision is {}",
+                                    group["attribution"][key], decision[key]
+                                ));
+                            }
+                        }
+                    }
+                    None => problems.push(format!(
+                        "evidence/network.jsonl group {head} has no final attribution decision"
+                    )),
+                }
+            }
         }
         if member_total != requests {
             problems.push(format!(
@@ -3298,32 +3425,8 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
                 ));
             }
         }
-        let mut attributed = HashSet::new();
-        for row in &attributions {
-            match row["request_ref"].as_str() {
-                Some(reference) => {
-                    attributed.insert(reference.to_string());
-                }
-                None => problems
-                    .push("evidence/attribution.jsonl has an entry without request_ref".into()),
-            }
-        }
-        if attributed.len() as u64 != requests {
-            problems.push(format!(
-                "evidence/attribution.jsonl decides {} requests but manifest records {}",
-                attributed.len(),
-                requests
-            ));
-        }
-        for reference in &attributed {
-            if !phase_refs.contains(reference) {
-                problems.push(format!(
-                    "evidence/attribution.jsonl references request {reference} that evidence/network-requests.jsonl does not record"
-                ));
-            }
-        }
         for member in &members {
-            if !attributed.contains(member) {
+            if !final_by_ref.contains_key(member) {
                 problems.push(format!("request {member} has no attribution decision"));
             }
         }
@@ -3486,9 +3589,10 @@ pub fn export_text(out: &Path, contents: &str) -> Result<()> {
     // before the walkthrough is replaced. During finish the on-disk manifest
     // still says `recording`, so this check is skipped there and the recorder
     // renders its own just-written evidence.
-    if let Some(capability) = capability_integrity(out)? {
+    let capability = capability_integrity(out)?;
+    if let Some(capability) = capability.as_ref() {
         if !capability.consistent {
-            return Err(Box::new(EvidenceInconsistent(capability)));
+            return Err(Box::new(EvidenceInconsistent(capability.clone())));
         }
     }
     let steps: Vec<Step> = contents
@@ -3497,14 +3601,21 @@ pub fn export_text(out: &Path, contents: &str) -> Result<()> {
         .collect::<std::result::Result<_, _>>()?;
     // Read the persisted final attribution projection so online finish and
     // offline export render the same facts instead of re-scoring from steps.
-    let network: Vec<Value> = std::fs::read_to_string(out.join("evidence/network.jsonl"))
-        .ok()
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    // A new recording was already proven intact above, so a missing or corrupt
+    // projection is an error rather than an empty walkthrough; a legacy
+    // directory keeps its lenient read.
+    let network: Vec<Value> = if capability.is_some() {
+        read_evidence(out, "evidence/network.jsonl")?
+    } else {
+        std::fs::read_to_string(out.join("evidence/network.jsonl"))
+            .ok()
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let mut by_step: BTreeMap<usize, Vec<&Value>> = BTreeMap::new();
     let mut unattributed: Vec<&Value> = Vec::new();
     for record in &network {
