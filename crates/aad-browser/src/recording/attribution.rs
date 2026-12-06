@@ -26,6 +26,9 @@ pub struct Facts<'a> {
     pub script: bool,
     /// The captured stack resolved at least one async parent.
     pub async_chain: bool,
+    /// The frame that executed the top script stack frame, when the recorder
+    /// could trace scriptId -> execution context -> frame.
+    pub stack_frame: Option<String>,
     pub gesture: bool,
     /// The same stack fingerprint already repeated in this recording.
     pub background: bool,
@@ -122,6 +125,24 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
         }
         return build("unassigned", None, "low", vec!["time_only_no_stack"]);
     }
+    // A stack frame traced to a different document than the request frame is
+    // cross-frame evidence only when exactly one action in the window ran in
+    // that document.
+    if let Some(stack_frame) = facts.stack_frame.as_deref() {
+        let by_stack: Vec<&&Candidate> = matched
+            .iter()
+            .filter(|c| c.frame_id == stack_frame)
+            .collect();
+        if by_stack.len() == 1 {
+            if let Some(step) = by_stack[0].step_id {
+                let mut reasons = vec!["cross_frame", "stack_context", "within_window"];
+                if facts.gesture {
+                    reasons.push("user_gesture");
+                }
+                return build("assigned", Some(step), "medium", reasons);
+            }
+        }
+    }
     // Cross-frame needs a verifiable message receipt and a unique intent.
     if facts.message && matched.len() == 1 {
         if let Some(step) = matched[0].step_id {
@@ -175,6 +196,7 @@ mod tests {
             hi_ms: hi,
             script: true,
             async_chain: false,
+            stack_frame: None,
             gesture: true,
             background: false,
             message: false,
@@ -244,6 +266,34 @@ mod tests {
         let a = decide(&f, &c);
         assert_eq!(a["state"], "assigned");
         assert_eq!(a["step_id"], 2);
+    }
+
+    #[test]
+    fn cross_frame_with_stack_context_is_assigned_medium() {
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.stack_frame = Some("iframe".into());
+        let c = [candidate("intent-1", "iframe", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "assigned");
+        assert_eq!(a["step_id"], 2);
+        assert_eq!(a["confidence"], "medium");
+        assert!(a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("stack_context")));
+    }
+
+    #[test]
+    fn cross_frame_with_two_stack_actions_is_ambiguous() {
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.stack_frame = Some("iframe".into());
+        let c = [
+            candidate("intent-1", "iframe", 900.0, 950.0, Some(2)),
+            candidate("intent-2", "iframe", 960.0, 990.0, Some(3)),
+        ];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        assert_eq!(a["step_id"], Value::Null);
     }
 
     #[test]

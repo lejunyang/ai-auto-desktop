@@ -55,6 +55,10 @@ struct Page {
     id: String,
     client: Client,
     contexts: HashMap<(String, i64), Context>,
+    /// Main-world execution contexts mapped to their frame, so a stack
+    /// `scriptId` can be traced to the document that executed it. This is kept
+    /// apart from `contexts`, which only holds the recorder's isolated world.
+    context_frames: HashMap<(String, i64), String>,
     scripts: Vec<(String, String)>,
     sessions: HashSet<String>,
     pending_shot: bool,
@@ -335,6 +339,7 @@ impl Recorder {
             id: target.id.clone(),
             client,
             contexts: HashMap::new(),
+            context_frames: HashMap::new(),
             scripts: Vec::new(),
             sessions: HashSet::new(),
             pending_shot: true,
@@ -819,12 +824,30 @@ impl Recorder {
             .debugger_ready
             .contains(&(page.to_string(), session.to_string()));
         let fingerprint = stack_fingerprint(initiator);
+        // Trace the top script frame to the document that executed it, so a
+        // request sent by the main document from iframe code keeps a
+        // verifiable link to the iframe action.
+        let stack_frame = initiator["stack"]["callFrames"]
+            .as_array()
+            .and_then(|frames| frames.first())
+            .and_then(|frame| frame["scriptId"].as_str())
+            .and_then(|script| {
+                let context = *self.script_contexts.get(&(
+                    page.to_string(),
+                    session.to_string(),
+                    script.to_string(),
+                ))?;
+                self.pages[index]
+                    .context_frames
+                    .get(&(session.to_string(), context))
+                    .cloned()
+            });
         let base = |status: &str| {
             json!({
                 "ref":format!("stack-{}",self.network_sequence),
                 "session":session,"debugger_ready":ready,
                 "initiator":initiator,"has_user_gesture":has_user_gesture,
-                "fingerprint":fingerprint,"async":false,
+                "fingerprint":fingerprint,"async":false,"frame":stack_frame,
                 "segments":0,"frames":0,"resolved_parents":[],"unresolved_parent_ids":[],
                 "status":status
             })
@@ -905,7 +928,7 @@ impl Recorder {
             "ref":format!("stack-{}",self.network_sequence),
             "session":session,"debugger_ready":ready,
             "initiator":initiator,"has_user_gesture":has_user_gesture,
-            "fingerprint":fingerprint,"async":parented,
+            "fingerprint":fingerprint,"async":parented,"frame":stack_frame,
             "segments":segments,"frames":frames,
             "resolved_parents":resolved,"unresolved_parent_ids":unresolved,
             "status":status
@@ -979,6 +1002,16 @@ impl Recorder {
             "Page.frameDetached" => self.downloads.invalidate(self.steps.len()),
             "Runtime.executionContextCreated" => {
                 let context = &p["context"];
+                if let (Some(id), Some(frame)) = (
+                    context["id"].as_i64(),
+                    context["auxData"]["frameId"].as_str(),
+                ) {
+                    if self.pages[index].context_frames.len() < 4096 {
+                        self.pages[index]
+                            .context_frames
+                            .insert((session.into(), id), frame.into());
+                    }
+                }
                 if context["name"] == self.world {
                     if let Some(id) = context["id"].as_i64() {
                         self.pages[index]
@@ -1007,12 +1040,19 @@ impl Recorder {
                     session.into(),
                     p["executionContextId"].as_i64().unwrap_or(-1),
                 ));
+                self.pages[index].context_frames.remove(&(
+                    session.into(),
+                    p["executionContextId"].as_i64().unwrap_or(-1),
+                ));
             }
             "Runtime.executionContextsCleared" => {
                 if let Some(queue) = self.sample_frames.get_mut(&page_id) {
                     queue.retain(|(s, _)| s != session);
                 }
                 self.pages[index].contexts.retain(|(s, _), _| s != session);
+                self.pages[index]
+                    .context_frames
+                    .retain(|(s, _), _| s != session);
                 self.clocks.forget_session(&page_id, session);
                 #[cfg(feature = "lifecycle-test-hooks")]
                 if let Some(path) = std::env::var_os("AAD_TEST_CONTEXTS_CLEARED") {
@@ -1058,6 +1098,9 @@ impl Recorder {
                     queue.retain(|(s, _)| s != detached);
                 }
                 self.pages[index].contexts.retain(|(s, _), _| s != detached);
+                self.pages[index]
+                    .context_frames
+                    .retain(|(s, _), _| s != detached);
                 self.pages[index].sessions.remove(detached);
                 self.clocks.forget_session(&page_id, detached);
             }
@@ -1504,6 +1547,7 @@ impl Recorder {
                     record["stack_ref"] = stack["ref"].clone();
                     record["stack_status"] = stack["status"].clone();
                     record["stack_async"] = stack["async"].clone();
+                    record["stack_frame"] = stack["frame"].clone();
                     let fingerprint = stack["fingerprint"].as_str().unwrap_or("").to_string();
                     record["stack_fingerprint"] = json!(fingerprint);
                     if !fingerprint.is_empty() {
@@ -1783,10 +1827,11 @@ impl Recorder {
             }
         };
         let candidates = self.intent_candidates(page, host_now);
-        // A call site that already repeated at least twice before the earliest
-        // action on this page is a background template, not this action's work.
-        // Counting repeats after the action would mislabel the polling the
-        // action itself started.
+        // A call site that already fired before the earliest action on this
+        // page and keeps firing is a background template, not this action's
+        // work. Counting only repeats after the action would mislabel the
+        // polling the action itself started, while requiring two pre-action
+        // samples misses a timer that was already running when recording began.
         let first_intent_ms = candidates
             .iter()
             .map(|candidate| candidate.lo_ms)
@@ -1795,11 +1840,7 @@ impl Recorder {
             .as_str()
             .and_then(|fingerprint| self.stack_times.get(fingerprint))
             .is_some_and(|times| {
-                times
-                    .iter()
-                    .filter(|time| (**time as f64) < first_intent_ms)
-                    .count()
-                    >= 2
+                times.len() >= 2 && times.iter().any(|time| (*time as f64) < first_intent_ms)
             });
         let facts = attribution::Facts {
             request_ref,
@@ -1808,6 +1849,7 @@ impl Recorder {
             hi_ms,
             script: record["stack_status"] == "complete",
             async_chain: record["stack_async"] == true,
+            stack_frame: record["stack_frame"].as_str().map(str::to_string),
             gesture: record["has_user_gesture"] == true,
             background,
             message: self.nearby_message(page, frame, lo_ms, hi_ms, host_now),
@@ -1982,6 +2024,7 @@ impl Recorder {
             id: id.clone(),
             client,
             contexts: HashMap::new(),
+            context_frames: HashMap::new(),
             scripts: Vec::new(),
             sessions: HashSet::new(),
             pending_shot: true,
