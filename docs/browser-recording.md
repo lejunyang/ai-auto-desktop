@@ -331,9 +331,9 @@ node --test --test-concurrency=1 tests/browser/launch.test.mjs tests/browser/obs
 # 对象录制：独立临时 profile，可信输入；检查重绘、重名关系、Recipe 回放、遮挡和跨 DPR 滚动。
 node --test --test-concurrency=1 tests/browser/record-canvas-objects.test.mjs
 # 显式等待检查点的真实录制与回放：0/2/4 秒就绪与超时；独立 Xvfb、临时 profile、回环 CDP。
-xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' \
-  env AAD_TEST_CHROME=/usr/bin/chromium OMEM_ARTIFACTS=<dir> \
-  node tests/browser/record-checkpoint-trial.mjs --aad target/debug/aad
+$env:AAD_TEST_CHROME = '/usr/bin/chromium'
+$env:OMEM_ARTIFACTS = '<dir>'
+xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' node tests/browser/record-checkpoint-trial.mjs --aad target/debug/aad
 ```
 
 Windows 11 + Chrome 本机串行 7/7 通过（2026-11-07）。Windows 上 Node 无法向子进程发送 Ctrl+C，生命周期用例改用 `browser-record stop` 优雅停止。本机 Edge 以相同参数启动后在 CDP 就绪前即以退出码 0 退出（无相关组策略），原因未查，Edge 下的这组用例 **[待验证]**。
