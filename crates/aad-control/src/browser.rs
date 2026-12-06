@@ -276,7 +276,7 @@ struct NetworkLog {
 
 enum FrameAccess {
     Granted,
-    Denied(AutomationError),
+    Denied(Box<AutomationError>),
     Detached,
 }
 
@@ -434,7 +434,7 @@ impl Page {
     fn verified_access(&self, frame_id: &str) -> Result<()> {
         match self.frame_access.get(frame_id) {
             Some(FrameAccess::Granted) => Ok(()),
-            Some(FrameAccess::Denied(denied)) => Err(denied.clone()),
+            Some(FrameAccess::Denied(denied)) => Err((**denied).clone()),
             Some(FrameAccess::Detached) | None => {
                 Err(error("CONTROL.STALE_TARGET", "browser frame was detached"))
             }
@@ -488,7 +488,7 @@ impl Page {
         if !document.loader.is_empty() && self.granted_parent(document) {
             let access = match self.access.check_document(url) {
                 Ok(()) => FrameAccess::Granted,
-                Err(denied) => FrameAccess::Denied(denied),
+                Err(denied) => FrameAccess::Denied(Box::new(denied)),
             };
             self.frame_access.insert(id.to_owned(), access);
         }
@@ -1151,7 +1151,7 @@ impl BrowserBackend {
         for (id, _) in frames {
             let access = match self.check_frame_access(frames, id) {
                 Ok(()) => FrameAccess::Granted,
-                Err(denied) => FrameAccess::Denied(denied),
+                Err(denied) => FrameAccess::Denied(Box::new(denied)),
             };
             page.frame_access.insert(id.clone(), access);
         }

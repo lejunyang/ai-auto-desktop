@@ -3695,10 +3695,14 @@ fn restricted_ndjson(
             ..Default::default()
         },
     ));
-    let (server_in, client_out) = std::io::pipe().unwrap();
-    let (client_in, server_out) = std::io::pipe().unwrap();
-    let server = std::thread::spawn(move || transport::serve(server_in, server_out, restricted));
-    let client = transport::RemoteClient::from_streams(client_in, client_out).unwrap();
+    // A loopback socket pair: `std::io::pipe` is newer than the crate's MSRV.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client_stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server_stream, _) = listener.accept().unwrap();
+    let server_in = server_stream.try_clone().unwrap();
+    let server = std::thread::spawn(move || transport::serve(server_in, server_stream, restricted));
+    let client_in = client_stream.try_clone().unwrap();
+    let client = transport::RemoteClient::from_streams(client_in, client_stream).unwrap();
     (client, server)
 }
 
