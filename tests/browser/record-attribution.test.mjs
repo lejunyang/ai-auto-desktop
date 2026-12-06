@@ -158,6 +158,69 @@ test('the first fire of a background timer is not attributed to a click', async 
   }
 });
 
+test('an Enter request binds to the enter action', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const page=`<!doctype html><meta charset="UTF-8"><title>搜索归属</title>
+<input id="q" type="text" aria-label="搜索框"><p id="status">idle</p>
+<script>
+  const q=document.getElementById('q');
+  q.addEventListener('keydown',event=>{
+    if(event.key==='Enter'){
+      event.preventDefault();
+      fetch('/api/search',{method:'POST',headers:{'content-type':'application/json'},body:'{"q":"x"}'})
+        .then(r=>r.json()).then(b=>{document.getElementById('status').textContent=b.ok?'done':'no';});
+    }
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/search'){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'enter');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    await f.cdp.eval(`document.getElementById('q').focus()`);
+    const enter={type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13};
+    await f.cdp.call('Input.dispatchKeyEvent',enter);
+    await f.cdp.call('Input.dispatchKeyEvent',{...enter,type:'keyUp'});
+    await until('search request',()=>requests.some(r=>r.url==='/api/search'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    assert.equal(actions.length,1,JSON.stringify(actions.map(s=>s.action.kind)));
+    assert.equal(actions[0].action.kind,'enter');
+    assert.ok(actions[0].action.intent_sequence!=null,JSON.stringify(actions[0].action));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const search=network.find(r=>r.request?.url?.endsWith('/api/search'));
+    assert.ok(search,'the search POST must be recorded');
+    assert.equal(search.attribution?.state,'assigned',JSON.stringify(search.attribution));
+    assert.equal(search.attribution?.step_id,actions[0].id,JSON.stringify(search.attribution));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('a submit click ties polling to the order POST, not the earlier log POST', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
