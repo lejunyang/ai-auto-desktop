@@ -277,35 +277,95 @@ def record(recorder, perform, continuous=False, settle=None):
 @contextmanager
 def recorder_session(argv, ready_timeout=5):
     """Start the XRecord reader under bounded process management."""
-    with process(argv, stdout=subprocess.PIPE, text=True, bufsize=1) as child:
-        line = readline_bounded(child.stdout, ready_timeout, "XRecord setup")
-        assert line == "ready\n", f"XRecord setup failed: {line!r}"
-        yield Recorder(child)
+    with process(argv, stdout=subprocess.PIPE, bufsize=0) as child:
+        recorder = Recorder(child)
+        recorder.wait_ready(ready_timeout)
+        yield recorder
 
 
 class Recorder:
-    """Read the XRecord stream from a managed child; never owns its process."""
+    """Read the XRecord stream from a managed child; never owns its process.
+
+    Reads raw bytes and keeps its own line buffer. A buffered text stream can
+    pull several lines from the pipe on one ``readline`` and leave the rest in
+    user space, so a batch of moves plus the press looks quiet to ``select``
+    and the press is stranded (#2975). Consuming the line buffer before waiting
+    on the descriptor avoids that.
+    """
 
     def __init__(self, child):
         self.child = child
+        self.fd = child.stdout.fileno()
+        self.buffer = b""
+        self.pending = []
         self.events = []
+        self.seen = 0
         self.closed = False
 
-    def _pump(self, timeout):
-        if self.closed or not select.select([self.child.stdout], [], [], timeout)[0]:
+    def _fill(self):
+        """Move every complete line out of the byte buffer into ``pending``."""
+        while b"\n" in self.buffer:
+            line, self.buffer = self.buffer.split(b"\n", 1)
+            line = line.strip()
+            if line:
+                self.pending.append(line)
+
+    def _consume(self):
+        """Append all buffered lines to ``events``; return how many were added."""
+        self._fill()
+        count = 0
+        while self.pending:
+            self.events.append(tuple(map(int, self.pending.pop(0).split())))
+            count += 1
+        return count
+
+    def _pull(self, timeout):
+        """Wait up to ``timeout`` and append any new bytes to the buffer."""
+        if self.closed or not select.select([self.fd], [], [], timeout)[0]:
             return False
-        line = self.child.stdout.readline()
-        if not line:
+        chunk = os.read(self.fd, 65536)
+        if not chunk:
             self.closed = True
             return False
-        self.events.append(tuple(map(int, line.split())))
+        self.buffer += chunk
         return True
+
+    def _pump(self, timeout):
+        # Consume already-buffered complete lines before waiting on the fd.
+        if self._consume():
+            return True
+        if not self._pull(timeout):
+            return False
+        return self._consume() > 0
+
+    def _next_line(self, timeout, description):
+        deadline = time.monotonic() + timeout
+        while True:
+            self._fill()
+            if self.pending:
+                return self.pending.pop(0)
+            if self.closed:
+                raise AssertionError(f"closed: {description}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"timed out: {description}")
+            self._pull(remaining)
+
+    def wait_ready(self, timeout):
+        line = self._next_line(timeout, "XRecord setup")
+        assert line == b"ready", f"XRecord setup failed: {line!r}"
 
     def wait(self, predicate, description, timeout=8):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self._pump(0.02) and predicate(self.events[-1]):
-                return self.events[-1]
+            self._pump(0.02)
+            # A single flush can deliver several events; scan every new one so
+            # a press behind trailing motion is still matched.
+            while self.seen < len(self.events):
+                event = self.events[self.seen]
+                self.seen += 1
+                if predicate(event):
+                    return event
         raise AssertionError(f"timed out: {description}")
 
     def settle(self, quiet=0.3, timeout=3):
@@ -318,6 +378,18 @@ class Recorder:
             elif time.monotonic() - quiet_since >= quiet:
                 break
         return self.events
+
+    def _drain(self):
+        """Read whatever the dead child left in the pipe without blocking."""
+        while True:
+            try:
+                chunk = os.read(self.fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.buffer += chunk
+        self._consume()
 
     def finish(self, timeout=2, quiet=0.2):
         """Drain, then stop the reader within a bounded time."""
@@ -336,9 +408,7 @@ class Recorder:
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait()
-        for line in self.child.stdout:
-            if line.strip():
-                self.events.append(tuple(map(int, line.split())))
+        self._drain()
         self.closed = True
         return self.events
 
@@ -680,6 +750,27 @@ def probe():
     except AssertionError as error:
         assert "XRecord setup" in str(error), error
     assert time.monotonic() - start < 5, "ready timeout was not bounded"
+
+    # One flush can deliver moves and then the press. The old text-buffered
+    # reader pulled the whole batch into user space, so select saw a quiet fd
+    # and the press was stranded (#2975). wait() must still match it.
+    batch = ("import sys,time;"
+             "sys.stdout.write('ready\\n');"
+             "sys.stdout.write('6 10 10 0 0 10\\n6 20 10 0 0 20\\n4 30 10 1 0 30\\n');"
+             "sys.stdout.flush();time.sleep(60)")
+    with recorder_session([sys.executable, "-c", batch], ready_timeout=2) as observer:
+        press = observer.wait(lambda event: event[0] == 4, "batched press", timeout=2)
+        assert press[1:3] == (30, 10), press
+
+    # A later chunk after the batch must be read as well.
+    split = ("import sys,time;"
+             "sys.stdout.write('ready\\n6 10 10 0 0 10\\n');"
+             "sys.stdout.flush();time.sleep(0.2);"
+             "sys.stdout.write('4 30 10 1 0 30\\n');"
+             "sys.stdout.flush();time.sleep(60)")
+    with recorder_session([sys.executable, "-c", split], ready_timeout=2) as observer:
+        press = observer.wait(lambda event: event[0] == 4, "split press", timeout=3)
+        assert press[1:3] == (30, 10), press
 
     def rejects(verify, label):
         try:
