@@ -905,3 +905,75 @@ test('every intent and request names the clock sample and version behind it', as
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
+
+test('more than 128 identical requests keep their total and each final revision', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const total=140;
+  // One click fires many identical requests. The display group folds them and
+  // its member list is bounded, so the stop-time revision must enumerate every
+  // request from the persisted log instead of only the visible members.
+  const page=`<!doctype html><meta charset="UTF-8"><title>重复请求</title>
+<button id="go" type="button">批量轮询</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    const calls=[];
+    for(let i=0;i<${total};i++) calls.push(fetch('/api/poll',{method:'POST'}).then(r=>r.json()));
+    Promise.all(calls).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let done=false;
+  const server=(req,res)=>{
+    if(req.url==='/api/poll'){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"state":"waiting"}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'many-identical');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('all requests',()=>f.cdp.eval("document.getElementById('status').textContent==='done'"),30000);
+    await delay(800);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const starts=(await jsonl(join(out,'evidence','network-requests.jsonl'))).filter(r=>r.phase==='start');
+    const index=await jsonl(join(out,'evidence','request-index.jsonl'));
+    assert.equal(starts.length,total,`the persisted log keeps every request start`);
+    assert.equal(index.length,total,`every request keeps its group relation`);
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const polls=network.filter(r=>r.request?.url?.endsWith('/api/poll'));
+    assert.equal(polls.length,1,'identical requests fold into one display group');
+    assert.equal(polls[0].count,total,'the folded count keeps the true total');
+    assert.equal(polls[0].member_count,total);
+    assert.ok(polls[0].members.length<=128,'the display member list stays bounded');
+    assert.equal(polls[0].members_truncated,true);
+    // Every request gets exactly one final revision even beyond the visible list.
+    const finals=(await jsonl(join(out,'evidence','attribution.jsonl'))).filter(r=>r.revision===2);
+    const refs=new Set(finals.map(r=>r.request_ref));
+    assert.equal(finals.length,total,`every request is re-decided once`);
+    assert.equal(refs.size,total,`each final row names a distinct request`);
+    for(const row of finals){
+      assert.ok(row.request_ref,JSON.stringify(row));
+      assert.equal(row.final,true,JSON.stringify(row));
+    }
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
