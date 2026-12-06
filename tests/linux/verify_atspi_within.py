@@ -645,6 +645,36 @@ def phase_cases(out, fixture):
                                            expect="optional")
                     record["optional"] = optional.get("data", optional)
                     assert optional.get("data", {}).get("found") is False, optional
+                # The CLI capture path must refuse with the same layer and write no PNG.
+                capture_png = out / f"cases-{mode}-capture.png"
+                capture_png.unlink(missing_ok=True)
+                exit_code, capture_payload = run_cli(f"cases-{mode}-capture", [
+                    "capture", resource, "--role", LOCATOR["role"], "--name", LOCATOR["name"],
+                    "--in", STOCK, "--out", capture_png])
+                record["cli_capture"] = {
+                    "exit": exit_code,
+                    "code": error_code(capture_payload),
+                    "layer": error_details(capture_payload).get("layer"),
+                    "png_count": int(capture_png.is_file()),
+                }
+                assert not capture_png.is_file(), f"{mode} capture must not write a PNG"
+                if mode == "dup-container":
+                    assert exit_code == 1 and error_code(capture_payload) == "DRIVER.AMBIGUOUS", capture_payload
+                    assert error_details(capture_payload)["layer"] == "container", capture_payload
+                elif mode == "dup-leaf":
+                    assert exit_code == 1 and error_code(capture_payload) == "DRIVER.AMBIGUOUS", capture_payload
+                    assert error_details(capture_payload)["layer"] == "target", capture_payload
+                else:
+                    assert exit_code == 1 and error_code(capture_payload) == "DRIVER.NOT_FOUND", capture_payload
+                    assert error_details(capture_payload)["layer"] == "container", capture_payload
+                    exit_code, optional_payload = run_cli(f"cases-{mode}-find-optional", [
+                        "find", resource, "--role", LOCATOR["role"], "--name", LOCATOR["name"],
+                        "--in", STOCK, "--optional"])
+                    record["cli_find_optional"] = {
+                        "exit": exit_code,
+                        "found": (optional_payload or {}).get("found"),
+                    }
+                    assert exit_code == 0 and (optional_payload or {}).get("found") is False, optional_payload
                 record["error"] = found.get("error")
                 summary["cases"][mode] = record
             finally:
@@ -661,7 +691,7 @@ def phase_reorder(out, fixture):
     """The order fixture: the same within selector must follow the panel."""
     enable_accessibility()
     wm_context, _ = start_window_manager()
-    summary = {"phases": []}
+    summary = {"phases": [], "control_phases": []}
     try:
         process = subprocess.Popen(
             [str(fixture), str(out)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -690,13 +720,19 @@ def phase_reorder(out, fixture):
 
             with background([str(AAD), "mcp"], out / "reorder-mcp.stderr",
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            text=True, encoding="utf-8") as server:
+                            text=True, encoding="utf-8") as server, background(
+                    [str(AAD), "control", "serve"], out / "reorder-control.stderr",
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    text=True, encoding="utf-8") as control_server:
                 (out / "reorder-mcp-transcript.jsonl").write_text("")
                 client = Mcp(server, "reorder-mcp-transcript.jsonl")
                 client.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                           "clientInfo": {"name": "t7-reorder", "version": "1"}})
                 client.rpc("notifications/initialized")
                 client.rpc("tools/list", {})
+                (out / "reorder-control-transcript.jsonl").write_text("")
+                control = Control(control_server, "reorder-control-transcript.jsonl")
+                control.data("capabilities")
 
                 def select_and_capture(label):
                     outline, _ = client.call("control_observe", {"resource_id": resource})
@@ -722,18 +758,44 @@ def phase_reorder(out, fixture):
                         "node_id": target["node_id"],
                     }
 
+                def control_select_and_capture(label):
+                    outline = control.data("observe", resource_id=resource)
+                    panels = [n for n in outline["nodes"] if n.get("name") in ("甲面板", "乙面板")]
+                    buttons = [n for n in outline["nodes"] if n.get("name") == "详情"]
+                    assert len(panels) == 2 and len(buttons) == 2, outline
+                    found = control.data("find", observation_id=outline["observation_id"],
+                                         locator={"role": "push_button", "name": "详情",
+                                                  "within": {"name": "乙面板", "role": "panel"}})
+                    target = found["target"]
+                    png = out / f"reorder-control-{label}.png"
+                    pixels = decode_capture(control.data("capture", target=target), png)
+                    assert pixels["b_pixels"] > 0 and pixels["a_pixels"] == 0, pixels
+                    return {
+                        "observation_id": outline["observation_id"],
+                        "panel_order": [p["name"] for p in panels],
+                        "target": target,
+                        "pixels": pixels,
+                        "node_id": target["node_id"],
+                    }
+
                 first = select_and_capture("before")
                 summary["phases"].append({"phase": "before", **first})
+                control_first = control_select_and_capture("before")
+                summary["control_phases"].append({"phase": "before", **control_first})
                 process.stdin.write("swap\n")
                 process.stdin.flush()
                 after = json.loads(process.stdout.readline())
                 assert after["phase"] == "after" and after["left_to_right"] == ["乙面板", "甲面板"], after
                 summary["fixture_after"] = after
                 time.sleep(0.6)
+                control_second = control_select_and_capture("after")
+                summary["control_phases"].append({"phase": "after", **control_second})
                 second = select_and_capture("after")
                 summary["phases"].append({"phase": "after", **second})
                 assert first["observation_id"] != second["observation_id"]
                 assert first["panel_order"] != second["panel_order"]
+                assert control_first["observation_id"] != control_second["observation_id"]
+                assert control_first["panel_order"] != control_second["panel_order"]
 
             # CLI after the swap: the same selector still reaches the stock panel.
             code, payload = run_cli("reorder-cli-after", [
