@@ -62,7 +62,8 @@ osdk exec -- cargo build --locked -p aad-cli
 pwsh -NoProfile -File tests/linux/verify-x11-timed-drag-gui.ps1 -Output target/drag-validation/acceptance -BuildHelper
 ```
 
-`-SampleCount` 调整每个成功组次数（默认 5）；`-Aad`、`-InputHelper` 指向其他构建。
+`-SampleCount` 调整每个成功组次数（默认 5）；`-Only mcp-and-workflow` 只跑 MCP/CLI 移位回放
+两组；`-Aad`、`-InputHelper` 指向其他构建。
 脚本每次创建独立 XDG、租约、录制与配置目录，退出时结束自建进程并删除临时目录。
 输出保留 `checks.ndjson`、`samples.ndjson`（逐次回包与 XRecord 轨迹）、`public-replies.ndjson`、
 `environment.json`（版本与哈希）、`processes.log` 和 `summary.json`。
@@ -105,8 +106,27 @@ curve 5/5（12 段走完、恰好一次放置），distinct 仍以 `CONTROL_INVA
 窗口和两端几何完全相同，移动请求没有生效；脚本当时用当前观察的中心作期望值，所以原位置回放
 也会通过。本轮把两条回放路径的移动准备改成共享逻辑：移动前记录 X11 窗口几何和 AT-SPI 两端
 几何，移动后用 `xwininfo` 与新的 AT-SPI 观察在有限时限内确认窗口平移、源和目标按同一偏移
-移动，位置不变即失败，几何写入 `samples.ndjson`。这两组需要在下次获得 GUI 交接后重跑，
-当前不计为已通过。
+移动，位置不变即失败，几何写入 `samples.ndjson`。
+
+本轮还修了移动准备里的一处窗口识别竞态：`xdotool search --pid --name` 在夹具启动阶段可能先
+返回 10×10 的 GDK leader 窗口，移动它不会移动拖拽窗口（`window did not move from
+{'x': 40, 'y': 80, 'width': 10, 'height': 10}`）。现在由 GTK 夹具在 `xid` 命令里报告真实的
+Gdk 客户窗口 XID，脚本再用独立 `xwininfo` 与 `xprop` 核对 PID、标题和 680×400 客户区，并要求
+AT-SPI surface 与 X11 客户区是同一矩形；10×10 辅助窗口、他进程窗口和标题不符都在无显示探针
+里作为拒绝负例。
+
+GUI 交接后只补跑这两组（`verify-x11-timed-drag-gui.ps1 -Only mcp-and-workflow`），
+`checks.ndjson` 为 `mcp-and-workflow: passed`，`summary.json` 为 passed 1 / failed 0。原始
+`samples.ndjson` 记录：
+
+| 回放 | 窗口 saved→after | 两端位移 | XRecord 按下 / 释放 | 结果 |
+| --- | --- | --- | --- | --- |
+| MCP `run_workflow` | (45,109) → (145,209)，Δ(100,100) | 源行 (90,278)→(190,378)，目标槽 (538,278)→(638,378) | (258,406) / (706,407)，分别是新观察的源/目标中心 | 一次放置，`seed=42`、`speed=1`，`{"drops":1,"placements":1,"source":0,"destination":true}` |
+| CLI `aad run` | (45,109) → (65,249)，Δ(20,140) | 源行 (90,278)→(110,418)，目标槽 (538,278)→(558,418) | (178,446) / (626,447)，分别是新观察的源/目标中心 | 一次放置，`seed=42`、`speed=1`，同上 |
+
+其余成功矩阵沿用上一轮同一产品二进制与 helper 的结果（`feat/x11-timed-drag@a0b1698`），本轮
+未重跑；产品二进制与 helper 的 SHA-256 记在本次 `environment.json`。脚本新增的身份与 surface
+校验由 `--probe` 的无显示负例覆盖。
 
 原 `drag-evidence.zip` 在工作区外用固定源码目录各跑一份 `run.ps1 -Build`（含 `full`）与
 `run.ps1 diagnostic`，默认图标热点保持原样：
