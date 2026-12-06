@@ -74,6 +74,29 @@ async function writeJson(dir,name,value){
   await mkdir(dir,{recursive:true});
   await writeFile(join(dir,name),JSON.stringify(value,null,2));
 }
+// Drive one click through the normal aad entry: browser-script observes the
+// bound resource, revalidates the named element and clicks it with trusted
+// pointer input at a normalized element fraction. `url` may be a frame's URL,
+// which binds the iframe document so its own button can be revalidated and
+// clicked; `waitFor` polls a page locator before acting; `holdMs` holds the
+// pointer down for that many milliseconds. Returns the browser-script report.
+let clickSeq=0;
+async function clickElement(root,label,url,port,env,{waitFor,holdMs}={}){
+  const lines=[];
+  if(waitFor){
+    const locator=JSON.stringify(waitFor);
+    lines.push(`const deadline=Date.now()+15000;let seen=false;while(Date.now()<deadline){if(page.present(${locator})){seen=true;break;}}if(!seen)throw new Error('not observed: '+${JSON.stringify(JSON.stringify(waitFor))});`);
+  }
+  const action={type:'click',fraction:{fx:0.5,fy:0.5}};
+  if(holdMs) action.hold_ms=holdMs;
+  lines.push(`page.act(${JSON.stringify({role:'button',name:label})}, ${JSON.stringify(action)});`);
+  lines.push('return {clicked:true};');
+  const script=join(root,`click-${++clickSeq}.js`);
+  await writeFile(script,lines.join('\n'));
+  const result=await ok(['browser-script',script,'--url',url,'--browser-port',String(port),'--allow-input'],env,120000);
+  assert.deepEqual(result.result,{clicked:true},JSON.stringify(result));
+  return result;
+}
 async function startRow(out,ref){
   const row=(await evidence(out,'network-requests.jsonl')).find(r=>r.phase==='start'&&r.ref===ref);
   assert.ok(row,`no start row for ${ref}`);
@@ -297,9 +320,10 @@ test('an iframe postMessage that makes the main document fetch is attributed to 
       const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
       return manifest.status==='recording'&&ui.length>0;
     });
-    const point=await f.cdp.eval(`(()=>{const frame=document.getElementById('f');const fr=frame.getBoundingClientRect();const b=frame.contentDocument.getElementById('ifr').getBoundingClientRect();return {x:fr.left+b.left+b.width/2,y:fr.top+b.top+b.height/2};})()`);
-    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
-    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    // The main document has no clickable action of its own; bind the frame
+    // document and let aad revalidate and click its button.
+    const frameUrl=new URL('/frame',f.url).href;
+    await clickElement(root,'ifr消息',frameUrl,f.port,env);
     await until('message request',()=>requests.some(r=>r.url==='/api/from-message'));
     await delay(500);
     await ok(['browser','record','stop','--out',out],env);
@@ -677,6 +701,9 @@ test('an iframe message that arrives during a main-button hold does not take the
     style="position:absolute;left:20px;top:20px;width:140px;height:44px">通知</button>
 <script>
   document.getElementById('notify').addEventListener('click',()=>{
+    // Signal the main session that the iframe action happened so it can start
+    // its hold; the interval then posts only once the hold has begun.
+    parent.document.getElementById('status').textContent='ready';
     const wait=setInterval(()=>{if(parent.__holding){clearInterval(wait);parent.postMessage({note:true},'*');}},5);
   });
 </script>`;
@@ -685,10 +712,12 @@ test('an iframe message that arrives during a main-button hold does not take the
 <iframe id="b" src="/b" width="300" height="160"></iframe>
 <script>
   window.__holding=false;
-  document.getElementById('save').addEventListener('mousedown',()=>{window.__holding=true;});
-  window.addEventListener('message',()=>{document.getElementById('status').textContent='notified';});
+  window.__log=[];
+  document.getElementById('save').addEventListener('mousedown',()=>{window.__holding=true;window.__log.push({kind:'down',at:performance.now()});});
+  window.addEventListener('message',()=>{window.__log.push({kind:'message',at:performance.now()});document.getElementById('status').textContent='notified';});
   document.getElementById('save').addEventListener('click',()=>{
     window.__holding=false;
+    window.__log.push({kind:'click',at:performance.now()});
     fetch('/api/from-main',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
   });
 </script>`;
@@ -699,7 +728,7 @@ test('an iframe message that arrives during a main-button hold does not take the
     res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
     res.end(req.url==='/b'?b:main);
   };
-  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],{headed});
   let recorder;
   try {
     env.AAD_CDP_PORT=String(f.port);
@@ -710,15 +739,15 @@ test('an iframe message that arrives during a main-button hold does not take the
       const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
       return manifest.status==='recording'&&ui.length>0;
     });
-    const points=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();const frame=document.getElementById('b');const fr=frame.getBoundingClientRect();const n=frame.contentDocument.getElementById('notify').getBoundingClientRect();return {save:{x:b.left+b.width/2,y:b.top+b.height/2},notify:{x:fr.left+n.left+n.width/2,y:fr.top+n.top+n.height/2}};})()`);
-    const press=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...p});
-    const release=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...p});
-    await press(points.notify);
-    await release(points.notify);
-    // Hold the main save button down so the message lands inside the hold.
-    await press(points.save);
-    await until('message during hold',()=>f.cdp.eval("document.getElementById('status').textContent==='notified'"),5000);
-    await release(points.save);
+    const frameUrl=new URL('/b',f.url).href;
+    // Both actions go through the normal aad element entry. The main session
+    // waits for the iframe action, then holds the save button down; the iframe
+    // session clicks its button, whose interval posts only once the hold has
+    // begun. The message therefore lands inside the hold.
+    const waiter=clickElement(root,'保存',f.url,f.port,env,{holdMs:120,waitFor:{role:'paragraph',name:'ready'}});
+    await delay(1200);
+    await clickElement(root,'通知',frameUrl,f.port,env);
+    await waiter;
     await until('main request',()=>requests.some(r=>r.url==='/api/from-main'));
     await delay(500);
     await ok(['browser','record','stop','--out',out],env);
@@ -750,6 +779,13 @@ test('an iframe message that arrives during a main-button hold does not take the
     const receipt=messages.find(m=>m.source_status==='child_window'&&m.source_document_id);
     assert.ok(receipt,JSON.stringify(messages));
     assert.ok(receipt.mapped_lo_ms>=saveIntent.mapped_lo_ms,`receipt ${receipt.mapped_lo_ms} did not arrive after the main intent ${saveIntent.mapped_lo_ms}`);
+    // Page truth: the message really landed between the held press and the
+    // release that fires the click, not merely somewhere after the intent.
+    const pageLog=await f.cdp.eval('window.__log');
+    const at=kind=>pageLog.find(entry=>entry.kind===kind);
+    const down=at('down'),message=at('message'),click=at('click');
+    assert.ok(down&&message&&click,JSON.stringify(pageLog));
+    assert.ok(down.at<=message.at&&message.at<=click.at,`the message must arrive inside the hold: ${JSON.stringify(pageLog)}`);
   } finally {
     if(recorder) await recorder;
     await f.close();
@@ -769,15 +805,21 @@ test('an iframe message just before the main intent does not take the main click
   // later, so the message predates the main intent by under 50ms. Both actions
   // are inside the request window, but the request's own initiator is the
   // click, so the near-in-time message must not hand it to B.
+  // The notify click starts a 5ms message cadence rather than posting once, so
+  // the last receipt genuinely lands under 50ms before the save mousedown even
+  // though the normal entry spends tens of milliseconds observing and acting.
+  // The save handler stops the cadence; messages posted during the hold are
+  // still receipts, but only the last one before the intent is asserted on.
   const b=`<!doctype html><meta charset="UTF-8"><button id="notify" type="button"
     style="position:absolute;left:20px;top:20px;width:140px;height:44px">通知</button>
-<script>document.getElementById('notify').addEventListener('click',()=>{parent.postMessage({note:true},'*');});</script>`;
+<script>document.getElementById('notify').addEventListener('click',()=>{setInterval(()=>{if(!parent.__stopMessages)parent.postMessage({note:true},'*');},5);});</script>`;
   const main=`<!doctype html><meta charset="UTF-8"><title>紧邻消息</title>
 <button id="save" type="button">保存</button><p id="status">idle</p>
 <iframe id="b" src="/b" width="300" height="160"></iframe>
 <script>
   window.addEventListener('message',()=>{document.getElementById('status').textContent='notified';});
   document.getElementById('save').addEventListener('click',()=>{
+    window.__stopMessages=true;
     fetch('/api/from-main',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
   });
 </script>`;
@@ -788,7 +830,7 @@ test('an iframe message just before the main intent does not take the main click
     res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
     res.end(req.url==='/b'?b:main);
   };
-  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],{headed});
   let recorder;
   try {
     env.AAD_CDP_PORT=String(f.port);
@@ -799,19 +841,16 @@ test('an iframe message just before the main intent does not take the main click
       const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
       return manifest.status==='recording'&&ui.length>0;
     });
-    const points=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();const frame=document.getElementById('b');const fr=frame.getBoundingClientRect();const n=frame.contentDocument.getElementById('notify').getBoundingClientRect();return {save:{x:b.left+b.width/2,y:b.top+b.height/2},notify:{x:fr.left+n.left+n.width/2,y:fr.top+n.top+n.height/2}};})()`);
-    const press=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...p});
-    const release=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...p});
-    await press(points.notify);
-    await release(points.notify);
-    // Poll tightly so the click follows the message by under 50ms.
-    const end=Date.now()+5000;
-    while(Date.now()<end){
-      if(await f.cdp.eval("document.getElementById('status').textContent==='notified'")) break;
-      await delay(5);
-    }
-    await press(points.save);
-    await release(points.save);
+    const frameUrl=new URL('/b',f.url).href;
+    // Both actions go through the normal aad element entry. The main session
+    // polls for the message, then clicks save; the iframe session clicks its
+    // button, which starts the 5ms cadence. The cadence keeps the last receipt
+    // under 50ms before the save intent even though the two clicks are further
+    // apart.
+    const waiter=clickElement(root,'保存',f.url,f.port,env,{waitFor:{role:'paragraph',name:'notified'}});
+    await delay(1200);
+    await clickElement(root,'通知',frameUrl,f.port,env);
+    await waiter;
     await until('main request',()=>requests.some(r=>r.url==='/api/from-main'));
     await delay(500);
     await ok(['browser','record','stop','--out',out],env);
@@ -833,13 +872,18 @@ test('an iframe message just before the main intent does not take the main click
     const candidateSteps=(decision.candidates??[]).map(c=>c.step_id);
     assert.ok(candidateSteps.includes(saveStep.id),JSON.stringify(decision.candidates));
     assert.ok(candidateSteps.includes(notifyStep.id),`both actions must be candidates: ${JSON.stringify(decision.candidates)}`);
-    // The message really did predate the main intent, and by under 50ms.
+    // The message really did predate the main intent, and by under 50ms. With
+    // the 5ms cadence there are many receipts; the closest one that fully
+    // precedes the intent is the one this scenario is about.
     const intents=await jsonl(join(out,'evidence','intent.jsonl'));
     const saveIntent=beginIntentFor(intents,saveStep.id);
     assert.ok(saveIntent,JSON.stringify(intents));
     const messages=await jsonl(join(out,'evidence','messages.jsonl'));
-    const receipt=messages.find(m=>m.source_status==='child_window'&&m.source_document_id);
-    assert.ok(receipt,JSON.stringify(messages));
+    const child=messages.filter(m=>m.source_status==='child_window'&&m.source_document_id&&typeof m.mapped_hi_ms==='number');
+    const before=child.filter(m=>m.mapped_hi_ms<=saveIntent.mapped_lo_ms);
+    const pool=before.length?before:child.filter(m=>saveIntent.mapped_lo_ms-m.mapped_hi_ms>=-5);
+    assert.ok(pool.length>0,JSON.stringify(messages));
+    const receipt=pool.reduce((a,b)=>b.mapped_hi_ms>a.mapped_hi_ms?b:a);
     const gap=saveIntent.mapped_lo_ms-receipt.mapped_hi_ms;
     assert.ok(gap>=-5&&gap<50,`message must precede the main intent by under 50ms, got ${gap}ms`);
   } finally {
@@ -900,18 +944,16 @@ test('a self-message to the main window does not take a nearby iframe message', 
       const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
       return manifest.status==='recording'&&ui.length>0;
     });
-    const points=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();const frame=document.getElementById('b');const fr=frame.getBoundingClientRect();const n=frame.contentDocument.getElementById('notify').getBoundingClientRect();return {save:{x:b.left+b.width/2,y:b.top+b.height/2},notify:{x:fr.left+n.left+n.width/2,y:fr.top+n.top+n.height/2}};})()`);
-    const press=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...p});
-    const release=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...p});
-    await press(points.notify);
-    await release(points.notify);
-    await until('message handled',()=>f.cdp.eval("document.getElementById('status').textContent==='notified'"));
-    // Keep the iframe receipt clearly before the save click, but well inside
-    // the short 250ms window, so both actions are candidates no matter whether
-    // the request's own async chain was captured.
-    await delay(60);
-    await press(points.save);
-    await release(points.save);
+    const frameUrl=new URL('/b',f.url).href;
+    // Both actions go through the normal aad element entry. The main session
+    // waits for the iframe UI-only message, then clicks save; the iframe
+    // session clicks its notification button. The earlier receipt stays a
+    // candidate inside the self-message request's 2s async window, but the
+    // request's own initiator is the main-document self-post.
+    const waiter=clickElement(root,'保存',f.url,f.port,env,{waitFor:{role:'paragraph',name:'notified'}});
+    await delay(1200);
+    await clickElement(root,'通知',frameUrl,f.port,env);
+    await waiter;
     await until('main request',()=>requests.some(r=>r.url==='/api/from-self'));
     await delay(500);
     await ok(['browser','record','stop','--out',out],env);
