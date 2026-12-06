@@ -230,6 +230,107 @@ fn an_intact_attribution_recording_exports_and_saves() {
 }
 
 #[test]
+fn merged_actions_keep_their_wait_candidates_when_saved() {
+    let entry = |reference: &str| {
+        json!({"ref":reference,"method":"GET","url":format!("https://example.test/api/{reference}"),
+            "type":"Fetch","status":200,"count":1,"body_status":"ok","lifecycle":"finished",
+            "polling":"no","attribution":{"state":"assigned","confidence":"medium","reasons":["same_document"]}})
+    };
+    let network = |references: &[&str]| {
+        Value::Array(
+            references
+                .iter()
+                .map(|reference| entry(reference))
+                .collect(),
+        )
+    };
+    let target = json!({"role":"textbox","name":"Search"});
+    let click = |id: u64, at: u64, references: &[&str]| {
+        let mut row = step(
+            id,
+            "action",
+            json!({"kind":"click","label":"Search","url":"https://example.test/","at_ms":at,
+                "control":target,"document_id":"main","node_id":"5"}),
+        );
+        if !references.is_empty() {
+            row["network"] = network(references);
+        }
+        row
+    };
+    let input = |id: u64, at: u64| {
+        step(
+            id,
+            "action",
+            json!({"kind":"input","value":"pizza","label":"Search","url":"https://example.test/",
+                "at_ms":at,"control":target,"document_id":"main","node_id":"5"}),
+        )
+    };
+    let submit = |id: u64, at: u64, references: &[&str]| {
+        let mut row = step(
+            id,
+            "action",
+            json!({"kind":"submit","url":"https://example.test/","at_ms":at,
+                "document_id":"main","node_id":"9"}),
+        );
+        row["network"] = network(references);
+        row
+    };
+    let cases = [
+        (
+            1,
+            vec![baseline(), click(1, 1, &["req-1"]), input(2, 700)],
+            json!("fill"),
+            json!(["req-1"]),
+        ),
+        (
+            2,
+            vec![
+                baseline(),
+                click(1, 1, &["req-1"]),
+                click(2, 200, &["req-2"]),
+            ],
+            json!("click"),
+            json!(["req-1", "req-2"]),
+        ),
+        (
+            1,
+            vec![baseline(), click(1, 1, &[]), submit(2, 50, &["req-1"])],
+            json!("click"),
+            json!(["req-1"]),
+        ),
+    ];
+    for (requests, steps, kind, refs) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let expected = steps.len() as u64;
+        AttributionFixture::new(requests).write(temp.path(), &steps, expected);
+        let recordings = tempfile::tempdir().unwrap();
+        let out = run(
+            temp.path(),
+            &[
+                "browser", "record", "steps", "--out", ".", "--save", "merged",
+            ],
+            Some(recordings.path()),
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let saved = json(&out)["saved"].clone();
+        let path = saved["recording_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no recording saved: {saved}"));
+        let document: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let steps = document["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0]["action"]["type"], kind);
+        let candidates: Vec<Value> = steps[0]["request_wait_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["request_refs"][0].clone())
+            .collect();
+        assert_eq!(Value::Array(candidates), refs);
+    }
+}
+
+#[test]
 fn a_missing_attribution_journal_fails_summary_export_and_save() {
     let temp = tempfile::tempdir().unwrap();
     AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
