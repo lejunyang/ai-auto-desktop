@@ -16,6 +16,16 @@ fn unavailable() -> AutomationError {
     driver_error("DRIVER.INVALID_REQUEST", "typo_correction requires a provable ordinary single-line editable field without selection or composition")
 }
 
+/// Read the selection count through the interface's real method name.
+///
+/// `atspi-proxies` 0.11 derives `GetNselections` from the Rust method name, but
+/// the AT-SPI `org.a11y.atspi.Text` interface defines `GetNSelections`. Calling
+/// the generated helper fails with `UnknownMethod` on GTK and other toolkits,
+/// so the correction proof could never read the selection state.
+async fn n_selections(proxy: &TextProxy<'_>) -> zbus::Result<i32> {
+    proxy.inner().call("GetNSelections", &()).await
+}
+
 fn ordinary(role: atspi::Role, states: atspi::StateSet, interfaces: atspi::InterfaceSet) -> bool {
     role != atspi::Role::PasswordText
         && interfaces.contains(Interface::Text)
@@ -127,7 +137,22 @@ impl LinuxBackend {
                 .await
                 .map_err(|_| unavailable())?;
             // Refuse protected or unproven fields before reading their contents.
+            if states.contains(State::Defunct) {
+                return Err(super::super::stale(
+                    "observed accessibility element was removed",
+                ));
+            }
             if !ordinary(role, states, interfaces) {
+                // A control that is no longer focused is a focus change, not an
+                // unprovable target. Keep the distinction so cancellation and
+                // focus loss are not reported as changed field content.
+                if !states.contains(State::Focused) {
+                    return Err(driver_error(
+                        "DRIVER.FOCUS_LOST",
+                        "the observed control lost keyboard focus",
+                    )
+                    .with_detail("cause", json!("focused_element_changed")));
+                }
                 return Err(unavailable());
             }
             let proxy = TextProxy::builder(self.connection.inner())
@@ -140,7 +165,7 @@ impl LinuxBackend {
                 .map_err(|_| unavailable())?;
             let count = proxy.character_count().await.map_err(|_| unavailable())?;
             let caret = proxy.caret_offset().await.map_err(|_| unavailable())?;
-            let selections = proxy.get_nselections().await.map_err(|_| unavailable())?;
+            let selections = n_selections(&proxy).await.map_err(|_| unavailable())?;
             if !(0..=MAX_FIELD_CHARS as i32).contains(&count) || !(0..=count).contains(&caret) {
                 return Err(unavailable());
             }
@@ -148,11 +173,16 @@ impl LinuxBackend {
             // A selection is a provable state, not a read failure: it is
             // reported as a selection mismatch by the correction decision.
             // Only an unstable read is treated as unavailable.
-            if text.contains(['\n', '\r'])
-                || text.chars().count() != count as usize
-                || proxy.caret_offset().await.map_err(|_| unavailable())? != caret
-                || proxy.character_count().await.map_err(|_| unavailable())? != count
-                || proxy.get_nselections().await.map_err(|_| unavailable())? != selections
+            let newline = text.contains(['\n', '\r']);
+            let mismatch = text.chars().count() != count as usize;
+            let caret2 = proxy.caret_offset().await.map_err(|_| unavailable())?;
+            let count2 = proxy.character_count().await.map_err(|_| unavailable())?;
+            let selections2 = n_selections(&proxy).await.map_err(|_| unavailable())?;
+            if newline
+                || mismatch
+                || caret2 != caret
+                || count2 != count
+                || selections2 != selections
             {
                 return Err(unavailable());
             }
@@ -189,6 +219,18 @@ impl LinuxBackend {
         index: usize,
         deadline: Instant,
     ) -> Result<anchored_helper::KeyboardDecision, AutomationError> {
+        // Only the strokes that bracket the correction need the full text
+        // read. Ordinary strokes keep the cheaper focus proof that runs after
+        // this closure, so a long text does not pay for a read on every key.
+        let role = plan.strokes[index].role;
+        if index != 0
+            && !matches!(
+                role,
+                StrokeRole::Typo | StrokeRole::Backspace | StrokeRole::Retype
+            )
+        {
+            return Ok(anchored_helper::KeyboardDecision::Continue);
+        }
         decide(proof, plan, index, self.typing_state(target, deadline))
     }
 }
