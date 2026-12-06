@@ -1,5 +1,6 @@
 #include <QAccessible>
 #include <QApplication>
+#include <QFile>
 #include <QGroupBox>
 #include <QIcon>
 #include <QJsonArray>
@@ -14,9 +15,13 @@
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
-    if (argc != 2) return 2;
+    if (argc < 2) return 2;
     QAccessible::setActive(true);
     app.setApplicationName("AAD Two Details Trial");
+    // Optional third argument: a JSONL file that records which button the
+    // accessibility Press action reached, so the harness can prove an invoke
+    // landed on the intended panel and not the adjacent one.
+    const QString pressLog = argc >= 3 ? QString::fromLocal8Bit(argv[2]) : QString();
 
     QWidget window;
     window.setWindowTitle("AAD Two Details Trial");
@@ -38,6 +43,18 @@ int main(int argc, char **argv) {
         button->setIcon(QIcon(swatch));
         button->setIconSize(swatch.size());
         buttons[i] = button;
+        QObject::connect(button, &QPushButton::clicked, &window,
+                         [pressLog, title = titles[i]] {
+                             if (pressLog.isEmpty()) return;
+                             QFile log(pressLog);
+                             if (!log.open(QIODevice::Append | QIODevice::Text)) return;
+                             const QJsonObject entry{
+                                 {"panel", title},
+                                 {"name", QStringLiteral("详情")},
+                             };
+                             log.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+                             log.write("\n");
+                         });
     }
 
     window.show();

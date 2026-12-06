@@ -1,6 +1,7 @@
 #include <QAccessible>
 #include <QApplication>
 #include <QColor>
+#include <QFile>
 #include <QGroupBox>
 #include <QIcon>
 #include <QJsonArray>
@@ -32,6 +33,10 @@ int main(int argc, char **argv) {
     app.setApplicationName(name);
     app.setStyle(QStringLiteral("Fusion"));
     const QString folder = app.arguments().at(1);
+    // Optional third argument: a JSONL file recording which panel's button an
+    // accessibility invoke reached, so a within selector can be checked against
+    // the adjacent panel rather than only by screenshot colour.
+    const QString pressLog = app.arguments().size() > 2 ? app.arguments().at(2) : QString();
 
     QWidget window;
     window.setWindowTitle(name);
@@ -52,6 +57,18 @@ int main(int argc, char **argv) {
         marker.fill(panel.marker);
         panel.button->setIcon(QIcon(marker));
         panel.button->setIconSize(marker.size());
+        QObject::connect(panel.button, &QPushButton::clicked, &window,
+                         [pressLog, name = panel.name] {
+                             if (pressLog.isEmpty()) return;
+                             QFile log(pressLog);
+                             if (!log.open(QIODevice::Append | QIODevice::Text)) return;
+                             const QJsonObject entry{
+                                 {"panel", name},
+                                 {"name", QStringLiteral("详情")},
+                             };
+                             log.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+                             log.write("\n");
+                         });
     }
     const auto place = [&](bool swapped) {
         for (int index = 0; index < 2; ++index) {

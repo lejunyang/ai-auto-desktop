@@ -103,6 +103,23 @@ def error_details(payload):
     return ((payload or {}).get("error") or {}).get("details") or {}
 
 
+def read_presses(path):
+    """Every accessibility invoke the fixture process actually received."""
+    if not path.is_file():
+        return []
+    presses = []
+    for line in path.read_text().splitlines():
+        if line.strip():
+            presses.append(json.loads(line))
+    return presses
+
+
+def wait_presses(path, count):
+    """Wait for at least `count` recorded invokes, then return all of them."""
+    wait_for(lambda: len(read_presses(path)) >= count)
+    return read_presses(path)
+
+
 def wait_for(check, tries=80, delay=0.125):
     for _ in range(tries):
         if check():
@@ -407,8 +424,10 @@ def phase_original(out, fixture):
         enable_accessibility()
         truth_path = out / "fixture-truth.json"
         picture = out / "fixture-window.png"
+        press_log = out / "fixture-presses.jsonl"
+        press_log.unlink(missing_ok=True)
         with truth_path.open("wb") as truth_file, background(
-            [str(fixture), str(picture)], out / "fixture.stderr", stdout=truth_file
+            [str(fixture), str(picture), str(press_log)], out / "fixture.stderr", stdout=truth_file
         ) as fixture_process:
             wait_for(lambda: truth_path.stat().st_size > 2)
             truth = json.loads(truth_path.read_text())
@@ -509,8 +528,16 @@ def phase_original(out, fixture):
             assert summary["cli"]["capture-sales"]["sales_pixels"] > 0, summary["cli"]["capture-sales"]
             assert summary["cli"]["capture-sales"]["stock_pixels"] == 0, summary["cli"]["capture-sales"]
 
+            # A real write through the same within selector must reach the stock
+            # button and never the adjacent sales one.
+            exit_code, payload = run_cli("cli-invoke-stock", [
+                "do", "invoke", resource, "--role", LOCATOR["role"],
+                "--name", LOCATOR["name"], "--in", STOCK, "--in-role", "panel"])
+            assert exit_code == 0, payload
+            summary["cli"]["invoke_stock"] = {"exit": exit_code, "payload": payload}
+
             # ---- NDJSON control session
-            with background([str(AAD), "control", "serve"], out / "control.stderr",
+            with background([str(AAD), "control", "serve", "--allow-input"], out / "control.stderr",
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             text=True, encoding="utf-8") as process:
                 (out / "control-transcript.jsonl").write_text("")
@@ -593,10 +620,19 @@ def phase_original(out, fixture):
                     client.data("capture", target=by_node["target"]), png)
                 assert summary["control"]["node_id_capture"]["stock_pixels"] > 0
                 assert summary["control"]["node_id_capture"]["sales_pixels"] == 0
+
+                # A within-qualified target's act revalidates container and leaf
+                # and must reach the stock button, never the adjacent one.  Do it
+                # last: an input attempt retires this session's observations.
+                within_fresh = client.data(
+                    "find", observation_id=fresh["observation_id"],
+                    locator={**LOCATOR, "within": {"name": STOCK}})
+                summary["control"]["invoke_within"] = client.data(
+                    "act", target=within_fresh["target"], action={"type": "invoke"})
                 save("phase-original-control.json", summary["control"])
 
             # ---- MCP session
-            with background([str(AAD), "mcp"], out / "mcp.stderr",
+            with background([str(AAD), "mcp", "--allow-input"], out / "mcp.stderr",
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             text=True, encoding="utf-8") as process:
                 (out / "mcp-transcript.jsonl").write_text("")
@@ -655,7 +691,19 @@ def phase_original(out, fixture):
                 summary["mcp"]["node_id_capture"] = pixel_counts(png)
                 assert summary["mcp"]["node_id_capture"]["stock_pixels"] > 0
                 assert summary["mcp"]["node_id_capture"]["sales_pixels"] == 0
+                # Last, because an input attempt retires this session's
+                # observations; the within target must still hit stock.
+                acted, _ = client.call("control_act", {
+                    "target": target, "action": {"type": "invoke"}})
+                assert "error" not in acted, acted
+                summary["mcp"]["invoke_within"] = acted
                 save("phase-original-mcp.json", summary["mcp"])
+
+            # CLI, control and MCP each invoked once through the within selector.
+            presses = wait_presses(press_log, 3)
+            summary["presses"] = presses
+            assert len(presses) == 3, presses
+            assert {press["panel"] for press in presses} == {STOCK}, presses
 
             save("phase-original-summary.json", summary)
             return summary
@@ -825,8 +873,10 @@ def phase_reorder(out, fixture):
     summary = {"phases": [], "control_phases": []}
     try:
         enable_accessibility()
+        press_log = out / "reorder-presses.jsonl"
+        press_log.unlink(missing_ok=True)
         process = subprocess.Popen(
-            [str(fixture), str(out)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [str(fixture), str(out), str(press_log)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=open(out / "reorder-fixture.stderr", "wb"), text=True, encoding="utf-8")
         try:
             before = json.loads(process.stdout.readline())
@@ -847,6 +897,10 @@ def phase_reorder(out, fixture):
                 "--in", "乙面板", "--in-role", "panel"], png)
             assert summary["cli_before"]["b_pixels"] > 0
             assert summary["cli_before"]["a_pixels"] == 0
+            code, payload = run_cli("reorder-cli-invoke-before", [
+                "do", "invoke", resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel"])
+            assert code == 0, payload
 
             with background([str(AAD), "mcp"], out / "reorder-mcp.stderr",
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -940,6 +994,17 @@ def phase_reorder(out, fixture):
                 "--in", "乙面板", "--in-role", "panel"], png)
             assert summary["cli_after"]["b_pixels"] > 0
             assert summary["cli_after"]["a_pixels"] == 0
+            code, payload = run_cli("reorder-cli-invoke-after", [
+                "do", "invoke", resource, "--role", "push_button", "--name", "详情",
+                "--in", "乙面板", "--in-role", "panel"])
+            assert code == 0, payload
+
+            # The CLI invoke before and after the swap both reached 乙, never 甲.
+            presses = wait_presses(press_log, 2)
+            summary["presses"] = presses
+            assert len(presses) == 2, presses
+            assert {press["panel"] for press in presses} == {"乙面板"}, presses
+
             save("phase-reorder-summary.json", summary)
             return summary
         finally:
