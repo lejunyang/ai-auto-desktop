@@ -14,6 +14,7 @@ from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -92,10 +93,10 @@ def find_window(pid):
 
 
 @contextmanager
-def fixture_session(control, errors, obstructed=False):
+def fixture_session(control, errors, obstructed=False, second_dnd=None):
     """Start one original-sample fixture at a fixed position and stop it after."""
     with process([sys.executable, str(ORIGINAL_FIXTURE), "--drag-fixture", "default",
-                  "both", str(int(obstructed))],
+                  "both", str(int(obstructed)), second_dnd or ""],
                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                  bufsize=0) as child:
         xid = until(lambda: find_window(child.pid), "drag window")
@@ -140,13 +141,113 @@ def fraction(bounds, point):
             "fy": (point[1] - bounds["y"]) / bounds["height"]}
 
 
+def curve_points(start, end, steps=12):
+    """The original explicit-path cubic, sampled once per waypoint."""
+    controls = [start[1], start[1] - 120, end[1] - 120, end[1]]
+    points = []
+    for step in range(1, steps + 1):
+        t = step / steps
+        s = t**3 * (10 + t * (-15 + 6 * t))
+        y = sum(math.comb(3, i) * (1 - s)**(3 - i) * s**i * p
+                for i, p in enumerate(controls))
+        points.append((round(start[0] + s * (end[0] - start[0])), round(y)))
+    return points
+
+
+def straight_action(surface, row, slot):
+    """The old straight dispatch: source surface, destination slot node."""
+    return {"type": "drag", "to": slot["target"],
+            "fraction": fraction(surface["bounds"], center(row)),
+            "to_fraction": {"fx": 0.5, "fy": 0.5}}
+
+
+def curve_action(surface, row, slot):
+    """The original failing sample: 12 explicit waypoints, default GTK icon."""
+    start, end = center(row), center(slot)
+    points = curve_points(start, end)
+    action = {"type": "drag", "to": surface["target"],
+              "fraction": fraction(surface["bounds"], start),
+              "to_fraction": fraction(surface["bounds"], end),
+              "path": [{"target": surface["target"],
+                        "fraction": fraction(surface["bounds"], point)}
+                       for point in points[:-1]]}
+    return action, points
+
+
+def distinct_action(surface, row, slot):
+    """A path whose source differs from the release target (the original refusal)."""
+    return {"type": "drag", "to": slot["target"],
+            "fraction": fraction(surface["bounds"], center(row)),
+            "to_fraction": fraction(surface["bounds"], center(slot)),
+            "path": [{"target": row["target"], "fraction": {"fx": 0.75, "fy": 0.5}}]}
+
+
+def human_action(row, slot, speed):
+    """Two independently observed endpoints; each fraction is inside its node."""
+    return {"type": "drag", "to": slot["target"],
+            "fraction": {"fx": 0.5, "fy": 0.5},
+            "to_fraction": {"fx": 0.5, "fy": 0.5},
+            "input_timing": {"seed": SEED, "speed": speed}}
+
+
 def drag_action(surface, row, slot, speed=None):
-    action = {"type": "drag", "to": slot["target"],
-              "fraction": fraction(surface["bounds"], center(row)),
-              "to_fraction": {"fx": 0.5, "fy": 0.5}}
+    """Human drag with the surface as the source (kept for the cover samples)."""
+    action = straight_action(surface, row, slot)
     if speed is not None:
         action["input_timing"] = {"seed": SEED, "speed": speed}
     return action
+
+
+def native_workflow(pid):
+    """A real native ``desktop.linux_atspi.drag@1`` workflow for one fixture.
+
+    The source row and the destination slot are resolved from one fresh
+    snapshot and passed to the provider as independent targets, which is the
+    D3 contract the control/MCP samples also exercise.
+    """
+    def find(step_id, name):
+        return {"id": step_id, "type": "action", "uses": f"{PROVIDER}.find@1",
+                "with": {"snapshot_id": "${{ steps.capture.output.snapshot_id }}",
+                         "revision": "${{ steps.capture.output.revision }}",
+                         "locator": {"name": name}},
+                "effect": {"class": "read_only"},
+                "risk": {"category": "observe", "level": "low"},
+                "timeout": "5s", "retry": {"max_attempts": 1}}
+
+    return {
+        "apiVersion": "ai-auto-desktop.dev/v1alpha1",
+        "kind": "Workflow",
+        "metadata": {"name": "timed-drag-native", "version": "0.1.0"},
+        "requires": {
+            "platforms": ["linux"],
+            "permissions": ["desktop.observe", "desktop.input"],
+            "capabilities": [{"name": PROVIDER, "version": "^0.1.0"}],
+        },
+        "budgets": {"max_duration": "30s", "max_executed_steps": 4},
+        "policy": {"allowed_risk": {"categories": ["observe", "modify"],
+                                    "max_level": "high"}},
+        "outputs": {"drag": {"value": "${{ steps.drag.output }}"}},
+        "steps": [
+            {"id": "capture", "type": "action", "uses": f"{PROVIDER}.snapshot@1",
+             "with": {"application": {"process_id": pid}},
+             "effect": {"class": "read_only"},
+             "risk": {"category": "observe", "level": "low"},
+             "timeout": "5s", "retry": {"max_attempts": 1}},
+            find("row", ROW),
+            find("slot", SLOT),
+            {"id": "drag", "type": "action", "uses": f"{PROVIDER}.drag@1",
+             "with": {"target": "${{ steps.row.output.target }}",
+                      "locator": {"name": ROW},
+                      "to": "${{ steps.slot.output.target }}",
+                      "to_locator": {"name": SLOT},
+                      "fraction": {"fx": 0.5, "fy": 0.5},
+                      "to_fraction": {"fx": 0.5, "fy": 0.5},
+                      "input_timing": {"seed": SEED, "speed": 1}},
+             "effect": {"class": "non_idempotent"},
+             "risk": {"category": "modify", "level": "high"},
+             "timeout": "20s", "retry": {"max_attempts": 1}},
+        ],
+    }
 
 
 def place_pointer(surface):
@@ -242,45 +343,128 @@ class Recorder:
         return self.events
 
 
-def split_trace(trace):
-    downs = [event for event in trace if event[0] == 4 and event[3] == 1]
-    ups = [event for event in trace if event[0] == 5 and event[3] == 1]
-    moves = [event for event in trace if event[0] == 6 and event[4] & BUTTON1_MASK]
-    return downs, ups, moves
+def elapsed_ms(first, second):
+    """Difference between two X server timestamps that wrap at 2**32 ms."""
+    return (second - first) % (2**32)
 
 
-def verify_success(fixture, trace, source, destination, receipt=None, progress=None):
+def phases(trace):
+    """Split the trace at the real press and release instead of by mask alone."""
+    downs = [(index, event) for index, event in enumerate(trace)
+             if event[0] == 4 and event[3] == 1]
+    ups = [(index, event) for index, event in enumerate(trace)
+           if event[0] == 5 and event[3] == 1]
+    return downs, ups
+
+
+def assert_old_path_events(trace, source, destination, expected=None, moves=12):
+    """Straight or explicit-path dispatch: one press, one release, N waypoints."""
+    downs, ups = phases(trace)
+    assert len(downs) == 1 and len(ups) == 1, trace
+    (down_index, down), (up_index, up) = downs[0], ups[0]
+    assert down_index < up_index, trace
+    assert down[1:3] == source, (down, source)
+    assert up[1:3] == destination, (up, destination)
+    carry = [event for index, event in enumerate(trace)
+             if down_index < index < up_index and event[0] == 6]
+    assert len(carry) == moves, (len(carry), moves, carry)
+    assert carry[-1][1:3] == destination, (carry[-1:], destination)
+    if expected is not None:
+        actual = [event[1:3] for event in carry]
+        assert actual == expected, (actual, expected)
+    assert not [event for index, event in enumerate(trace) if index > up_index], \
+        "input after the release"
+
+
+def assert_success_events(trace, source, destination, receipt, progress):
+    """The real X11 stream must match the dispatched plan and its timing.
+
+    The counts come from the actual MotionNotify stream, so a helper that drops
+    moves or returns before moving fails here. The X server timestamps prove
+    the approach, hold and carry took measurable time, and the revalidation
+    latency reported in the progress receipt is subtracted before comparing.
+    """
+    assert progress is not None, "human timing needs a progress receipt"
+    assert receipt["seed"] == SEED and receipt["planner_version"] == 1, receipt
+    downs, ups = phases(trace)
+    assert len(downs) == 1 and len(ups) == 1, trace
+    (down_index, down), (up_index, up) = downs[0], ups[0]
+    assert down_index < up_index, trace
+    assert down[1:3] == source, (down, source)
+    assert up[1:3] == destination, (up, destination)
+    approach = [event for index, event in enumerate(trace)
+                if index < down_index and event[0] == 6]
+    carry = [event for index, event in enumerate(trace)
+             if down_index < index < up_index and event[0] == 6]
+    after = [event for index, event in enumerate(trace) if index > up_index]
+    assert not after, ("input after the release", after)
+    assert len(approach) == receipt["approach_moves"], \
+        (len(approach), receipt["approach_moves"], approach)
+    assert len(carry) == receipt["carry_moves"], (len(carry), receipt["carry_moves"], carry)
+    assert carry and carry[-1][1:3] == destination, (carry[-1:], destination)
+    # The held carry leaves the straight line before returning to the end.
+    assert any(abs(event[2] - source[1]) >= 2 for event in carry), carry
+    # Server timestamps: the phases really took the planned time. The measured
+    # AT-SPI revalidation is subtracted, the rest is scheduler tolerance.
+    if approach:
+        span = elapsed_ms(approach[0][5], down[5]) - progress["press_check_ms"]
+        expected = receipt["approach_ms"] + receipt["settle_ms"]
+        assert span >= expected // 2, ("approach too short", span, expected, approach)
+        assert span <= expected + 1500, ("approach too long", span, expected)
+    carry_span = elapsed_ms(down[5], up[5]) - progress["release_check_ms"]
+    expected_carry = receipt["hold_ms"] + receipt["carry_ms"] + receipt["release_settle_ms"]
+    assert carry_span >= expected_carry // 2, ("carry too short", carry_span, expected_carry)
+    assert carry_span <= expected_carry + 1500, ("carry too long", carry_span, expected_carry)
+    assert receipt["approach_moves"] + receipt["carry_moves"] + 2 == progress["total"], receipt
+    assert progress["delivered"] == progress["total"], progress
+    assert progress["moves"] == receipt["approach_moves"] + receipt["carry_moves"], progress
+    assert progress["down_attempted"] and progress["up_confirmed"], progress
+    assert progress["released"] and progress["cleanup_motion"] is False, progress
+
+
+def assert_interrupted_events(trace, destination, expect_down, progress):
+    """A refused drag must release where it stopped and then stay silent."""
+    downs, ups = phases(trace)
+    assert len(downs) == (1 if expect_down else 0), trace
+    if not expect_down:
+        assert not ups, trace
+        if progress is not None:
+            assert progress.get("down_attempted") is False, progress
+        return
+    assert len(ups) == 1, trace
+    (down_index, down), (up_index, up) = downs[0], ups[0]
+    assert down_index < up_index, trace
+    carry = [event for index, event in enumerate(trace)
+             if down_index < index < up_index and event[0] == 6]
+    last_held = carry[-1] if carry else down
+    assert up[1:3] == last_held[1:3], ("released away from the last held point", up, last_held)
+    assert up[1:3] != destination, (up, destination)
+    after = [event for index, event in enumerate(trace) if index > up_index]
+    assert not after, ("input after the release", after)
+    assert progress is not None, "an interrupted drag must report progress"
+    assert progress["down_attempted"] is True, progress
+    assert progress["released"] is True, progress
+    assert progress["cleanup_motion"] is False, progress
+
+
+def verify_success(fixture, trace, source, destination, receipt=None, progress=None,
+                   expected=None):
     state = fixture.wait(lambda value: value["placements"] == 1, "one placement")
     assert state == {"drops": 1, "placements": 1, "source": 0, "destination": True}, state
-    downs, ups, moves = split_trace(trace)
-    assert len(downs) == 1 and len(ups) == 1, trace
-    assert downs[0][1:3] == source, (downs, source)
-    assert ups[0][1:3] == destination, (ups, destination)
-    assert moves and moves[-1][1:3] == destination, (moves[-1:], destination)
-    if receipt is not None:
-        assert progress is not None, "human timing needs a progress receipt"
-        assert receipt["seed"] == SEED and receipt["planner_version"] == 1, receipt
-        assert receipt["approach_moves"] + receipt["carry_moves"] + 2 == progress["total"], receipt
-        assert progress["delivered"] == progress["total"], progress
-        assert progress["moves"] == receipt["approach_moves"] + receipt["carry_moves"], progress
-        assert progress["down_attempted"] and progress["up_confirmed"], progress
-        assert progress["released"] and progress["cleanup_motion"] is False, progress
-        # The held carry leaves the straight line before returning to the end.
-        assert any(abs(event[2] - source[1]) >= 2 for event in moves), moves
+    if receipt is None:
+        assert_old_path_events(trace, source, destination, expected)
+    else:
+        assert_success_events(trace, source, destination, receipt, progress)
     return state
 
 
 def verify_interrupted(fixture, response, trace, destination, expect_down):
     assert response["effect"] in ("unknown", "not_applied") and response.get("error"), response
+    details = (response.get("error") or {}).get("details") or {}
+    assert_interrupted_events(trace, destination, expect_down, details.get("input_progress"))
     time.sleep(0.2)
     state = fixture.read()
     assert state["drops"] == 0 and state["placements"] == 0 and state["source"] == 1, state
-    downs, ups, moves = split_trace(trace)
-    assert len(downs) == (1 if expect_down else 0), trace
-    if expect_down:
-        assert len(ups) == 1 and ups[0][1:3] != destination, trace
-    else:
-        assert not ups, trace
     return state
 
 
@@ -290,11 +474,40 @@ def backend_of(data):
     return backend["input_timing"], backend["input"]["input_progress"]
 
 
+def trace_spans(trace):
+    """Approach and held spans measured from the X server timestamps."""
+    downs, _ = phases(trace)
+    down_index, down = downs[0]
+    approach = [event for index, event in enumerate(trace)
+                if index < down_index and event[0] == 6]
+    ups = [event for index, event in enumerate(trace)
+           if index > down_index and event[0] == 5 and event[3] == 1]
+    _, up = ups[0]
+    approach_ms = elapsed_ms(approach[0][5], down[5]) if approach else 0
+    return approach_ms, elapsed_ms(down[5], up[5])
+
+
+def carry_points(trace):
+    downs, ups = phases(trace)
+    down_index, _ = downs[0]
+    up_index, _ = ups[0]
+    return [event[1:3] for event in trace[down_index + 1:up_index] if event[0] == 6]
+
+
 def matrix(control, errors, recorder, samples, sample_count):
-    cases = [("default", None)] * sample_count + \
-            [(f"speed-{int(speed)}", speed) for speed in (1.0, 2.0)
-             for _ in range(sample_count)]
+    """Default straight, the explicit default-icon curve, then two human speeds.
+
+    ``default`` and ``curve`` exercise the old straight and explicit-path
+    dispatch under the unchanged GTK icon (D1). The human groups anchor the
+    source row and the destination slot independently (D3), so no sample ever
+    passes the whole surface as the source.
+    """
+    cases = ([("default", None, "straight")] * sample_count
+             + [("curve", None, "curve")] * sample_count
+             + [(f"speed-{int(speed)}", speed, "human") for speed in (1.0, 2.0)
+                for _ in range(sample_count)])
     plans = {1.0: [], 2.0: []}
+    recorded = {1.0: [], 2.0: []}
     baseline = {}
     checks = []
 
@@ -306,7 +519,7 @@ def matrix(control, errors, recorder, samples, sample_count):
         else:
             checks.append({"name": name, "status": "passed"})
 
-    for index, (label, speed) in enumerate(cases):
+    for index, (label, speed, kind) in enumerate(cases):
         name = f"{label}-{index}"
 
         def sample():
@@ -318,16 +531,25 @@ def matrix(control, errors, recorder, samples, sample_count):
                 else:
                     baseline[label] = geometry
                 place_pointer(surface)
-                action = drag_action(surface, row, slot, speed)
+                if kind == "straight":
+                    action, target = straight_action(surface, row, slot), surface["target"]
+                elif kind == "curve":
+                    action, points = curve_action(surface, row, slot)
+                    target = surface["target"]
+                else:
+                    action, target = human_action(row, slot, speed), row["target"]
                 data, trace = record(recorder, lambda: control.call(
-                    "act", name, target=surface["target"], action=action))
+                    "act", name, target=target, action=action))
                 samples.write(json.dumps({"name": name, "action": action,
                                           "reply": data, "trace": trace}) + "\n")
-                if speed is None:
+                if kind == "straight":
                     verify_success(fixture, trace, center(row), center(slot))
+                elif kind == "curve":
+                    verify_success(fixture, trace, center(row), center(slot), expected=points)
                 else:
                     receipt, progress = backend_of(data)
                     plans[speed].append(receipt)
+                    recorded[speed].append(trace)
                     verify_success(fixture, trace, center(row), center(slot),
                                    receipt, progress)
 
@@ -337,16 +559,47 @@ def matrix(control, errors, recorder, samples, sample_count):
         for speed, repeated in plans.items():
             assert len(repeated) == sample_count and all(p == repeated[0] for p in repeated), \
                 (speed, repeated)
+        # The seed must reproduce the held path itself, not only the receipt.
+        for speed, traces in recorded.items():
+            paths = [carry_points(trace) for trace in traces]
+            assert len(paths) == sample_count and all(path == paths[0] for path in paths), \
+                (speed, paths)
 
     check("seed-determinism", determinism)
 
     def ordering():
-        assert statistics.median(p["carry_ms"] for p in plans[2.0]) < \
-               statistics.median(p["carry_ms"] for p in plans[1.0])
-        assert statistics.median(p["approach_ms"] for p in plans[2.0]) < \
-               statistics.median(p["approach_ms"] for p in plans[1.0])
+        # Planned durations and the spans the server actually measured must
+        # both shrink at speed 2; the receipt alone cannot prove the dispatch.
+        for field in ("carry_ms", "approach_ms"):
+            assert statistics.median(p[field] for p in plans[2.0]) < \
+                   statistics.median(p[field] for p in plans[1.0]), (field, plans)
+        for index in (0, 1):
+            fast = statistics.median(trace_spans(trace)[index] for trace in recorded[2.0])
+            slow = statistics.median(trace_spans(trace)[index] for trace in recorded[1.0])
+            assert fast < slow, ("actual span did not scale", index, fast, slow)
 
     check("speed-ordering", ordering)
+
+    def distinct():
+        with fixture_session(control, errors) as (fixture, resource):
+            surface, row, slot = anchors(control, resource, "distinct")
+            place_pointer(surface)
+            action = distinct_action(surface, row, slot)
+            # The original refusal must send no input at all, so the trace has
+            # no press and no release.
+            response, trace = record(recorder, lambda: control.read(control.request(
+                "act", "distinct", target=row["target"], action=action), "distinct"))
+            samples.write(json.dumps({"name": "distinct", "action": action,
+                                      "reply": response, "trace": trace}) + "\n")
+            assert response["effect"] == "not_applied", response
+            assert (response.get("error") or {}).get("code") == "CONTROL.INVALID_REQUEST", response
+            downs, ups = phases(trace)
+            assert not downs and not ups, ("refused path dispatched input", trace)
+            time.sleep(0.2)
+            state = fixture.read()
+            assert state["drops"] == 0 and state["placements"] == 0, state
+
+    check("distinct-endpoints", distinct)
     return checks, plans
 
 
@@ -427,6 +680,63 @@ def probe():
     except AssertionError as error:
         assert "XRecord setup" in str(error), error
     assert time.monotonic() - start < 5, "ready timeout was not bounded"
+
+    def rejects(verify, label):
+        try:
+            verify()
+        except AssertionError:
+            return
+        raise AssertionError(f"{label} was accepted")
+
+    source, destination = (100, 100), (300, 100)
+    receipt = {"planner_version": 1, "seed": SEED, "approach_moves": 3, "carry_moves": 3,
+               "approach_ms": 40, "settle_ms": 20, "hold_ms": 30, "carry_ms": 90,
+               "release_settle_ms": 10}
+    progress = {"press_check_ms": 0, "release_check_ms": 0, "total": 8, "delivered": 8,
+                "moves": 6, "down_attempted": True, "up_confirmed": True,
+                "released": True, "cleanup_motion": False}
+    good = [(6, 90, 100, 0, 0, 0), (6, 95, 100, 0, 0, 20), (6, 100, 100, 0, 0, 40),
+            (4, 100, 100, 1, 0, 60), (6, 150, 90, 0, BUTTON1_MASK, 90),
+            (6, 200, 80, 0, BUTTON1_MASK, 120), (6, 300, 100, 0, BUTTON1_MASK, 150),
+            (5, 300, 100, 1, BUTTON1_MASK, 160)]
+    assert_success_events(good, source, destination, receipt, progress)
+    instant = [event[:5] + (60,) for event in good]
+    rejects(lambda: assert_success_events(instant, source, destination, receipt, progress),
+            "an instantaneous trace")
+    rejects(lambda: assert_success_events(good[:5] + good[6:], source, destination,
+                                          receipt, progress), "a dropped carry move")
+    rejects(lambda: assert_success_events(good + [(6, 310, 100, 0, 0, 180)],
+                                          source, destination, receipt, progress),
+            "motion after the release")
+    reordered = good[:3] + [good[7], good[3]] + good[4:7]
+    rejects(lambda: assert_success_events(reordered, source, destination,
+                                          receipt, progress), "a release before the press")
+
+    held = [(6, 100, 100, 0, 0, 0), (4, 100, 100, 1, 0, 10),
+            (6, 150, 110, 0, BUTTON1_MASK, 40), (6, 200, 120, 0, BUTTON1_MASK, 60),
+            (5, 200, 120, 1, BUTTON1_MASK, 70)]
+    held_progress = {"down_attempted": True, "released": True, "cleanup_motion": False}
+    assert_interrupted_events(held, destination, True, held_progress)
+    rejects(lambda: assert_interrupted_events(held[:-1] + [(5, 250, 120, 1, BUTTON1_MASK, 70)],
+                                              destination, True, held_progress),
+            "a release away from the last held point")
+    rejects(lambda: assert_interrupted_events(held + [(6, 210, 120, 0, 0, 80)],
+                                              destination, True, held_progress),
+            "motion after the release")
+    rejects(lambda: assert_interrupted_events(held + [(4, 210, 120, 1, 0, 80)],
+                                              destination, True, held_progress),
+            "a second press after the release")
+    rejects(lambda: assert_interrupted_events(held, destination, True,
+                                              {"down_attempted": True, "released": False,
+                                               "cleanup_motion": False}),
+            "a drag that never released the button")
+
+    straight = [(4, 100, 100, 1, 0, 10), (6, 200, 100, 0, BUTTON1_MASK, 20),
+                (6, 300, 100, 0, BUTTON1_MASK, 25), (5, 300, 100, 1, BUTTON1_MASK, 30)]
+    assert_old_path_events(straight, source, destination, moves=2)
+    rejects(lambda: assert_old_path_events(straight, source, destination,
+                                           expected=[(200, 100), (290, 100)]),
+            "an explicit path that missed its waypoints")
     print(json.dumps({"probe": "passed"}))
 
 
@@ -498,7 +808,8 @@ def main():
                 place_pointer(surface)
                 response, trace = record(recorder, lambda: control.read(control.request(
                     "act", "ordinary-cover", target=surface["target"],
-                    action=drag_action(surface, row, slot, 1.0)), "ordinary-cover"))
+                    action=drag_action(surface, row, slot, 1.0)), "ordinary-cover"),
+                    continuous=True, settle=0.3)
                 samples.write(json.dumps({"name": "ordinary-cover", "reply": response,
                                           "trace": trace}) + "\n")
                 verify_interrupted(fixture, response, trace, center(slot), expect_down=True)
@@ -524,12 +835,30 @@ def main():
                     place_pointer(surface)
                     response, trace = record(recorder, lambda: control.read(control.request(
                         "act", "cross-cover", target=surface["target"],
-                        action=drag_action(surface, row, slot, 1.0)), "cross-cover"))
+                        action=drag_action(surface, row, slot, 1.0)), "cross-cover"),
+                        continuous=True, settle=0.3)
                     samples.write(json.dumps({"name": "cross-cover", "reply": response,
                                               "trace": trace}) + "\n")
                     verify_interrupted(fixture, response, trace, destination, expect_down=True)
 
         check("cross-process-cover", cross_cover)
+
+        def second_dnd_cover(position):
+            # A second same-client input-capable DND window must not be skipped
+            # as feedback (D2); the drag refuses and releases in place.
+            with fixture_session(control, errors, second_dnd=position) as (fixture, resource):
+                surface, row, slot = anchors(control, resource, f"second-dnd-{position}")
+                place_pointer(surface)
+                response, trace = record(recorder, lambda: control.read(control.request(
+                    "act", f"second-dnd-{position}", target=row["target"],
+                    action=human_action(row, slot, 1.0)), f"second-dnd-{position}"),
+                    continuous=True, settle=0.3)
+                samples.write(json.dumps({"name": f"second-dnd-{position}",
+                                          "reply": response, "trace": trace}) + "\n")
+                verify_interrupted(fixture, response, trace, center(slot), expect_down=True)
+
+        check("second-dnd-over-path", lambda: second_dnd_cover("mid"))
+        check("second-dnd-over-target", lambda: second_dnd_cover("destination"))
 
         def cancel(phase):
             with fixture_session(control, errors) as (fixture, resource):
@@ -580,8 +909,8 @@ def main():
                 surface, row, slot = anchors(control, resource, "recovery")
                 place_pointer(surface)
                 data, trace = record(recorder, lambda: control.call(
-                    "act", "recovery", target=surface["target"],
-                    action=drag_action(surface, row, slot, 1.0)))
+                    "act", "recovery", target=row["target"],
+                    action=human_action(row, slot, 1.0)))
                 samples.write(json.dumps({"name": "recovery", "reply": data,
                                           "trace": trace}) + "\n")
                 receipt, progress = backend_of(data)
@@ -592,11 +921,10 @@ def main():
         def cli_entry():
             with fixture_session(control, errors) as (fixture, resource):
                 surface, row, slot = anchors(control, resource, "cli")
-                point = fraction(surface["bounds"], center(row))
                 place_pointer(surface)
                 result, trace = record(recorder, lambda: json.loads(run(
-                    str(args.aad), "do", "drag", resource, "--name", SURFACE,
-                    "--to-name", SLOT, "--fx", str(point["fx"]), "--fy", str(point["fy"]),
+                    str(args.aad), "do", "drag", resource, "--name", ROW,
+                    "--to-name", SLOT, "--fx", "0.5", "--fy", "0.5",
                     "--to-fx", "0.5", "--to-fy", "0.5", "--human", "--seed", str(SEED),
                     "--speed", "1")))
                 data = result["result"]
@@ -638,8 +966,8 @@ def main():
                 surface, row, slot = node(SURFACE), node(ROW), node(SLOT)
                 place_pointer(surface)
                 body, trace = record(recorder, lambda: mcp.tool("control_act", {
-                    "target": surface["target"],
-                    "action": drag_action(surface, row, slot, 1.0)}))
+                    "target": row["target"],
+                    "action": human_action(row, slot, 1.0)}))
                 samples.write(json.dumps({"name": "mcp-act", "reply": body,
                                           "trace": trace}) + "\n")
                 receipt, progress = backend_of(body["data"])
@@ -649,9 +977,9 @@ def main():
             with fixture_session(control, errors) as (fixture, resource):
                 surface, row, slot = anchors(control, resource, "mcp-inline")
                 step = {"id": "drag", "app": fixture.app,
-                        "locator": {"name": SURFACE}, "to": {"name": SLOT},
+                        "locator": {"name": ROW}, "to": {"name": SLOT},
                         "action": {"type": "drag",
-                                   "fraction": fraction(surface["bounds"], center(row)),
+                                   "fraction": {"fx": 0.5, "fy": 0.5},
                                    "to_fraction": {"fx": 0.5, "fy": 0.5},
                                    "input_timing": {"seed": SEED, "speed": 1}}}
                 place_pointer(surface)
@@ -700,6 +1028,24 @@ def main():
                                timing["input_timing"], timing["input_progress"])
 
         check("mcp-and-workflow", mcp_entries)
+
+        def native_entry():
+            with fixture_session(control, errors) as (fixture, resource):
+                surface, row, slot = anchors(control, resource, "native")
+                descriptor = args.output / "native-drag.json"
+                descriptor.write_text(json.dumps(native_workflow(fixture.child.pid)) + "\n")
+                place_pointer(surface)
+                replay, trace = record(recorder, lambda: json.loads(run(
+                    str(args.aad), "run", str(descriptor),
+                    "--permission", "desktop.observe", "--permission", "desktop.input")))
+                samples.write(json.dumps({"name": "native", "reply": replay,
+                                          "trace": trace}) + "\n")
+                assert replay["status"] == "succeeded", replay
+                backend = replay["outputs"]["drag"]["backend_result"]
+                verify_success(fixture, trace, center(row), center(slot),
+                               backend["input_timing"], backend["input"]["input_progress"])
+
+        check("native-workflow", native_entry)
 
         control.call("close")
 
