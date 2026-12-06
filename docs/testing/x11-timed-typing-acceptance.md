@@ -44,7 +44,9 @@ osdk exec -- cargo build --locked -p aad-platform --example typing_plan
 `--example typing_plan` 只用于验收：它打印本版本 `plan_typing` 产出的计划，Python 脚本拿它配对真实事件，
 不复制规划算法。
 
-产物与哈希（构建后重新核对，`environment.json` 会写入同样的值）：
+产物与哈希（构建后重新核对。`environment.json` 只写入 `aad` 与 helper 的 SHA256；
+`typing_plan` 的 SHA256 记在下文「本轮核对」的按构建哈希表和各次运行的环境记录里，
+`environment.json` 中的 `plan_probe` 只有路径、不含哈希）：
 
 ```powershell
 Get-FileHash plugins/linux_atspi/.build/x11_xtest_helper, target/debug/aad, target/debug/examples/typing_plan -Algorithm SHA256
@@ -127,8 +129,9 @@ osdk 垫片，缺 GTK `gi`）。三组串行跑，先默认与固定间隔对照
 
 `--group timed` 会先取 `/tmp/aad-study-gui.lock`（`flock` 非阻塞），被占用即退出并提示“显示未交接”。
 仅在确认没有其他 GUI 运行时才用 `--no-lock`。脚本为每组写 `environment.json`（分支、提交、是否脏、
-`aad`/helper 的 sha256、版本、`describe`、调用者 `DISPLAY`），以及 `checks.ndjson`、`mcp.ndjson`、
-`gtk-owner.ndjson`、`gtk-sink.ndjson`、`diagnostics.log`。
+`aad`/helper 的 sha256、版本、`describe`、调用者 `DISPLAY`、`plan_probe` 路径），以及 `checks.ndjson`、`mcp.ndjson`、
+`gtk-owner.ndjson`、`gtk-sink.ndjson`、`diagnostics.log`。`environment.json` 不含 `typing_plan` 的哈希；
+该哈希记在上文「本轮核对」的按构建哈希表和下文各次运行的环境记录里。
 
 ## 拟人组覆盖
 
