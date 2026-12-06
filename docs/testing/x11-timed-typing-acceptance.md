@@ -7,20 +7,22 @@
 ## 状态
 
 - 离线实现与单元/契约测试已在分支 `feat/x11-timed-typing` 通过（见各提交说明）。
-- 真机 GTK 实收尚未运行：GUI 显示会话当前交给滚轮验收，按交办要求等待上级明确释放后才执行。
-  `[待验证] 拟人持按、非均匀间隔、纠错退格与最终全文、相邻框隔离、键表恢复、取消释放。`
+- 2026-12-06 在独占显示下串行完成真机 GTK 实收：默认、固定间隔、拟人三组全部通过。
+  覆盖真实持按、非均匀间隔、纠错退格与最终全文、相邻框隔离、键表恢复、持按取消释放、
+  短预算零按键，以及 120 字固定间隔 50 ms 的 30 秒成功用例。
+  原始事件与回执在每组的 `checks.ndjson`、`gtk-owner.ndjson`、`gtk-sink.ndjson`、`environment.json`。
 
 ## 基线
 
 | 项 | 值 |
 | --- | --- |
 | 分支 | `feat/x11-timed-typing` |
-| 基线提交 | `58af0d2`（`test(linux): avoid executable fixture races in input protocols`） |
+| 验收代码提交 | `4b44f8c`（`test(linux): pair timed typing events with this build's plan`），其上的 `8766b91` 修好选择读取 |
 | 打字规划器 | `TYPING_PLANNER_VERSION = 2`（`crates/aad-platform/src/input_timing.rs`） |
 | helper 能力 | `timed-typing-v1`、`timed-typing-correction-v1` |
 | CLI | `aad 0.0.10` |
 
-规划器 v2 对 `AaLLoo!!, .? Zz` 的固定样本（`cargo test -p aad-platform fixed_typo_samples_cover_hit_miss_and_disabled -- --nocapture`）：
+规划器 v2 对 `AaLLoo!!, .? Zz` 的固定样本（`osdk exec -- cargo test -p aad-platform fixed_typo_samples_cover_hit_miss_and_disabled -- --nocapture`）：
 
 | seed | `typo_correction` | 结果 |
 | --- | --- | --- |
@@ -30,17 +32,20 @@
 
 ## 构建
 
-在仓库根目录执行（Linux）：
+在仓库根目录用 pwsh7 执行（helper 构建脚本本身是 bash，交给 `bash` 运行）：
 
-```sh
-plugins/linux_atspi/build_x11_xtest_helper.sh
-osdk exec -- cargo build --locked -p aad-cli
+```powershell
+bash plugins/linux_atspi/build_x11_xtest_helper.sh
+osdk exec -- cargo build --locked -p aad-cli -p aad-platform --example typing_plan
 ```
 
-产物与哈希（构建后重新核对，`sha256sum` 应写入 `environment.json`）：
+`--example typing_plan` 只用于验收：它打印本版本 `plan_typing` 产出的计划，Python 脚本拿它配对真实事件，
+不复制规划算法。
 
-```sh
-sha256sum plugins/linux_atspi/.build/x11_xtest_helper target/debug/aad
+产物与哈希（构建后重新核对，`environment.json` 会写入同样的值）：
+
+```powershell
+Get-FileHash plugins/linux_atspi/.build/x11_xtest_helper, target/debug/aad, target/debug/examples/typing_plan -Algorithm SHA256
 plugins/linux_atspi/.build/x11_xtest_helper describe
 target/debug/aad --version
 ```
@@ -48,14 +53,15 @@ target/debug/aad --version
 `describe` 的 `features` 必须同时含 `timed-typing-v1` 与 `timed-typing-correction-v1`；
 缺失时拟人分支在派发前返回 `DRIVER.ACTION_UNSUPPORTED`，不会降级成固定间隔。
 
-### 本轮离线核对（真机前）
+### 本轮核对
 
-在 `feat/x11-timed-typing@7b7e1b1` 上构建并核对；重建后哈希会变，以实际构建为准：
+在 `feat/x11-timed-typing@4b44f8c` 上构建并核对；重建后哈希会变，以实际构建为准：
 
 | 产物 | sha256 |
 | --- | --- |
 | `plugins/linux_atspi/.build/x11_xtest_helper` | `e28509eb3a82a9d9e974099ad45f018cd18c00a0ec1e2ccc48657d4de0aaedff` |
-| `target/debug/aad` | `dab1728d28bde9c277a9951623ec83a3968a9202967cf0218f87d5254e6fd3ae` |
+| `target/debug/aad` | `3d3efc89f5b65b64ca53f544a4d320dbd21c138dbb9ff5e333349a0942e8ae42` |
+| `target/debug/examples/typing_plan` | `fcfd673e402e83cc9e6262da443abf55f89f9f1bf2951ffc87761dc4a9bb1759` |
 
 - `aad --version` → `aad 0.0.10`
 - `x11_xtest_helper describe` 的 `features` 含 `timed-typing-v1`、`timed-typing-correction-v1`
@@ -74,7 +80,8 @@ target/debug/aad --version
 | aad-mcp | `coordinate_guard_reaches_deep_schema_branches` | 1 passed |
 
 全量：`cargo test --locked -p aad-cli -p aad-control -p aad-linux -p aad-mcp -p aad-platform`
-→ 547 passed / 0 failed / 42 ignored。一次高负载（load average ≈26，64 核）并行运行时，
+→ 549 passed / 0 failed / 42 ignored（含 `cargo fmt --all --check` 与 `cargo check --workspace --exclude aad-gui --all-targets`）。
+一次高负载（load average ≈26，64 核）并行运行时，
 `aad-control` 的 `admission_tests::close_*` 两项因 2 s 忙等截止超时失败；单独运行与随后同一命令重跑均全通过，
 属既有测试在重负载下的调度敏感，与本次改动无关。
 
@@ -88,21 +95,22 @@ target/debug/aad --version
 
 ## 运行
 
-脚本为 `tests/linux/verify_x11_type_interval.py`。三组串行跑，先默认与固定间隔对照，再拟人：
+脚本为 `tests/linux/verify_x11_type_interval.py`，用 `/usr/bin/python3` 运行（PATH 上的 `python3` 是
+osdk 垫片，缺 GTK `gi`）。三组串行跑，先默认与固定间隔对照，再拟人；输出目录不能预先存在。
+默认组与固定组不自行取锁，先确认独占显示，或用 `flock /tmp/aad-study-gui.lock` 包住命令：
 
-```sh
-python3 tests/linux/verify_x11_type_interval.py target/debug/aad \
-  plugins/linux_atspi/.build/x11_xtest_helper \
-  target/typing-acceptance/default --group default
+```powershell
+# 默认组，第一次跑作为基线
+/usr/bin/python3 tests/linux/verify_x11_type_interval.py target/debug/aad plugins/linux_atspi/.build/x11_xtest_helper target/typing-acceptance/default --group default
 
-python3 tests/linux/verify_x11_type_interval.py target/debug/aad \
-  plugins/linux_atspi/.build/x11_xtest_helper \
-  target/typing-acceptance/fixed --group fixed \
-  --compare-default target/typing-acceptance/default/checks.ndjson
+# 默认组复跑并与基线对照；--compare-default 只能配 default 组
+/usr/bin/python3 tests/linux/verify_x11_type_interval.py target/debug/aad plugins/linux_atspi/.build/x11_xtest_helper target/typing-acceptance/default-check --group default --compare-default target/typing-acceptance/default/checks.ndjson
 
-python3 tests/linux/verify_x11_type_interval.py target/debug/aad \
-  plugins/linux_atspi/.build/x11_xtest_helper \
-  target/typing-acceptance/timed --group timed
+# 固定间隔组
+/usr/bin/python3 tests/linux/verify_x11_type_interval.py target/debug/aad plugins/linux_atspi/.build/x11_xtest_helper target/typing-acceptance/fixed --group fixed
+
+# 拟人组：脚本自行取 flock，--plan-probe 必填
+/usr/bin/python3 tests/linux/verify_x11_type_interval.py target/debug/aad plugins/linux_atspi/.build/x11_xtest_helper target/typing-acceptance/timed --group timed --plan-probe target/debug/examples/typing_plan
 ```
 
 `--group timed` 会先取 `/tmp/aad-study-gui.lock`（`flock` 非阻塞），被占用即退出并提示“显示未交接”。
@@ -114,18 +122,23 @@ python3 tests/linux/verify_x11_type_interval.py target/debug/aad \
 
 | 用例 | 验收点 |
 | --- | --- |
+| `timed-pairing-self-test` | 配对检查对固定节奏、持按/间隔偏离、缺 trigger、缺抬起、抬起后才 trigger 都判失败 |
+| `timed-surfaces` | CLI `--help` 与 MCP `control_act` schema 同时暴露固定与拟人两种形状 |
 | `timed-public-{cli,control,mcp,steps,saved,recipe}` | 六个公开入口一致：seed 42 未命中时 15 笔、`typo_correction.reason=not_planned`、最终全文正确 |
-| `timed-typo-hit` | seed 18 命中：出现错键 `i`、一次 `BackSpace`、补回 `o`，最终全文等于请求 |
+| `timed-typo-hit` | seed 18 命中：出现计划里的错键、一次 `BackSpace`、补回正字，最终全文等于请求 |
 | `timed-typo-off` | seed 18 关闭：零 `BackSpace`，最终全文正确 |
 | `timed-unicode` | 中文样本走 Unicode 通道，节奏与最终全文正确 |
 | `timed-defaults` | `input_timing:{}` 用 speed 1 和自动 seed；用回执 seed 重跑得到同一计划 |
 | `timed-speed` / `timed-repeat` | speed 1 与 2 的计划时长、持按、间隔方向正确；同 seed 计划逐字段一致 |
-| `timed-correction-{caret,selection,text}` | 错字后移动插入点/产生选区/改正文：退格前停发，字段保留错字，回执 `CORRECTION_PROOF_FAILED` |
+| `timed-correction-{caret,selection,text}` | 错字后移动插入点/产生选区/改正文：退格前停发，字段保留错字，回执 `CORRECTION_PROOF_FAILED` 且 `mutation_kind` 指名是哪一项 |
 | `timed-correction-sibling` | 错字后同窗切到相邻框：退格前停发，`UNKNOWN_EFFECT`+`focused_element_changed`，相邻框零新字符 |
-| `timed-focus-hold-{sink,sibling}` | 持按期间跨窗/同窗失焦：立即释放，已派发笔保留，键表恢复 |
+| `timed-focus-hold-{sink,sibling}` | 持按期间跨窗/同窗失焦：立即释放，已派发笔保留，键表恢复，trigger 在按下与抬起之间 |
 | `timed-cancel-hold` | 持按中取消：`DRIVER.CANCELLED`，释放已确认，字段为已派发前缀 |
 | `timed-budget` | 700 ms 短预算：首笔前 `DRIVER.TIMEOUT`，`dispatch_started=false`，零按键 |
 | `timed-saved-moved` | 保存后移动窗口，回放重新观察定位并成功 |
+
+每笔断言：GTK 实测持按落在本版本计划持按 ±20 ms；相邻按下不早于计划间隔（确认开销只会顺延）；
+间隔不是固定节奏；回执 `measured_hold_ms`/`measured_gap_ms` 与 GTK 事件一致（±25 ms）。
 
 真实事件断言：非 Shift 键按 down→up 成对；每笔实测持按非近零（`measured_hold_ms.min >= 40`），
 落在计划持按附近；`actual_ms >= planned_ms`；`held_released=true`；结束后 `XQueryKeymap` 无按住键、
@@ -134,11 +147,32 @@ python3 tests/linux/verify_x11_type_interval.py target/debug/aad \
 固定间隔组的 `fixed-120-characters`（120 字、间隔 50 ms、30 s）与默认超时用例继续作为
 “固定间隔 30 秒成功、默认对照”的回归；拟人组不改动它们。
 
+## 本轮真机结果（2026-12-06）
+
+独占 `/tmp/aad-study-gui.lock`、独立 Xvfb/D-Bus/GTK、串行运行，调用者 `DISPLAY=:10.0` 未进入私有会话。
+
+| 组 | 结果 |
+| --- | --- |
+| default | 12 通过；与基线复跑对照 keys 中位 7.0→7.0 ms、unicode 6.0→6.0 ms |
+| fixed | 39 通过，含 `fixed-120-characters`、`fixed-34/35-characters-9500ms`、预算与取消恢复、延迟确认 |
+| timed | 27 通过，含配对自检、六个公开入口、seed 18 命中/关闭、seed 42 未命中、两档速度、纠错四例、持按失焦两例、持按取消、短预算、保存移位回放 |
+
+拟人组样本实测（seed 42，speed 1）：持按约 95–140 ms，相邻按下间隔约 151–289 ms；
+speed 2 时计划时长 3299→1653 ms、间隔中位 236→119 ms；seed 18 命中时错键为计划里的 `i`，
+退格后补回 `o`，最终全文等于 `AaLLoo!!, .? Zz`。
+
+一次高负载（load average ≈7–10，同时有其它构建）下 `timed-repeat` 在第 11/15 笔报
+`DRIVER.UNKNOWN_EFFECT`/`helper_code=text_stroke_unconfirmed`：客户端在 250 ms 确认窗口内没有回应按键抬起，
+helper 按设计停发并已释放（`delivered=11`、`held_released=true`）。同一构建、同一命令重跑全通过；
+这是客户端确认窗口在负载下的敏感，不是数据损坏或错投。
+
 ## 暂缓裁决项
 
 - `#2699` 沿原暂缓裁决：本页单列实际写入文本与取消/超时回包语义，不改变既有裁决。
   取消回包 `DRIVER.CANCELLED`，超时回包 `DRIVER.TIMEOUT`（首笔前 `dispatch_started=false`，
   途中为部分派发并带 `input_progress`）；两者都不撤销已写入文字。
+  复核读取失败保留原取消/超时/失焦错误，只有成功读回的状态才按正文、插入点或选区不匹配报告
+  `mutation_kind`。
 
 ## 失败处理
 
