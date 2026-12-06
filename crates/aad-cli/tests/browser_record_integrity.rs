@@ -1,0 +1,389 @@
+//! Offline recording commands must not consume a steps stream that no longer
+//! matches the manifest the recorder committed.
+
+use serde_json::{json, Value};
+use std::{fs, path::Path, process::Command};
+
+fn step(id: u64, kind: &str, action: Value) -> Value {
+    json!({
+        "id": id,
+        "at_ms": id,
+        "page_id": "page",
+        "frame_id": "",
+        "kind": kind,
+        "action": action,
+        "changes": [],
+        "screenshots": [],
+        "network": [],
+        "omitted_changes": 0
+    })
+}
+
+fn baseline() -> Value {
+    step(
+        0,
+        "baseline",
+        json!({"url": "https://example.test/", "title": "Fixture"}),
+    )
+}
+
+fn click(id: u64, name: &str) -> Value {
+    step(
+        id,
+        "action",
+        json!({"kind": "click", "label": name, "url": "https://example.test/", "at_ms": id,
+            "control": {"role": "button", "name": name}}),
+    )
+}
+
+fn manifest(steps: u64) -> Value {
+    json!({"kind": "BrowserRecording", "version": 1, "session_id": "s", "status": "complete",
+        "started_ms": 0, "updated_ms": 0, "options": {}, "pid": 1, "steps": steps,
+        "bytes": 0, "gaps": 0, "filtered_requests": {}})
+}
+
+fn write_recording(dir: &Path, steps: &[Value], expected: u64) {
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest(expected)).unwrap(),
+    )
+    .unwrap();
+    let rows: Vec<String> = steps.iter().map(Value::to_string).collect();
+    fs::write(dir.join("steps.jsonl"), rows.join("\n") + "\n").unwrap();
+}
+
+fn run(dir: &Path, args: &[&str], recordings: Option<&Path>) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aad"));
+    command.current_dir(dir).args(args);
+    if let Some(recordings) = recordings {
+        command.env("AAD_RECORDINGS_DIR", recordings);
+    }
+    command.output().unwrap()
+}
+
+fn json(out: &std::process::Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "not JSON: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn complete_recording() -> Vec<Value> {
+    vec![
+        baseline(),
+        click(1, "Draft"),
+        click(2, "Review"),
+        click(3, "Confirm"),
+    ]
+}
+
+#[test]
+fn an_intact_recording_keeps_every_click_and_writes_the_same_walkthrough() {
+    let temp = tempfile::tempdir().unwrap();
+    write_recording(temp.path(), &complete_recording(), 4);
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    assert_eq!(summary.status.code(), Some(0), "{summary:?}");
+    let summary = json(&summary);
+    assert_eq!(summary["status"], "complete");
+    assert_eq!(summary["steps"], 4);
+    assert_eq!(summary["needs_review"], false);
+    assert!(summary.get("integrity").is_none());
+
+    let export = run(
+        temp.path(),
+        &["browser", "record", "export", "--out", "."],
+        None,
+    );
+    assert_eq!(export.status.code(), Some(0), "{export:?}");
+    let walkthrough = fs::read_to_string(temp.path().join("walkthrough.md")).unwrap();
+    for heading in [
+        "## 0.",
+        "## 1. 点击「Draft」",
+        "## 2. 点击「Review」",
+        "## 3. 点击「Confirm」",
+    ] {
+        assert!(
+            walkthrough.contains(heading),
+            "missing {heading}: {walkthrough}"
+        );
+    }
+
+    let steps = run(
+        temp.path(),
+        &["browser", "record", "steps", "--out", "."],
+        None,
+    );
+    assert_eq!(steps.status.code(), Some(0), "{steps:?}");
+    let steps = json(&steps);
+    assert_eq!(steps["count"], 3);
+    assert_eq!(steps["skipped"], json!([]));
+}
+
+#[test]
+fn a_deleted_middle_row_is_reported_and_never_becomes_a_draft() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rows = complete_recording();
+    rows.remove(2);
+    write_recording(temp.path(), &rows, 4);
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    assert_eq!(summary.status.code(), Some(0), "{summary:?}");
+    let summary = json(&summary);
+    assert_eq!(summary["status"], "complete");
+    assert_eq!(summary["steps"], 4);
+    assert_eq!(summary["needs_review"], true);
+    assert_eq!(
+        summary["integrity"],
+        json!({"code": "RECORDING.STEPS_INCONSISTENT", "file": "steps.jsonl",
+            "expected": 4, "actual": 3, "missing_count": 1, "missing_ids": [2],
+            "missing_ids_truncated": false, "ordered": false})
+    );
+
+    for args in [
+        vec!["browser", "record", "export", "--out", "."],
+        vec!["browser", "record", "steps", "--out", "."],
+        vec![
+            "browser", "record", "steps", "--out", ".", "--save", "missing",
+        ],
+    ] {
+        let out = run(temp.path(), &args, Some(recordings.path()));
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        let body = json(&out);
+        assert_eq!(body["error"]["code"], "RECORDING.STEPS_INCONSISTENT");
+        assert_eq!(body["error"]["missing_ids"], json!([2]));
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("complete copy of the original recording directory"));
+    }
+    assert_eq!(
+        fs::read(temp.path().join("walkthrough.md")).unwrap(),
+        sentinel,
+        "a failed export must leave the old walkthrough untouched"
+    );
+    assert_eq!(fs::read_dir(recordings.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_deleted_last_row_is_reported_as_the_final_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rows = complete_recording();
+    rows.pop();
+    write_recording(temp.path(), &rows, 4);
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert_eq!(summary["integrity"]["missing_count"], 1);
+    assert_eq!(summary["integrity"]["missing_ids"], json!([3]));
+
+    let steps = run(
+        temp.path(),
+        &["browser", "record", "steps", "--out", "."],
+        None,
+    );
+    assert_eq!(steps.status.code(), Some(1));
+    assert_eq!(
+        json(&steps)["error"]["code"],
+        "RECORDING.STEPS_INCONSISTENT"
+    );
+}
+
+#[test]
+fn duplicate_ids_with_the_same_row_count_are_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = vec![
+        baseline(),
+        click(1, "Draft"),
+        click(1, "Draft"),
+        click(3, "Confirm"),
+    ];
+    write_recording(temp.path(), &rows, 4);
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["steps"], 4);
+    assert_eq!(summary["needs_review"], true);
+    assert_eq!(summary["integrity"]["actual"], 4);
+    assert_eq!(summary["integrity"]["missing_count"], 1);
+    assert_eq!(summary["integrity"]["missing_ids"], json!([2]));
+
+    let export = run(
+        temp.path(),
+        &["browser", "record", "export", "--out", "."],
+        None,
+    );
+    assert_eq!(export.status.code(), Some(1));
+    assert_eq!(
+        json(&export)["error"]["code"],
+        "RECORDING.STEPS_INCONSISTENT"
+    );
+}
+
+#[test]
+fn out_of_range_ids_are_rejected_and_the_gap_is_named() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = vec![
+        baseline(),
+        click(1, "Draft"),
+        click(2, "Review"),
+        click(5, "Confirm"),
+    ];
+    write_recording(temp.path(), &rows, 4);
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["steps"], 4);
+    assert_eq!(summary["needs_review"], true);
+    assert_eq!(summary["integrity"]["actual"], 4);
+    assert_eq!(summary["integrity"]["missing_count"], 1);
+    assert_eq!(summary["integrity"]["missing_ids"], json!([3]));
+    assert_eq!(summary["integrity"]["missing_ids_truncated"], false);
+
+    for args in [
+        vec!["browser", "record", "export", "--out", "."],
+        vec!["browser", "record", "steps", "--out", "."],
+        vec![
+            "browser",
+            "record",
+            "steps",
+            "--out",
+            ".",
+            "--save",
+            "out-of-range",
+        ],
+    ] {
+        let out = run(temp.path(), &args, Some(recordings.path()));
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        let body = json(&out);
+        assert_eq!(body["error"]["code"], "RECORDING.STEPS_INCONSISTENT");
+        assert_eq!(body["error"]["missing_count"], 1);
+        assert_eq!(body["error"]["missing_ids"], json!([3]));
+        assert_eq!(body["error"]["missing_ids_truncated"], false);
+    }
+    assert_eq!(
+        fs::read(temp.path().join("walkthrough.md")).unwrap(),
+        sentinel
+    );
+    assert_eq!(fs::read_dir(recordings.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_huge_manifest_count_against_a_small_file_finishes_and_reports_the_exact_shortfall() {
+    let temp = tempfile::tempdir().unwrap();
+    write_recording(temp.path(), &complete_recording(), u64::MAX);
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    assert_eq!(summary.status.code(), Some(0), "{summary:?}");
+    let summary = json(&summary);
+    assert_eq!(summary["steps"], json!(u64::MAX));
+    assert_eq!(summary["needs_review"], true);
+    assert_eq!(summary["integrity"]["expected"], json!(u64::MAX));
+    assert_eq!(summary["integrity"]["actual"], 4);
+    assert_eq!(summary["integrity"]["missing_count"], json!(u64::MAX - 4));
+    assert_eq!(
+        summary["integrity"]["missing_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(summary["integrity"]["missing_ids"][0], 4);
+    assert_eq!(summary["integrity"]["missing_ids_truncated"], true);
+
+    for args in [
+        vec!["browser", "record", "export", "--out", "."],
+        vec!["browser", "record", "steps", "--out", "."],
+        vec!["browser", "record", "steps", "--out", ".", "--save", "huge"],
+    ] {
+        let out = run(temp.path(), &args, Some(recordings.path()));
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        let body = json(&out);
+        assert_eq!(body["error"]["code"], "RECORDING.STEPS_INCONSISTENT");
+        assert_eq!(body["error"]["missing_count"], json!(u64::MAX - 4));
+        assert_eq!(body["error"]["missing_ids"].as_array().unwrap().len(), 64);
+        assert_eq!(body["error"]["missing_ids_truncated"], true);
+    }
+    assert_eq!(
+        fs::read(temp.path().join("walkthrough.md")).unwrap(),
+        sentinel
+    );
+    assert_eq!(fs::read_dir(recordings.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_large_gap_is_reported_with_a_bounded_id_list() {
+    let temp = tempfile::tempdir().unwrap();
+    write_recording(temp.path(), &[baseline()], 10_000);
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert_eq!(summary["integrity"]["expected"], 10_000);
+    assert_eq!(summary["integrity"]["actual"], 1);
+    assert_eq!(summary["integrity"]["missing_count"], 9_999);
+    assert_eq!(
+        summary["integrity"]["missing_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(summary["integrity"]["missing_ids"][0], 1);
+    assert_eq!(summary["integrity"]["missing_ids_truncated"], true);
+
+    let steps = run(
+        temp.path(),
+        &["browser", "record", "steps", "--out", "."],
+        None,
+    );
+    assert_eq!(steps.status.code(), Some(1));
+    let body = json(&steps);
+    assert_eq!(body["error"]["missing_count"], 9_999);
+    assert_eq!(body["error"]["missing_ids_truncated"], true);
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missing 9999 step ids"));
+}
