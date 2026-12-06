@@ -39,11 +39,20 @@ await mkdir(artifacts, {recursive: true});
 const temp = await mkdtemp(join(tmpdir(), 'aad-checkpoint-trial-'));
 const store = join(temp, 'store');
 await mkdir(store);
+// Each recorder wants a new directory whose parent already exists.
+await mkdir(join(temp, 'recordings'), {recursive: true});
+await mkdir(join(temp, 'leases'), {recursive: true});
 const cliEnv = {
   ...process.env,
   AAD_RECORDINGS_DIR: store,
   AAD_RUN_STORE: join(temp, 'runs.sqlite3'),
+  AAD_CONTROL_LEASE_DIR: join(temp, 'leases'),
 };
+// A private loopback fixture must not inherit an operator's request gate: it
+// would route the CDP requests to an endpoint this trial cannot rely on.
+for (const name of ['OMEM_URL', 'OMEM_TOKEN', 'AAD_REQUEST_GATE_URL', 'AAD_REQUEST_GATE_TOKEN']) {
+  delete cliEnv[name];
+}
 
 function command(executable, args, env = cliEnv) {
   return new Promise(resolve => {
@@ -335,6 +344,9 @@ try {
     '--window-size=1024,768', '--disable-background-networking', '--disable-component-update',
     '--disable-sync', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
   ], {headed: true});
+  // `aad apps`, `find`, `do` and `run` reach this fixture's page only through
+  // the loopback CDP port the control session reads from the environment.
+  cliEnv.AAD_CDP_PORT = String(browser.port);
   browserCdp = await connect((await (await fetch(`http://127.0.0.1:${browser.port}/json/version`)).json()).webSocketDebuggerUrl);
   currentTarget = browser.target.id;
   targetCdp = browser.cdp;
