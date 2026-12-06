@@ -18,6 +18,7 @@
 | --- | --- |
 | 分支 | `feat/x11-timed-typing` |
 | 验收代码提交 | `4b44f8c`（`test(linux): pair timed typing events with this build's plan`），其上的 `8766b91` 修好选择读取 |
+| 字段变更修复 | `96cd5d2`、`5f691e4`（`mutated` 事件按 `mutation_kind` 记录；选择区按 GTK 实际返回形状读取），`1d85375` 更新本页 |
 | 打字规划器 | `TYPING_PLANNER_VERSION = 2`（`crates/aad-platform/src/input_timing.rs`） |
 | helper 能力 | `timed-typing-v1`、`timed-typing-correction-v1` |
 | CLI | `aad 0.0.10` |
@@ -168,11 +169,29 @@ GTK 逐笔持按与计划的对照由上面的 ±20 ms 断言负责。
 | --- | --- |
 | default | 12 通过；与基线复跑对照 keys 中位 7.0→7.0 ms、unicode 6.0→6.0 ms |
 | fixed | 39 通过，含 `fixed-120-characters`、`fixed-34/35-characters-9500ms`、预算与取消恢复、延迟确认 |
-| timed | 27 通过，含配对自检、六个公开入口、seed 18 命中/关闭、seed 42 未命中、两档速度、纠错四例、持按失焦两例、持按取消、短预算、保存移位回放 |
+| timed | 28 通过，含配对自检、六个公开入口、seed 18 命中/关闭、seed 42 未命中、两档速度、纠错四例、持按失焦两例、持按取消、短预算、保存移位回放 |
 
 拟人组样本实测（seed 42，speed 1）：持按约 95–140 ms，相邻按下间隔约 151–289 ms；
 speed 2 时计划时长 3299→1653 ms、间隔中位 236→119 ms；seed 18 命中时错键为计划里的 `i`，
 退格后补回 `o`，最终全文等于 `AaLLoo!!, .? Zz`。
+
+### 字段变更修复后的重跑（2026-12-06 15:13 CST）
+
+`96cd5d2`/`5f691e4` 之前，夹具在 GTK key-release 回调里抛
+`TypeError: event() got multiple values for argument 'kind'`：字段已经改掉，但 `gtk-owner.ndjson`
+没有 `mutated`，三个纠错用例仍按文本前缀报 PASS。修复后在同一独占显示、独立 Xvfb/D-Bus/GTK 串行重跑
+`--group timed`，28 项通过、`checks.ndjson` 零 failure、`diagnostics.log` 零 Traceback。
+
+- `timed-correction-caret`：`mutated` 的 `mutation_kind=caret`，`caret=5`、无选区；错键 `i` 抬起后记录，之后无新按键。
+- `timed-correction-selection`：`mutation_kind=selection`，选区 `(0, 6)`。
+- `timed-correction-text`：`mutation_kind=text`，`caret=0`（GTK `set_text` 重置插入点），字段为 `AaLLoi!`。
+- 三例都在 `BackSpace` 前停发，目标保留错字、相邻框零新字符、键表复原；`timed-correction-sibling` 同窗切焦同样停发。
+- 运行环境：提交 `5f691e4`、`worktree_dirty=false`、`aad 41cebd6d…`、helper `e28509eb…`、`typing_plan fcfd673e…`、调用者 `DISPLAY=:10.0`。
+  原始事件与回执在 `T19/timed`（失败原件保留在 `T19/timed-fix1`）。
+
+同一轮首次尝试还遇到两处已知的负载敏感项：`timed-defaults` 第 14 笔 GTK 持按 278 ms（计划 125 ms），
+`timed-public-control` 第 5/15 笔 `text_stroke_unconfirmed`。两者在随后同构建重跑均通过，
+与前述 `timed-repeat` 的客户端确认窗口敏感同类。
 
 一次高负载（load average ≈7–10，同时有其它构建）下 `timed-repeat` 在第 11/15 笔报
 `DRIVER.UNKNOWN_EFFECT`/`helper_code=text_stroke_unconfirmed`：客户端在 250 ms 确认窗口内没有回应按键抬起，
