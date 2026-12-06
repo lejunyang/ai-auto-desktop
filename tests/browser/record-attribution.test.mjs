@@ -815,3 +815,93 @@ test('an async initiator chain is captured from a real page', async () => {
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
+test('every intent and request names the clock sample and version behind it', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const page=`<!doctype html><meta charset="UTF-8"><title>时钟证据</title>
+<button id="go" type="button">下单</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    fetch('/api/clock',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let done=false;
+  const server=(req,res)=>{
+    if(req.url==='/api/clock'){req.resume();req.on('end',()=>{done=true;res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'clock-evidence');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('clock request',()=>done);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const samples=await jsonl(join(out,'evidence','clocks.jsonl'));
+    assert.ok(samples.length>0,'the recorder must persist clock samples');
+    const refs=new Set(samples.map(s=>s.ref));
+    for(const sample of samples){
+      assert.ok(sample.ref,JSON.stringify(sample));
+      assert.equal(typeof sample.version,'number',JSON.stringify(sample));
+    }
+    // Every intent's arrival row names the calibration it was located on; the
+    // later phase/link rows only reference the same intent by id.
+    const intents=(await jsonl(join(out,'evidence','intent.jsonl'))).filter(r=>r.phase==='begin');
+    assert.ok(intents.length>0,'the click must persist an intent begin row');
+    for(const intent of intents){
+      assert.equal(typeof intent.clock_version,'number',JSON.stringify(intent));
+      assert.ok(intent.clock_status,JSON.stringify(intent));
+      assert.ok(intent.clock_source,JSON.stringify(intent));
+      if(intent.clock_sample_ref) assert.ok(refs.has(intent.clock_sample_ref),`intent sample ${intent.clock_sample_ref} must exist`);
+      if(intent.clock_status==='mapped'){
+        assert.ok(intent.clock_sample_ref,`mapped intent ${intent.id} must name its sample`);
+        assert.equal(typeof intent.mapped_lo_ms,'number',JSON.stringify(intent));
+        assert.equal(typeof intent.mapped_hi_ms,'number',JSON.stringify(intent));
+      }
+    }
+    // Every request start row keeps its own clock identity and version.
+    const starts=(await jsonl(join(out,'evidence','network-requests.jsonl'))).filter(r=>r.phase==='start');
+    assert.ok(starts.length>0,'the request must persist a start phase');
+    for(const start of starts){
+      assert.equal(typeof start.clock_version,'number',JSON.stringify(start));
+      assert.ok(start.clock_status,JSON.stringify(start));
+      assert.ok(start.clock_source,JSON.stringify(start));
+      if(start.clock_sample_ref) assert.ok(refs.has(start.clock_sample_ref),`request sample ${start.clock_sample_ref} must exist`);
+    }
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const request=network.find(r=>r.request?.url?.endsWith('/api/clock'));
+    assert.ok(request,'the POST must be recorded');
+    assert.equal(request.attribution?.state,'assigned',JSON.stringify(request.attribution));
+    const requestClock=request.attribution?.request_clock;
+    assert.equal(requestClock?.status,'mapped',JSON.stringify(requestClock));
+    assert.ok(requestClock?.sample_ref,JSON.stringify(requestClock));
+    assert.equal(typeof requestClock?.version,'number',JSON.stringify(requestClock));
+    assert.ok(requestClock?.interval,JSON.stringify(requestClock));
+    const candidate=request.attribution?.candidates?.[0];
+    assert.ok(candidate,'the assigned request keeps its candidate');
+    assert.equal(candidate.clock?.status,'mapped',JSON.stringify(candidate));
+    assert.ok(candidate.clock?.sample_ref,JSON.stringify(candidate));
+    assert.ok(candidate.clock?.interval,JSON.stringify(candidate));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
