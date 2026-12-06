@@ -2660,6 +2660,240 @@ pub fn read_manifest(out: &Path) -> Result<Value> {
 /// How many missing ids a diagnostic lists before summarizing the rest.
 pub const MISSING_ID_LIMIT: usize = 64;
 
+/// How a finished recording's request-attribution evidence compares with the
+/// capability its manifest declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityIntegrity {
+    /// Whether every required file parses and every referenced request, stack
+    /// and attribution entry resolves.
+    pub consistent: bool,
+    /// Whether the recorder reported complete evidence coverage.
+    pub complete: bool,
+    /// Why the evidence is inconsistent, empty when it is.
+    pub problems: Vec<String>,
+}
+
+impl CapabilityIntegrity {
+    pub fn report(&self) -> Value {
+        json!({
+            "code": "RECORDING.EVIDENCE_INCONSISTENT",
+            "consistent": self.consistent,
+            "complete": self.complete,
+            "problems": self.problems,
+        })
+    }
+
+    pub fn message(&self) -> String {
+        let mut reason = String::from(
+            "RECORDING.EVIDENCE_INCONSISTENT: request attribution evidence does not match manifest.json",
+        );
+        if !self.problems.is_empty() {
+            reason.push_str("; ");
+            reason.push_str(&self.problems.join("; "));
+        }
+        reason.push_str("; obtain a complete copy of the original recording directory");
+        reason
+    }
+}
+
+/// The error an offline entry fails with before consuming a new recording whose
+/// request-attribution evidence is missing or dangling.
+#[derive(Debug)]
+pub struct EvidenceInconsistent(pub CapabilityIntegrity);
+
+impl std::fmt::Display for EvidenceInconsistent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message())
+    }
+}
+
+impl std::error::Error for EvidenceInconsistent {}
+
+/// Read one JSONL evidence file, rejecting a missing file or a corrupt line.
+fn read_evidence(out: &Path, name: &str) -> std::result::Result<Vec<Value>, String> {
+    let text = std::fs::read_to_string(out.join(name))
+        .map_err(|_| format!("{name} is missing or unreadable"))?;
+    let mut rows = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row = serde_json::from_str::<Value>(line)
+            .map_err(|_| format!("{name} line {} is not valid JSON", index + 1))?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Read an optional evidence file: a missing file is not a problem, but a
+/// corrupt line is.
+fn read_optional_evidence(out: &Path, name: &str, problems: &mut Vec<String>) -> Vec<Value> {
+    if !out.join(name).exists() {
+        return Vec::new();
+    }
+    match read_evidence(out, name) {
+        Ok(rows) => rows,
+        Err(problem) => {
+            problems.push(problem);
+            Vec::new()
+        }
+    }
+}
+
+fn read_required_evidence(out: &Path, name: &str, problems: &mut Vec<String>) -> Vec<Value> {
+    match read_evidence(out, name) {
+        Ok(rows) => rows,
+        Err(problem) => {
+            problems.push(problem);
+            Vec::new()
+        }
+    }
+}
+
+/// Check the evidence a new recording's `request_attribution` capability
+/// promises. Returns `None` for a legacy directory without that capability, so
+/// its old read path keeps working; callers fail on `consistent == false` before
+/// replacing a derived product.
+pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
+    if !out.join("manifest.json").exists() {
+        return Ok(None);
+    }
+    let manifest = read_manifest(out)?;
+    if manifest["kind"] != "BrowserRecording" || manifest["version"] != 1 {
+        return Ok(None);
+    }
+    if !matches!(manifest["status"].as_str(), Some("complete" | "incomplete")) {
+        return Ok(None);
+    }
+    let capability = &manifest["request_attribution"];
+    let Some(schema) = capability["schema"].as_u64() else {
+        // A directory recorded before the capability existed: keep its legacy
+        // read path rather than demanding files it never wrote.
+        return Ok(None);
+    };
+    let mut problems = Vec::new();
+    if schema != 1 {
+        problems.push(format!("unsupported request_attribution schema {schema}"));
+    }
+    let counts = &capability["counts"];
+    let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+    let intents = count("intents");
+    let stacks = count("stacks");
+    let messages = count("messages");
+    let requests = count("requests");
+    let complete = capability["evidence_complete"].as_bool().unwrap_or(false);
+
+    if intents > 0 {
+        read_required_evidence(out, "evidence/intent.jsonl", &mut problems);
+    } else {
+        read_optional_evidence(out, "evidence/intent.jsonl", &mut problems);
+    }
+    if messages > 0 {
+        read_required_evidence(out, "evidence/messages.jsonl", &mut problems);
+    } else {
+        read_optional_evidence(out, "evidence/messages.jsonl", &mut problems);
+    }
+    // The clock journal is optional; it only needs to parse when present.
+    read_optional_evidence(out, "evidence/clocks.jsonl", &mut problems);
+
+    if requests > 0 {
+        let phases = read_required_evidence(out, "evidence/network-requests.jsonl", &mut problems);
+        let groups = read_required_evidence(out, "evidence/network.jsonl", &mut problems);
+        let attributions = read_required_evidence(out, "evidence/attribution.jsonl", &mut problems);
+        let stack_rows = if stacks > 0 {
+            read_required_evidence(out, "evidence/initiator.jsonl", &mut problems)
+        } else {
+            read_optional_evidence(out, "evidence/initiator.jsonl", &mut problems)
+        };
+        let phase_refs: HashSet<String> = phases
+            .iter()
+            .filter_map(|row| row["ref"].as_str().map(str::to_string))
+            .collect();
+        if phase_refs.len() as u64 != requests {
+            problems.push(format!(
+                "evidence/network-requests.jsonl names {} requests but manifest records {}",
+                phase_refs.len(),
+                requests
+            ));
+        }
+        let stack_refs: HashSet<String> = stack_rows
+            .iter()
+            .filter_map(|row| row["ref"].as_str().map(str::to_string))
+            .collect();
+        let mut members = HashSet::new();
+        let mut member_total = 0u64;
+        for group in &groups {
+            member_total += group["member_count"]
+                .as_u64()
+                .or_else(|| group["count"].as_u64())
+                .unwrap_or(1);
+            if let Some(list) = group["members"].as_array() {
+                for member in list {
+                    if let Some(id) = member.as_str() {
+                        members.insert(id.to_string());
+                    }
+                }
+            } else if let Some(id) = group["id"].as_str() {
+                members.insert(id.to_string());
+            }
+            if let Some(reference) = group["stack_ref"].as_str() {
+                if !stack_refs.contains(reference) {
+                    problems.push(format!(
+                        "evidence/network.jsonl references stack {reference} that evidence/initiator.jsonl does not record"
+                    ));
+                }
+            }
+        }
+        if member_total != requests {
+            problems.push(format!(
+                "evidence/network.jsonl folds {} requests but manifest records {}",
+                member_total, requests
+            ));
+        }
+        for member in &members {
+            if !phase_refs.contains(member) {
+                problems.push(format!(
+                    "evidence/network.jsonl references request {member} that evidence/network-requests.jsonl does not record"
+                ));
+            }
+        }
+        let mut attributed = HashSet::new();
+        for row in &attributions {
+            match row["request_ref"].as_str() {
+                Some(reference) => {
+                    attributed.insert(reference.to_string());
+                }
+                None => problems
+                    .push("evidence/attribution.jsonl has an entry without request_ref".into()),
+            }
+        }
+        if attributed.len() as u64 != requests {
+            problems.push(format!(
+                "evidence/attribution.jsonl decides {} requests but manifest records {}",
+                attributed.len(),
+                requests
+            ));
+        }
+        for reference in &attributed {
+            if !phase_refs.contains(reference) {
+                problems.push(format!(
+                    "evidence/attribution.jsonl references request {reference} that evidence/network-requests.jsonl does not record"
+                ));
+            }
+        }
+        for member in &members {
+            if !attributed.contains(member) {
+                problems.push(format!("request {member} has no attribution decision"));
+            }
+        }
+    }
+    Ok(Some(CapabilityIntegrity {
+        consistent: problems.is_empty(),
+        complete,
+        problems,
+    }))
+}
+
 /// Upper bound on distinct call sites tracked for background detection.
 const STACK_TEMPLATE_LIMIT: usize = 1024;
 /// How many early start times are kept per call site; background detection only
@@ -2807,6 +3041,15 @@ pub fn export(out: &Path) -> Result<()> {
 /// separate from [`export`] lets an offline entry validate the same stream
 /// before anything is written, while the recorder still renders during finish.
 pub fn export_text(out: &Path, contents: &str) -> Result<()> {
+    // A finished new recording must prove its request-attribution evidence
+    // before the walkthrough is replaced. During finish the on-disk manifest
+    // still says `recording`, so this check is skipped there and the recorder
+    // renders its own just-written evidence.
+    if let Some(capability) = capability_integrity(out)? {
+        if !capability.consistent {
+            return Err(Box::new(EvidenceInconsistent(capability)));
+        }
+    }
     let steps: Vec<Step> = contents
         .lines()
         .map(serde_json::from_str)
