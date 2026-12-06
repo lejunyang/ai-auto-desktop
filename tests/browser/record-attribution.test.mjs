@@ -96,6 +96,68 @@ test('an iframe request is not stolen by an earlier main-document click', async 
   }
 });
 
+test('the first fire of a background timer is not attributed to a click', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const page=`<!doctype html><meta charset="UTF-8"><title>定时器归属</title>
+<button id="go" type="button">无关按钮</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    fetch('/api/click',{method:'POST'}).then(r=>r.text()).then(()=>{document.getElementById('status').textContent='clicked';});
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url.startsWith('/api/')){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'text/plain'});res.end('ok');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'timer-window');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    // Schedule a background timer just before the click so its first fire lands
+    // inside the click's short window, with no request before the action.
+    await f.cdp.eval(`setTimeout(()=>{fetch('/api/timer').then(r=>r.text());},150)`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('timer request',()=>requests.some(r=>r.url==='/api/timer'));
+    await until('click request',()=>requests.some(r=>r.url==='/api/click'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const timer=network.find(r=>r.request?.url?.endsWith('/api/timer'));
+    assert.ok(timer,'the timer request must be recorded');
+    assert.equal(timer.attribution?.state,'unassigned',JSON.stringify(timer.attribution));
+    assert.equal(timer.attribution?.step_id,null,JSON.stringify(timer.attribution));
+    assert.ok(timer.attribution?.reasons?.includes('timer_initiator'),JSON.stringify(timer.attribution));
+    const click=network.find(r=>r.request?.url?.endsWith('/api/click'));
+    assert.ok(click,'the click request must be recorded');
+    assert.equal(click.attribution?.state,'assigned',JSON.stringify(click.attribution));
+    assert.ok(click.attribution?.step_id!=null,JSON.stringify(click.attribution));
+    assert.notEqual(timer.attribution?.step_id,click.attribution?.step_id);
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('a submit click ties polling to the order POST, not the earlier log POST', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});

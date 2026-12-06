@@ -32,6 +32,10 @@ pub struct Facts<'a> {
     pub gesture: bool,
     /// The same stack fingerprint already repeated in this recording.
     pub background: bool,
+    /// The request was raised from a timer callback (`setTimeout` and friends).
+    /// The callback's scheduling site does not name which action started the
+    /// timer, so a timer is not, by itself, evidence of an action instance.
+    pub timer: bool,
     /// A cross-frame message receipt arrived just before this request.
     pub message: bool,
     pub evidence: Vec<String>,
@@ -145,6 +149,19 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             None,
             "none",
             vec!["background_or_timer".to_string()],
+        );
+    }
+    // A timer callback's scheduling site does not identify which action started
+    // it. Existence of a script stack is therefore not enough: the same timer
+    // could have been scheduled before the action or by unrelated code. Keep it
+    // unassigned here; a verified polling root may still link it to the request
+    // that started the polling.
+    if facts.timer {
+        return build(
+            "unassigned",
+            None,
+            "low",
+            vec!["timer_initiator".to_string()],
         );
     }
     // The recorder traced the top script frame to a different document than
@@ -301,6 +318,7 @@ mod tests {
             stack_frame: None,
             gesture: true,
             background: false,
+            timer: false,
             message: false,
             evidence: vec!["stack-1".into()],
         }
@@ -462,6 +480,33 @@ mod tests {
         assert_eq!(a["state"], "unassigned");
         assert_eq!(a["step_id"], Value::Null);
         assert_eq!(a["reasons"][0], "background_or_timer");
+    }
+
+    #[test]
+    fn a_timer_callback_inside_the_window_stays_unassigned() {
+        // The first fire of a timer scheduled before the click has no
+        // pre-action sample, so it is not classified as background. The timer
+        // initiator still cannot tie it to this action instance.
+        let mut f = facts("frame-a", 1_000.0, 1_010.0);
+        f.async_chain = true;
+        f.timer = true;
+        let c = [candidate("intent-1", "frame-a", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["step_id"], Value::Null);
+        assert_eq!(a["reasons"][0], "timer_initiator");
+    }
+
+    #[test]
+    fn a_timer_from_a_cross_frame_action_stays_unassigned() {
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.timer = true;
+        f.stack_frame = Some("iframe".into());
+        let c = [candidate("intent-iframe", "iframe", 960.0, 990.0, Some(3))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["step_id"], Value::Null);
+        assert_eq!(a["reasons"][0], "timer_initiator");
     }
 
     #[test]

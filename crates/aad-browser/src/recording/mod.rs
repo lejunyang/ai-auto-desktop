@@ -200,6 +200,16 @@ fn parent_trace(response: &Value) -> Option<&Value> {
     response.get("stackTrace").filter(|trace| trace.is_object())
 }
 
+/// A timer-like async parent name. The callback's scheduling site does not name
+/// the action that started the timer, so these requests are kept separate from
+/// the synchronous handler path.
+fn is_timer_description(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("setTimeout" | "setInterval" | "requestAnimationFrame" | "requestIdleCallback")
+    )
+}
+
 /// A stable identity for a call site, used to spot a repeating background
 /// stack without inspecting URLs or response content.
 fn stack_fingerprint(initiator: &Value) -> String {
@@ -226,7 +236,7 @@ const REQUEST_INPUT_LIMIT: usize = 8192;
 /// The record fields a later attribution revision reads. Keeping only these
 /// avoids retaining response bodies twice while still letting each request be
 /// re-decided from its own time, stack and intent links.
-const REQUEST_INPUT_KEYS: [&str; 15] = [
+const REQUEST_INPUT_KEYS: [&str; 16] = [
     "page_id",
     "session",
     "frame_id",
@@ -242,6 +252,7 @@ const REQUEST_INPUT_KEYS: [&str; 15] = [
     "stack_status",
     "stack_async",
     "stack_frame",
+    "stack_source",
 ];
 
 fn attribution_input(record: &Value) -> Value {
@@ -983,6 +994,7 @@ impl Recorder {
                 "session":session,"debugger_ready":ready,
                 "initiator":initiator,"has_user_gesture":has_user_gesture,
                 "fingerprint":fingerprint,"async":false,"frame":stack_frame,
+                "source":"unknown",
                 "segments":0,"frames":0,"resolved_parents":[],"unresolved_parent_ids":[],
                 "status":status
             })
@@ -1002,6 +1014,7 @@ impl Recorder {
         let mut resolved = Vec::new();
         let mut unresolved = Vec::new();
         let mut parented = false;
+        let mut timer = false;
         let mut queries = 0usize;
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
@@ -1017,6 +1030,9 @@ impl Recorder {
             }
             if let Some(parent) = current.get("parent").filter(|v| !v.is_null()) {
                 parented = true;
+                if is_timer_description(&parent["description"]) {
+                    timer = true;
+                }
                 current = parent.clone();
                 continue;
             }
@@ -1061,6 +1077,9 @@ impl Recorder {
                     };
                     resolved.push(parent_id);
                     parented = true;
+                    if is_timer_description(&trace["description"]) {
+                        timer = true;
+                    }
                     current = trace.clone();
                 }
                 Err(_) => {
@@ -1070,11 +1089,19 @@ impl Recorder {
                 }
             }
         }
+        let source = if timer {
+            "timer"
+        } else if parented {
+            "async"
+        } else {
+            "sync"
+        };
         Some(json!({
             "ref":format!("stack-{}",self.network_sequence),
             "session":session,"debugger_ready":ready,
             "initiator":initiator,"has_user_gesture":has_user_gesture,
             "fingerprint":fingerprint,"async":parented,"frame":stack_frame,
+            "source":source,
             "segments":segments,"frames":frames,
             "resolved_parents":resolved,"unresolved_parent_ids":unresolved,
             "status":status
@@ -1715,6 +1742,7 @@ impl Recorder {
                     record["stack_status"] = stack["status"].clone();
                     record["stack_async"] = stack["async"].clone();
                     record["stack_frame"] = stack["frame"].clone();
+                    record["stack_source"] = stack["source"].clone();
                     let fingerprint = stack["fingerprint"].as_str().unwrap_or("").to_string();
                     record["stack_fingerprint"] = json!(fingerprint);
                     if !fingerprint.is_empty() {
@@ -2032,6 +2060,7 @@ impl Recorder {
             stack_frame: record["stack_frame"].as_str().map(str::to_string),
             gesture: record["has_user_gesture"] == true,
             background,
+            timer: record["stack_source"] == "timer",
             message: self.nearby_message(&page, &frame, lo_ms, hi_ms),
             evidence,
         };
@@ -2064,7 +2093,6 @@ impl Recorder {
         self.groups = network::Groups::new();
 
         let mut records: Vec<Value> = Vec::new();
-        let mut journal: Vec<Value> = Vec::new();
         for group in groups {
             let members: Vec<String> = group["members"]
                 .as_array()
@@ -2107,7 +2135,6 @@ impl Recorder {
                         }
                     }
                 }
-                journal.push(record["attribution"].clone());
                 records.push(record);
             }
         }
@@ -2122,6 +2149,15 @@ impl Recorder {
                     .unwrap_or(0),
             )
         });
+        // A timer callback is not assigned on its own stack. Once every request
+        // has its own decision, a timer request that a verified polling root
+        // explains inherits that root's step; this keeps the polling of an
+        // action together without borrowing the root's evidence.
+        network::link_polling_roots(&mut records);
+        let journal: Vec<Value> = records
+            .iter()
+            .map(|record| record["attribution"].clone())
+            .collect();
         let mut rebuilt = network::Groups::new();
         for record in records {
             rebuilt.add(record);
