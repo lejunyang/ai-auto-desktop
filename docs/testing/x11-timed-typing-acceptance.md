@@ -37,7 +37,8 @@
 
 ```powershell
 bash plugins/linux_atspi/build_x11_xtest_helper.sh
-osdk exec -- cargo build --locked -p aad-cli -p aad-platform --example typing_plan
+osdk exec -- cargo build --locked -p aad-cli --bin aad
+osdk exec -- cargo build --locked -p aad-platform --example typing_plan
 ```
 
 `--example typing_plan` 只用于验收：它打印本版本 `plan_typing` 产出的计划，Python 脚本拿它配对真实事件，
@@ -132,7 +133,7 @@ osdk 垫片，缺 GTK `gi`）。三组串行跑，先默认与固定间隔对照
 
 | 用例 | 验收点 |
 | --- | --- |
-| `timed-pairing-self-test` | 配对检查对固定节奏、持按/间隔偏离、缺 trigger、缺抬起、抬起后才 trigger 都判失败；并离线验证 `mutated` 事件按 `mutation_kind` 记录、原来的 `event("mutated", kind=...)` 参数冲突仍然失败 |
+| `timed-pairing-self-test` | 配对检查对固定节奏、停在最长计划间隔的固定节奏（带一次抖动）、持按/间隔偏离、缺 trigger、抬起后才 trigger、物理释放后才 trigger、释放后才取消都判失败；并离线验证 `mutated` 事件按 `mutation_kind` 记录、原来的 `event("mutated", kind=...)` 参数冲突仍然失败。可用 `/usr/bin/python3 tests/linux/verify_x11_type_interval.py self-test` 离线运行 |
 | `timed-surfaces` | CLI `--help` 与 MCP `control_act` schema 同时暴露固定与拟人两种形状 |
 | `timed-public-{cli,control,mcp,steps,saved,recipe}` | 六个公开入口一致：seed 42 未命中时 15 笔、`typo_correction.reason=not_planned`、最终全文正确 |
 | `timed-typo-hit` | seed 18 命中：出现计划里的错键、一次 `BackSpace`、补回正字，最终全文等于请求 |
@@ -142,13 +143,16 @@ osdk 垫片，缺 GTK `gi`）。三组串行跑，先默认与固定间隔对照
 | `timed-speed` / `timed-repeat` | speed 1 与 2 的计划时长、持按、间隔方向正确；同 seed 计划逐字段一致 |
 | `timed-correction-{caret,selection,text}` | 错字后移动插入点/产生选区/改正文：字段确实变更并写入一条 `mutated` 事件（`mutation_kind` 指名是哪一项、发生在错键抬起之后且其后不再派发按键），退格前停发，字段保留错字，回执 `CORRECTION_PROOF_FAILED` |
 | `timed-correction-sibling` | 错字后同窗切到相邻框：退格前停发，`UNKNOWN_EFFECT`+`focused_element_changed`，相邻框零新字符 |
-| `timed-focus-hold-{sink,sibling}` | 持按期间跨窗/同窗失焦：立即释放，已派发笔保留，键表恢复，trigger 在按下与抬起之间 |
-| `timed-cancel-hold` | 持按中取消：`DRIVER.CANCELLED`，释放已确认，字段为已派发前缀 |
+| `timed-focus-hold-{sink,sibling}` | 持按期间跨窗/同窗失焦：`focus_trigger` 记录时 `XQueryKeymap` 证明该键仍按住，立即释放，已派发笔保留，键表恢复，trigger 在按下与抬起之间 |
+| `timed-cancel-hold` | 持按中取消：发送取消前 `XQueryKeymap` 证明该键仍按住，`DRIVER.CANCELLED`，释放已确认，字段为已派发前缀 |
 | `timed-budget` | 700 ms 短预算：首笔前 `DRIVER.TIMEOUT`，`dispatch_started=false`，零按键 |
 | `timed-saved-moved` | 保存后移动窗口，回放重新观察定位并成功 |
 
 每笔断言（GTK 原始事件）：非 Shift 键 down→up 成对；GTK 实测持按落在本版本计划持按 ±20 ms；
-相邻按下不早于计划间隔（确认开销只会顺延）；间隔不是固定节奏。
+相邻按下不早于计划间隔（确认开销只会顺延），且实际间隔与计划间隔的 Pearson 相关 ≥ 0.7。
+只查下限或最大-最小差会被“停在最长计划间隔、带一次抖动”的固定节奏绕过，所以改查两列是否同步变化。
+持按失焦的 `focus_trigger` 还带 `key_held`（切焦瞬间 `XQueryKeymap` 的查询结果），必须为 `true`；
+只看 GTK 回调顺序无法排除主循环延迟到物理抬起之后才处理按下事件。
 回执断言（helper 汇总值）：`measured_hold_ms`/`measured_gap_ms` 与 GTK 事件一致（±25 ms），
 `measured_hold_ms.min >= 40`；两类证据分别来自 GTK 事件和 helper 回包，不能互相替代。
 任一用例通过后若 `diagnostics.log` 出现 `Traceback`，该用例判失败，夹具自身异常不算 PASS。
@@ -197,6 +201,19 @@ speed 2 时计划时长 3299→1653 ms、间隔中位 236→119 ms；seed 18 命
 `DRIVER.UNKNOWN_EFFECT`/`helper_code=text_stroke_unconfirmed`：客户端在 250 ms 确认窗口内没有回应按键抬起，
 helper 按设计停发并已释放（`delivered=11`、`held_released=true`）。同一构建、同一命令重跑全通过；
 这是客户端确认窗口在负载下的敏感，不是数据损坏或错投。
+
+### [待验证] 固定节奏与持按失焦的加强断言（2026-12-06）
+
+独立评审指出两处验收仍可被绕过，已离线修好，尚未在独立 Xvfb 上重跑：
+
+- 间隔检查原为“不低于计划 + 最大最小差 ≥ 5 ms”。固定节奏停在最长计划间隔、再带一次抖动即可通过。
+  现改为实际间隔与计划间隔的 Pearson 相关 ≥ 0.7，并把该场景加进离线负例。
+  用上一轮 `timed` 的原始 `checks.ndjson` 复算，13 个样本的相关均约 0.9997，阈值不会误伤。
+- 持按失焦原只比较 GTK 回调顺序；主循环若延迟处理，`down→changed→up` 的顺序仍成立，但切焦已发生在物理抬起之后。
+  现在夹具在切焦时查询 `XQueryKeymap` 并把 `key_held` 写进 `focus_trigger`；持按取消在发送取消前也要求键仍在按下集合里。
+
+需要重跑的样本：`timed-focus-hold-sink`、`timed-focus-hold-sibling`、`timed-cancel-hold`，以及任一 `timed-*` 节奏样本用于确认新相关断言。
+其余六入口、seed、退格、预算与固定间隔证据可复用。重跑需重新取得 `/tmp/aad-study-gui.lock` 的明确交接，串行进行。
 
 ## 暂缓裁决项
 
