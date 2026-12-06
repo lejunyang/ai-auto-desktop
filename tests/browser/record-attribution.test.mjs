@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
-import {chmod,mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
+import {chmod,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -1991,10 +1991,16 @@ test('a page-load timer sharing a product key with a button stays a root candida
     await f.cdp.call('Page.reload',{});
     await until('reloaded',()=>f.cdp.eval("document.readyState==='complete'"));
     await until('fresh cdp clock',async()=>await cdpRows()>cdpBefore,20000);
+    // Drive the button through the normal aad entry: browser-script observes
+    // the page, revalidates the named button and clicks it with trusted
+    // pointer input. A normalized element fraction selects the click point, so
+    // the observer records a trusted press intent; the timer is armed only
+    // after that click returns, so its first fire cannot precede the POST.
+    const clickScript=join(root,'click-save.js');
+    await writeFile(clickScript,"page.act({role:'button', name:'保存'}, {type:'click', fraction:{fx:0.5,fy:0.5}});\nreturn {clicked:true};\n");
+    const clicked=await ok(['browser-script',clickScript,'--url',f.url,'--browser-port',String(f.port),'--allow-input'],env,120000);
+    assert.deepEqual(clicked.result,{clicked:true},JSON.stringify(clicked));
     await f.cdp.eval('window.__armed=true');
-    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
-    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
-    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
     await until('four ticks',()=>requests.filter(r=>r.url.includes('/api/tick')).length>=4,20000);
     await until('save request',()=>requests.some(r=>r.url==='/api/save'),20000);
     const pageLog=await f.cdp.eval('({registered:window.__registeredAt,click:window.__clickAt,log:window.__log})');
