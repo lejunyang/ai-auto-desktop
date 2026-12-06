@@ -28,6 +28,128 @@ async function until(description,fn,ms=20000) {
   throw new Error('Timed out: '+description);
 }
 const jsonl=async path=>(await readFile(path,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+const evidence=async(out,name)=>jsonl(join(out,'evidence',name)).catch(()=>[]);
+// The highest-revision decision for a request, cross-checked against the
+// network projection walkthrough and export read.
+async function finalDecision(out,ref){
+  const rows=(await evidence(out,'attribution.jsonl')).filter(r=>r.request_ref===ref);
+  assert.ok(rows.length>0,`no attribution rows for ${ref}`);
+  rows.sort((a,b)=>(a.revision??0)-(b.revision??0));
+  const chosen=rows[rows.length-1];
+  assert.equal(chosen.final,true,`the highest revision for ${ref} is not final: ${JSON.stringify(chosen)}`);
+  const group=(await evidence(out,'network.jsonl')).find(g=>g.id===ref);
+  assert.ok(group,`no network projection for ${ref}`);
+  assert.deepEqual(group.attribution,chosen,`the network projection for ${ref} differs from its highest final revision`);
+  return chosen;
+}
+async function startRow(out,ref){
+  const row=(await evidence(out,'network-requests.jsonl')).find(r=>r.phase==='start'&&r.ref===ref);
+  assert.ok(row,`no start row for ${ref}`);
+  return row;
+}
+async function clockSample(out,ref){
+  const row=(await evidence(out,'clocks.jsonl')).find(r=>r.ref===ref);
+  assert.ok(row,`clock sample ${ref} is not persisted`);
+  return row;
+}
+// Compare a request's clock evidence field by field with its own start row and
+// the persisted sample it cites.
+async function assertRequestClock(out,clock,start){
+  assert.equal(clock.status,start.clock_status,JSON.stringify(clock));
+  assert.equal(clock.source,start.clock_source,JSON.stringify(clock));
+  assert.equal(clock.source_identity,start.clock_source_identity,JSON.stringify(clock));
+  assert.equal(clock.version,start.clock_version,JSON.stringify(clock));
+  assert.equal(clock.source_ms,start.clock_source_ms,JSON.stringify(clock));
+  assert.equal(clock.sample_ref,start.clock_sample_ref,JSON.stringify(clock));
+  const interval=start.mapped_lo_ms!=null&&start.mapped_hi_ms!=null?{lo_ms:start.mapped_lo_ms,hi_ms:start.mapped_hi_ms}:null;
+  assert.deepEqual(clock.interval,interval,JSON.stringify(clock));
+  if(start.source_timestamp!=null){
+    assert.ok(Math.abs(clock.source_ms-start.source_timestamp*1000)<1,`original request time ${clock.source_ms} does not match CDP ${start.source_timestamp}`);
+  }
+  if(clock.sample_ref){
+    // The version counter is shared by both clock sources, so the cited sample
+    // is whichever read established that map version; require it to exist and
+    // carry the same ref and version.
+    const sample=await clockSample(out,clock.sample_ref);
+    assert.equal(sample.ref,clock.sample_ref,`sample ref ${clock.sample_ref}`);
+    assert.equal(sample.version,clock.version,`sample ${clock.sample_ref} version`);
+  }
+}
+// Compare an intent candidate's clock evidence with the intent row that
+// produced it, resolving the cited sample.
+async function assertIntentClock(out,clock,intent){
+  assert.equal(clock.status,intent.clock_status,JSON.stringify(clock));
+  assert.equal(clock.source,intent.clock_source,JSON.stringify(clock));
+  assert.equal(clock.source_identity,intent.clock_source_identity,JSON.stringify(clock));
+  assert.equal(clock.version,intent.clock_version,JSON.stringify(clock));
+  assert.equal(clock.source_ms,intent.clock_source_ms,JSON.stringify(clock));
+  assert.equal(clock.sample_ref,intent.clock_sample_ref,JSON.stringify(clock));
+  const interval=intent.mapped_lo_ms!=null&&intent.mapped_hi_ms!=null?{lo_ms:intent.mapped_lo_ms,hi_ms:intent.mapped_hi_ms}:null;
+  assert.deepEqual(clock.interval,interval,JSON.stringify(clock));
+  if(clock.sample_ref) await clockSample(out,clock.sample_ref);
+}
+// Record the same click→POST flow with a healthy clock. Each clock failure case
+// runs this normal control so the failure is the injected fault, not the setup.
+async function recordClockContrast(root,env,label){
+  const route=`/api/contrast-${label}`;
+  const page=`<!doctype html><meta charset="UTF-8"><title>对照${label}</title>
+<button id="go" type="button">下单</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    fetch('${route}',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let served=false;
+  const server=(req,res)=>{
+    if(req.url===route){req.resume();req.on('end',()=>{served=true;res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const clean={...env};
+  delete clean.AAD_TEST_CLOCK_STALE;
+  delete clean.AAD_TEST_CLOCK_CONFLICT;
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  const out=join(env.AAD_RECORDINGS_DIR,`clock-contrast-${label}`);
+  let recorder;
+  try {
+    clean.AAD_CDP_PORT=String(f.port);
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],clean);
+    await until('contrast recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    await until('contrast page clock',async()=>(await evidence(out,'clocks.jsonl')).some(r=>r.source==='performance'),20000);
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('contrast request served',()=>served,10000);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],clean);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const group=(await evidence(out,'network.jsonl')).find(g=>g.request?.url?.endsWith(route));
+    assert.ok(group,`the contrast POST ${route} must be recorded`);
+    const decision=await finalDecision(out,group.id);
+    assert.equal(decision.state,'assigned',JSON.stringify(decision));
+    assert.notEqual(decision.step_id,null,JSON.stringify(decision));
+    assert.equal(decision.confidence,'medium',JSON.stringify(decision));
+    const start=await startRow(out,group.id);
+    await assertRequestClock(out,decision.request_clock,start);
+    assert.equal(decision.request_clock.status,'mapped',JSON.stringify(decision.request_clock));
+    assert.ok(decision.request_clock.interval,JSON.stringify(decision.request_clock));
+    const intent=(await evidence(out,'intent.jsonl')).find(r=>r.phase==='begin'&&r.kind==='pointer');
+    assert.ok(intent,'the contrast click must persist a pointer intent');
+    assert.equal(intent.clock_status,'mapped',JSON.stringify(intent));
+    const candidate=decision.candidates?.find(c=>c.step_id===decision.step_id);
+    assert.ok(candidate,'the assigned request must cite the intent candidate');
+    await assertIntentClock(out,candidate.clock,intent);
+    return out;
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+  }
+}
 
 test('an iframe request is not stolen by an earlier main-document click', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
@@ -1001,6 +1123,8 @@ test('a request whose document has no clock sample stays unmapped with its own c
   const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
   await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
   for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Normal control: the same click→POST with a healthy clock must be assigned.
+  await recordClockContrast(root,env,'missing');
   const page=`<!doctype html><meta charset="UTF-8"><title>时钟缺失</title>
 <button id="go" type="button">下单</button><p id="status">idle</p>
 <script>
@@ -1046,12 +1170,16 @@ test('a request whose document has no clock sample stays unmapped with its own c
     const result=await recorder;recorder=undefined;
     assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
 
-    const network=await jsonl(join(out,'evidence','network.jsonl'));
-    const group=network.find(r=>r.request?.url?.endsWith('/api/unmapped'));
+    const group=(await evidence(out,'network.jsonl')).find(r=>r.request?.url?.endsWith('/api/unmapped'));
     assert.ok(group,'the POST must be recorded');
-    const starts=(await jsonl(join(out,'evidence','network-requests.jsonl'))).filter(r=>r.phase==='start');
-    const start=starts.find(r=>r.ref===group.id);
-    assert.ok(start,`no start row for ${group.id}`);
+    // Select the highest final revision and require it to match the network
+    // projection that walkthrough/export read.
+    const decision=await finalDecision(out,group.id);
+    assert.equal(decision.state,'unassigned',JSON.stringify(decision));
+    assert.equal(decision.confidence,'none',JSON.stringify(decision));
+    assert.equal(decision.step_id,null,JSON.stringify(decision));
+    assert.ok(decision.reasons.includes('clock_missing'),JSON.stringify(decision));
+    const start=await startRow(out,group.id);
     // The request start row keeps the source identity, status, version and
     // sample ref even though the interval could not be built.
     assert.equal(start.clock_status,'missing',JSON.stringify(start));
@@ -1059,18 +1187,19 @@ test('a request whose document has no clock sample stays unmapped with its own c
     assert.match(start.clock_source_identity,/^cdp:/,JSON.stringify(start));
     assert.equal(typeof start.clock_version,'number',JSON.stringify(start));
     assert.ok(start.clock_sample_ref,JSON.stringify(start));
-    // The failure decision is unassigned but keeps the same clock evidence.
-    const decision=group.attribution;
-    assert.equal(decision.state,'unassigned',JSON.stringify(decision));
-    assert.ok(decision.reasons.includes('clock_missing'),JSON.stringify(decision));
-    const clock=decision.request_clock;
-    assert.equal(clock.status,'missing',JSON.stringify(clock));
-    assert.equal(clock.source,'cdp',JSON.stringify(clock));
-    assert.match(clock.source_identity,/^cdp:/,JSON.stringify(clock));
-    assert.equal(typeof clock.source_ms,'number',JSON.stringify(clock));
-    assert.equal(typeof clock.version,'number',JSON.stringify(clock));
-    assert.ok(clock.sample_ref,JSON.stringify(clock));
-    assert.equal(clock.interval,null,JSON.stringify(clock));
+    // The failure decision carries the same evidence, field for field, and its
+    // sample ref resolves to a persisted sample.
+    await assertRequestClock(out,decision.request_clock,start);
+    assert.equal(decision.request_clock.status,'missing',JSON.stringify(decision.request_clock));
+    assert.equal(decision.request_clock.interval,null,JSON.stringify(decision.request_clock));
+    // The request's own clock is the unmapped one. The click intent stays a
+    // candidate with whatever mapping its page clock had, and the candidate's
+    // evidence still matches the intent row it came from.
+    const intent=(await evidence(out,'intent.jsonl')).find(r=>r.phase==='begin'&&r.kind==='pointer');
+    assert.ok(intent,'the click must persist a pointer intent begin row');
+    const candidate=decision.candidates?.find(c=>c.intent_ref===intent.ref);
+    assert.ok(candidate,'the click intent must remain a candidate');
+    await assertIntentClock(out,candidate.clock,intent);
   } finally {
     if(recorder) await recorder;
     await f.close();
@@ -1085,6 +1214,8 @@ test('a clock sample that cannot be written leaves the request unmapped and repo
   const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
   await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
   for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Normal control: the same click→POST with a writable clock must be assigned.
+  await recordClockContrast(root,env,'unwritable');
   const page=`<!doctype html><meta charset="UTF-8"><title>时钟写失败</title>
 <button id="go" type="button">下单</button><p id="status">idle</p>
 <script>
@@ -1134,18 +1265,35 @@ test('a clock sample that cannot be written leaves the request unmapped and repo
     const result=await recorder;recorder=undefined;
     assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
 
-    const gaps=await jsonl(join(out,'evidence','health.jsonl'));
+    const gaps=await evidence(out,'health.jsonl');
     assert.ok(gaps.some(row=>row.kind==='clock_sample_write_failed'),'the failed sample must be reported');
-    const network=await jsonl(join(out,'evidence','network.jsonl'));
-    const group=network.find(r=>r.request?.url?.endsWith('/api/unwritable'));
+    const group=(await evidence(out,'network.jsonl')).find(r=>r.request?.url?.endsWith('/api/unwritable'));
     assert.ok(group,'the POST must be recorded');
-    assert.equal(group.attribution.state,'unassigned',JSON.stringify(group.attribution));
-    assert.ok(group.attribution.reasons.includes('clock_missing'),JSON.stringify(group.attribution));
-    const clock=group.attribution.request_clock;
-    assert.equal(clock.status,'missing',JSON.stringify(clock));
-    assert.equal(typeof clock.source_ms,'number',JSON.stringify(clock));
-    assert.equal(typeof clock.version,'number',JSON.stringify(clock));
-    assert.equal(clock.interval,null,JSON.stringify(clock));
+    const decision=await finalDecision(out,group.id);
+    assert.equal(decision.state,'unassigned',JSON.stringify(decision));
+    assert.equal(decision.confidence,'none',JSON.stringify(decision));
+    assert.equal(decision.step_id,null,JSON.stringify(decision));
+    assert.ok(decision.reasons.includes('clock_missing'),JSON.stringify(decision));
+    const start=await startRow(out,group.id);
+    await assertRequestClock(out,decision.request_clock,start);
+    assert.equal(decision.request_clock.status,'missing',JSON.stringify(decision.request_clock));
+    assert.equal(decision.request_clock.interval,null,JSON.stringify(decision.request_clock));
+    // A sample that could not be written is never cited: every sample ref in
+    // the request, intent and decision resolves to a persisted row.
+    const persisted=new Set((await evidence(out,'clocks.jsonl')).map(r=>r.ref));
+    const intent=(await evidence(out,'intent.jsonl')).find(r=>r.phase==='begin'&&r.kind==='pointer');
+    assert.ok(intent,'the click must persist a pointer intent begin row');
+    for(const row of [start,intent,decision.request_clock]){
+      for(const ref of [row.clock_sample_ref,row.sample_ref]){
+        if(ref) assert.ok(persisted.has(ref),`${ref} was cited but never persisted`);
+      }
+    }
+    // The failed request is never assigned or medium confidence; the click
+    // intent stays a candidate with its own evidence.
+    assert.equal(decision.step_id,null,JSON.stringify(decision));
+    const candidate=decision.candidates?.find(c=>c.intent_ref===intent.ref);
+    assert.ok(candidate,'the click intent must remain a candidate');
+    await assertIntentClock(out,candidate.clock,intent);
   } finally {
     if(recorder) await recorder;
     await f.close();
@@ -1160,6 +1308,8 @@ test('a conflicting page clock keeps the request unassigned with the conflict re
   const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
   await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
   for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Normal control: the same click→POST with agreeing clocks must be assigned.
+  await recordClockContrast(root,env,'conflict');
   // Test-only hook: every page-clock refresh also persists a second sample
   // whose offset cannot intersect the real one, so a mapping must report a
   // conflict instead of silently choosing one read.
@@ -1210,7 +1360,7 @@ test('a conflicting page clock keeps the request unassigned with the conflict re
     const result=await recorder;recorder=undefined;
     assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
 
-    const intents=(await jsonl(join(out,'evidence','intent.jsonl'))).filter(r=>r.phase==='begin'&&r.kind==='pointer');
+    const intents=(await evidence(out,'intent.jsonl')).filter(r=>r.phase==='begin'&&r.kind==='pointer');
     assert.ok(intents.length>0,'the click must persist a pointer intent begin row');
     const intent=intents[0];
     assert.equal(intent.clock_status,'conflict',JSON.stringify(intent));
@@ -1221,23 +1371,24 @@ test('a conflicting page clock keeps the request unassigned with the conflict re
     assert.equal(typeof intent.clock_source_ms,'number',JSON.stringify(intent));
     assert.equal(intent.mapped_lo_ms,undefined,'a conflict must not carry a trusted interval');
 
-    const network=await jsonl(join(out,'evidence','network.jsonl'));
-    const group=network.find(r=>r.request?.url?.endsWith('/api/conflict'));
+    const group=(await evidence(out,'network.jsonl')).find(r=>r.request?.url?.endsWith('/api/conflict'));
     assert.ok(group,'the POST must be recorded');
-    const decision=group.attribution;
+    const decision=await finalDecision(out,group.id);
     assert.equal(decision.state,'unassigned',JSON.stringify(decision));
     assert.equal(decision.step_id,null,JSON.stringify(decision));
     assert.equal(decision.confidence,'low',JSON.stringify(decision));
     assert.ok(decision.reasons.includes('clock_conflict'),JSON.stringify(decision));
     // The request's own CDP clock stayed valid; only the action's page clock
     // conflicted, so the failure is on the candidate, not the request.
-    const clock=decision.request_clock;
-    assert.equal(clock.status,'mapped',JSON.stringify(clock));
-    assert.equal(clock.source,'cdp',JSON.stringify(clock));
-    const candidate=decision.candidates?.[0];
+    const start=await startRow(out,group.id);
+    await assertRequestClock(out,decision.request_clock,start);
+    assert.equal(decision.request_clock.status,'mapped',JSON.stringify(decision.request_clock));
+    assert.equal(decision.request_clock.source,'cdp',JSON.stringify(decision.request_clock));
+    const candidate=decision.candidates?.find(c=>c.intent_ref===intent.ref);
     assert.ok(candidate,'the conflicted intent must remain a candidate');
     assert.equal(candidate.clock.status,'conflict',JSON.stringify(candidate));
     assert.equal(candidate.clock.interval,null,JSON.stringify(candidate));
+    await assertIntentClock(out,candidate.clock,intent);
   } finally {
     if(recorder) await recorder;
     await f.close();
@@ -1252,6 +1403,8 @@ test('a page clock that went stale before the click keeps the request unassigned
   const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
   await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
   for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Normal control: the same click→POST with a fresh clock must be assigned.
+  await recordClockContrast(root,env,'stale');
   // Test-only hook: withhold page-clock refreshes so the initial sample ages
   // past the freshness window and a mapping must report `stale`.
   env.AAD_TEST_CLOCK_STALE='1';
@@ -1291,7 +1444,7 @@ test('a page clock that went stale before the click keeps the request unassigned
     const result=await recorder;recorder=undefined;
     assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
 
-    const intents=(await jsonl(join(out,'evidence','intent.jsonl'))).filter(r=>r.phase==='begin'&&r.kind==='pointer');
+    const intents=(await evidence(out,'intent.jsonl')).filter(r=>r.phase==='begin'&&r.kind==='pointer');
     assert.ok(intents.length>0,'the click must persist a pointer intent begin row');
     const intent=intents[0];
     assert.equal(intent.clock_status,'stale',JSON.stringify(intent));
@@ -1302,21 +1455,22 @@ test('a page clock that went stale before the click keeps the request unassigned
     assert.equal(typeof intent.clock_source_ms,'number',JSON.stringify(intent));
     assert.equal(intent.mapped_lo_ms,undefined,'a stale sample must not be extrapolated into an interval');
 
-    const network=await jsonl(join(out,'evidence','network.jsonl'));
-    const group=network.find(r=>r.request?.url?.endsWith('/api/stale'));
+    const group=(await evidence(out,'network.jsonl')).find(r=>r.request?.url?.endsWith('/api/stale'));
     assert.ok(group,'the POST must be recorded');
-    const decision=group.attribution;
+    const decision=await finalDecision(out,group.id);
     assert.equal(decision.state,'unassigned',JSON.stringify(decision));
     assert.equal(decision.step_id,null,JSON.stringify(decision));
     assert.equal(decision.confidence,'low',JSON.stringify(decision));
     assert.ok(decision.reasons.includes('clock_stale'),JSON.stringify(decision));
-    const clock=decision.request_clock;
-    assert.equal(clock.status,'mapped',JSON.stringify(clock));
-    assert.equal(clock.source,'cdp',JSON.stringify(clock));
-    const candidate=decision.candidates?.[0];
+    const start=await startRow(out,group.id);
+    await assertRequestClock(out,decision.request_clock,start);
+    assert.equal(decision.request_clock.status,'mapped',JSON.stringify(decision.request_clock));
+    assert.equal(decision.request_clock.source,'cdp',JSON.stringify(decision.request_clock));
+    const candidate=decision.candidates?.find(c=>c.intent_ref===intent.ref);
     assert.ok(candidate,'the stale intent must remain a candidate');
     assert.equal(candidate.clock.status,'stale',JSON.stringify(candidate));
     assert.equal(candidate.clock.interval,null,JSON.stringify(candidate));
+    await assertIntentClock(out,candidate.clock,intent);
   } finally {
     if(recorder) await recorder;
     await f.close();
