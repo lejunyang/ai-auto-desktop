@@ -747,10 +747,7 @@ fn a_projection_evidence_ref_that_does_not_exist_fails() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|problem| problem
-                .as_str()
-                .unwrap()
-                .contains("cites missing-stack")),
+            .any(|problem| problem.as_str().unwrap().contains("cites missing-stack")),
         "{summary}"
     );
 

@@ -2390,13 +2390,8 @@ impl Recorder {
                     _ => clock::ClockStatus::Missing,
                 };
                 let candidates = self.intent_candidates(&page);
-                record["attribution"] = unmapped_attribution(
-                    record,
-                    &request_ref,
-                    status,
-                    evidence,
-                    candidates,
-                );
+                record["attribution"] =
+                    unmapped_attribution(record, &request_ref, status, evidence, candidates);
                 record["association"] = json!("unassigned");
                 return;
             }
@@ -4852,7 +4847,10 @@ mod checkpoint_export_tests {
             assert_eq!(clock.version, 7);
             assert_eq!(clock.sample_ref.as_deref(), Some("clock-7"));
             assert_eq!(clock.source_ms, 1234.5);
-            assert!(clock.interval.is_none(), "{status} must not invent an interval");
+            assert!(
+                clock.interval.is_none(),
+                "{status} must not invent an interval"
+            );
         }
     }
 
@@ -4895,7 +4893,10 @@ mod checkpoint_export_tests {
         );
         assert_eq!(decision["reasons"][0], "clock_missing");
         assert_eq!(decision["request_clock"]["status"], "missing");
-        assert_eq!(decision["request_clock"]["source_identity"], "cdp:page:session");
+        assert_eq!(
+            decision["request_clock"]["source_identity"],
+            "cdp:page:session"
+        );
         assert_eq!(decision["request_clock"]["version"], 0);
         assert!(decision["request_clock"]["sample_ref"].is_null());
         assert!(decision["request_clock"]["interval"].is_null());
@@ -4918,7 +4919,10 @@ mod checkpoint_export_tests {
         assert_eq!(decision["state"], "unassigned");
         assert_eq!(decision["confidence"], "none");
         assert_eq!(decision["reasons"][0], "clock_conflict");
-        assert_eq!(decision["request_clock"]["source_identity"], "cdp:page:session");
+        assert_eq!(
+            decision["request_clock"]["source_identity"],
+            "cdp:page:session"
+        );
         assert_eq!(decision["request_clock"]["status"], "conflict");
         assert_eq!(decision["request_clock"]["version"], 9);
         assert_eq!(decision["request_clock"]["sample_ref"], "clock-9");
@@ -4971,7 +4975,10 @@ mod checkpoint_export_tests {
         assert_eq!(record["request_id"], "wire-2");
         assert_eq!(record["clock_source_identity"], "cdp:page:session");
         assert_eq!(record["clock_sample_ref"], "clock-3");
-        assert!(record["initiator"].is_null(), "a folded member must not keep the head's initiator");
+        assert!(
+            record["initiator"].is_null(),
+            "a folded member must not keep the head's initiator"
+        );
         assert_eq!(record["attribution"]["request_ref"], "req-2");
         assert_eq!(record["attribution"]["evidence_refs"], json!(["stack-2"]));
         assert_eq!(record["step_id"], Value::Null);
