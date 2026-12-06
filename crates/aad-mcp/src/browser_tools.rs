@@ -423,6 +423,7 @@ fn options(record: &Value, port: u16, page: String) -> Result<Options, Value> {
         body_limit: record["body_limit"].as_u64().unwrap_or(32_768) as usize,
         max_bytes: 100 * 1024 * 1024,
         follow_popups: true,
+        checkpoints: true,
     })
 }
 

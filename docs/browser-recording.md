@@ -72,6 +72,26 @@ aad browser record stop --out ./login-recording
 
 原终端按 Ctrl+C 同样会正常收尾、移除监听并生成步骤说明。`stop`/`mark` 返回的是请求已写入；以录制进程退出及 `manifest.json` 的最终状态为准。也可以使用 `--seconds 120` 定时结束。
 
+### 把两次操作之间的业务前提记成等待
+
+普通 `--note` 只是说明，不会进入回放。需要回放先等到某个元素出现再继续时，给 `mark` 加 `--wait-name`：
+
+```powershell
+# 先看到「校验完成」再打标，等 mark 返回成功后才做下一步操作。
+aad browser record mark --out ./login-recording `
+  --wait-name '校验完成' --wait-role status --within-ms 8000 `
+  --note '等到校验完成才继续'
+```
+
+- `--wait-name` 精确匹配元素名称，必填；非空白、不超过 1024 字节、不含 `${{`。
+- `--wait-role` 可选，用来在名称重复时缩小范围；非空白、不含 `${{`。
+- `--within-ms` 可选，回放预算，1–30000 毫秒，默认 5000。
+- 只在显式带 `--wait-name` 时形成可执行等待；`--wait-role`、`--within-ms` 只能跟着它用。
+- 打标时在录制页的主文档上重新观察，只有唯一命中且回放能按地址选回这一页时才保存为已绑定检查点；首版不搜索 iframe 和弹出页。
+- 绑定失败（名称打错、命中多个、观察被截断、页面不可用）时 `mark` 报 `RECORDING.CHECKPOINT_UNBOUND`，并把这个失败的声明按顺序记入录制。失败声明会挡住转换；在下一个页面操作之前重新打标成功即可取代它，否则要重录。
+- 录制器不支持检查点（旧版录制器、混合录制）时 `mark` 报 `RECORDING.CHECKPOINT_UNSUPPORTED`，不连接浏览器也不写命令。
+- 命令写入后录制器 10 秒内没有记下这一行时报 `RECORDING.CHECKPOINT_UNCONFIRMED`，先结束录制再用 `browser record steps` 核对。
+
 ## 参数与行为
 
 | 参数 | 默认 | 含义 |
@@ -165,6 +185,8 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 ```
 
 每一步按页面地址（到路径为止，去掉查询和锚点）找页面，按控制会话自己的角色和名字找元素：录制脚本和控制会话用同一份命名规则（`aad-browser/src/naming.js`），所以录下的名字回放时能找到同一个元素。页面和它里面的同站 iframe 地址前缀相同时，选地址完全一致的那个。连续输入合并成一次填写，点进输入框或勾选框的那一下并入它引起的修改，勾选框和单选框记成勾选，Enter 记成按键，表单提交不单独成步（引起它的点击或 Enter 已经是一步）；密码框的内容不保存，改成运行时输入。回放前浏览器要已经打开那个页面（例如 MCP 的 `browser_open`）。这个版本以前的录制没有控制会话的定位，转换时列在 `skipped` 里。
+
+带 `--wait-name` 打下的已绑定检查点会按录制顺序变成一次只读等待：在两次动作之间读该元素的 `present`，期望为 `true`，预算用 `--within-ms`。等待只在两次操作之间生成一次，不会把两侧的相邻动作归并到一起。预算内元素没出现时该步骤以 `STEP.CHECK_FAILED` 失败，后续操作不执行。检查点损坏或仍生效的绑定失败会让整次转换失败并给出源行，`--save` 也不会覆盖已有录制或工作流；已被后续成功标记取代的失败声明列在 `skipped` 里。
 
 ### 画布上的对象移动后，仍点击同一个对象
 
@@ -310,6 +332,10 @@ $env:AAD_TEST_CHROME = '/usr/bin/google-chrome'
 node --test --test-concurrency=1 tests/browser/launch.test.mjs tests/browser/observer.test.mjs tests/browser/recording.test.mjs
 # 对象录制：独立临时 profile，可信输入；检查重绘、重名关系、Recipe 回放、遮挡和跨 DPR 滚动。
 node --test --test-concurrency=1 tests/browser/record-canvas-objects.test.mjs
+# 显式等待检查点的真实录制与回放：0/2/4 秒就绪与超时；独立 Xvfb、临时 profile、回环 CDP。
+$env:AAD_TEST_CHROME = '/usr/bin/chromium'
+$env:OMEM_ARTIFACTS = '<dir>'
+xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' node tests/browser/record-checkpoint-trial.mjs --aad target/debug/aad
 ```
 
 Windows 11 + Chrome 本机串行 7/7 通过（2026-11-07）。Windows 上 Node 无法向子进程发送 Ctrl+C，生命周期用例改用 `browser-record stop` 优雅停止。本机 Edge 以相同参数启动后在 CDP 就绪前即以退出码 0 退出（无相关组策略），原因未查，Edge 下的这组用例 **[待验证]**。

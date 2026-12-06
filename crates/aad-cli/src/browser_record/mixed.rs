@@ -169,6 +169,7 @@ fn record(args: &Start) -> Result<Value> {
             body_limit: 0,
             max_bytes: 64 * 1024 * 1024,
             follow_popups: false,
+            checkpoints: false,
         },
         None,
     )?;

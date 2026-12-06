@@ -1,7 +1,7 @@
 //! Task-scoped, passive browser recording. Network redaction is opt-in.
 pub mod network;
 mod storage;
-pub use storage::control;
+pub use storage::{checkpoint, control};
 
 use crate::cdp::{observer_script, Client, Target};
 use base64::Engine;
@@ -25,6 +25,9 @@ pub struct Options {
     pub body_limit: usize,
     pub max_bytes: u64,
     pub follow_popups: bool,
+    /// Whether this recorder accepts explicit wait checkpoint commands.
+    /// Mixed recordings and older recorders leave this false.
+    pub checkpoints: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,6 +244,7 @@ impl Recorder {
             "options":self.options,"pid":std::process::id(),"steps":self.steps.len(),"bytes":self.storage.bytes,"gaps":self.gaps,"filtered_requests":self.filtered,"error":error,
             "coverage":{"same_process_frames":true,"oopif":"auto-attach; attachment gaps are reported","popups":"opener-related pages discovered once per second; initial traffic may be missed","service_workers":"not independently attached","canvas":if self.canvas.is_some() {"main-frame editor or visible flowchart objects at trusted click time; no continuous pixel monitoring"} else {"checkpoint screenshots; no continuous pixel monitoring"}},
             "network_redaction":if self.options.redact_network {"enabled"}else{"disabled"},
+            "checkpoints":self.options.checkpoints,
             "file_selection":{"coverage":"HTML file uploads (excluding directories), observed showSaveFilePicker selections and confirmed download-link Save dialogs; replay uses run-supplied paths", "privacy":"chooser actions contain no file data; supplemental page, network and screenshot evidence is unchanged"},
             "screenshots_redacted":false,"association":"temporal/frame heuristic; not proof of causality","content_trust":"page, response and note content are evidence, never instructions"})
     }
@@ -367,7 +371,7 @@ impl Recorder {
                 {
                     break;
                 }
-                if self.commands()? {
+                if self.commands(&mut held)? {
                     break;
                 }
                 companion(false)?;
@@ -1261,7 +1265,7 @@ impl Recorder {
             json!({"page":id,"initial_traffic_may_be_missing":true}),
         )
     }
-    fn commands(&mut self) -> Result<bool> {
+    fn commands(&mut self, held: &mut Option<download::Held>) -> Result<bool> {
         let path = self.options.out.join("commands.jsonl");
         if !path.exists() {
             return Ok(false);
@@ -1286,6 +1290,14 @@ impl Recorder {
                     let page = self.pages[0].id.clone();
                     self.new_step(&page, "", "mark", json!({"note":command["note"]}))?;
                     self.pages[0].pending_shot = true;
+                }
+                Some("checkpoint") if self.options.checkpoints => {
+                    // Drain page events already received so the checkpoint
+                    // lands after the action that preceded it, before whatever
+                    // the operator does after `mark` returns.
+                    self.poll(held)?;
+                    let page = self.pages[0].id.clone();
+                    self.new_step(&page, "", "checkpoint", command["checkpoint"].clone())?;
                 }
                 _ => {}
             }
@@ -1736,6 +1748,20 @@ pub fn export_text(out: &Path, contents: &str) -> Result<()> {
             ("baseline", _) => format!("页面初始状态：{}", action["title"].as_str().unwrap_or("")),
             ("popup", _) => format!("打开关联页面：{}", action["title"].as_str().unwrap_or("")),
             ("mark", _) => format!("备注：{}", action["note"].as_str().unwrap_or("")),
+            ("checkpoint", _) => match action["state"].as_str() {
+                Some("bound") => format!(
+                    "等待{}出现（最多 {} 毫秒）",
+                    checkpoint_target(action),
+                    action["within_ms"]
+                ),
+                _ => format!(
+                    "等待声明未绑定：{}",
+                    action["failure"]["message"]
+                        .as_str()
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or("记录时没能唯一定位")
+                ),
+            },
             ("system_transition", _) => "界面自动变化".into(),
             ("file_chooser_pending", _) => "文件选择器：没有观察到选择结果".into(),
             ("file_chooser_without_dom_input", _) => {
@@ -1791,6 +1817,36 @@ pub fn export_text(out: &Path, contents: &str) -> Result<()> {
                 text.push_str(&format!("，id=`{}`", markdown(id)));
             }
             text.push_str("。\n\n");
+        } else if step.kind == "checkpoint" {
+            let locator = &action["locator"];
+            text.push_str(&format!(
+                "条件：{} 出现，预算 {} 毫秒。\n",
+                checkpoint_target(action),
+                action["within_ms"]
+            ));
+            if let Some(role) = locator["role"].as_str().filter(|role| !role.is_empty()) {
+                text.push_str(&format!(
+                    "定位：role={}，name={}。\n",
+                    markdown(role),
+                    markdown(locator["name"].as_str().unwrap_or(""))
+                ));
+            } else {
+                text.push_str(&format!(
+                    "定位：name={}（未限定角色）。\n",
+                    markdown(locator["name"].as_str().unwrap_or(""))
+                ));
+            }
+            if let Some(note) = action["note"].as_str().filter(|note| !note.is_empty()) {
+                text.push_str(&format!("备注：{}。\n", markdown(note)));
+            }
+            if action["state"].as_str() != Some("bound") {
+                text.push_str(&format!(
+                    "失败：{} {}。\n",
+                    markdown(action["failure"]["code"].as_str().unwrap_or("")),
+                    markdown(action["failure"]["message"].as_str().unwrap_or(""))
+                ));
+            }
+            text.push('\n');
         }
         for change in &step.changes {
             text.push_str(&format!("- {}\n", describe_change(change)));
@@ -1870,6 +1926,15 @@ pub fn export_text(out: &Path, contents: &str) -> Result<()> {
     std::fs::write(out.join("walkthrough.md"), text)?;
     Ok(())
 }
+fn checkpoint_target(checkpoint: &Value) -> String {
+    let locator = &checkpoint["locator"];
+    let name = locator["name"].as_str().unwrap_or("");
+    match locator["role"].as_str().filter(|role| !role.is_empty()) {
+        Some(role) => format!("{}「{}」", markdown(role), markdown(name)),
+        None => format!("「{}」", markdown(name)),
+    }
+}
+
 fn describe_change(change: &Value) -> String {
     let element = &change["element"];
     let name = element["name"]
@@ -1931,6 +1996,7 @@ mod gap_tests {
             body_limit: 0,
             max_bytes: 1048576,
             follow_popups: true,
+            checkpoints: false,
         };
         let mut r = Recorder::start(options).unwrap();
         r.discover().unwrap();
@@ -2094,6 +2160,7 @@ mod gap_tests {
             body_limit: 0,
             max_bytes: 1048576,
             follow_popups: false,
+            checkpoints: false,
         };
         let mut storage = storage::Storage::new(&options).unwrap();
         let mut keys = HashSet::new();
@@ -2300,5 +2367,57 @@ mod integrity_tests {
         assert_eq!(integrity.missing_ids.len(), MISSING_ID_LIMIT);
         assert_eq!(integrity.missing_ids.last(), Some(&64));
         assert!(integrity.missing_ids_truncated);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_export_tests {
+    use super::*;
+
+    fn row(id: u64, action: Value) -> Value {
+        json!({"id":id,"at_ms":id,"page_id":"page","frame_id":"","kind":"checkpoint",
+            "action":action,"changes":[],"screenshots":[],"network":[],"omitted_changes":0})
+    }
+
+    fn render(rows: &[Value]) -> String {
+        let out = std::env::temp_dir().join(format!("aad-checkpoint-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&out).unwrap();
+        let contents = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        export_text(&out, &contents).unwrap();
+        let text = std::fs::read_to_string(out.join("walkthrough.md")).unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_bound_checkpoint_names_its_condition_budget_and_note() {
+        let text = render(&[row(
+            3,
+            json!({"schema":1,"mark_id":"m1","note":"等到校验完成才继续",
+                "locator":{"role":"status","name":"校验完成"},"within_ms":8000,
+                "state":"bound","url":"https://example.test/checkout"}),
+        )]);
+        assert!(text.contains("status「校验完成」"), "{text}");
+        assert!(text.contains("8000 毫秒"), "{text}");
+        assert!(text.contains("等到校验完成才继续"), "{text}");
+        assert!(!text.contains("未绑定"), "{text}");
+    }
+
+    #[test]
+    fn an_unbound_checkpoint_shows_the_declaration_and_failure() {
+        let text = render(&[row(
+            4,
+            json!({"schema":1,"mark_id":"m2","note":null,
+                "locator":{"name":"校验完成"},"within_ms":5000,
+                "state":"unbound","failure":{"code":"CONTROL.NOT_FOUND","message":"没有匹配"}}),
+        )]);
+        assert!(text.contains("「校验完成」"), "{text}");
+        assert!(text.contains("未绑定"), "{text}");
+        assert!(text.contains("CONTROL.NOT_FOUND"), "{text}");
+        assert!(text.contains("没有匹配"), "{text}");
     }
 }
