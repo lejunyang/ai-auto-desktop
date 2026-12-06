@@ -99,6 +99,11 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
         };
         return build("unassigned", None, "none", vec![reason]);
     }
+    // A call site already repeating before any action is background work even
+    // when it happens to fall inside an action's time window.
+    if facts.background {
+        return build("unassigned", None, "none", vec!["background_or_timer"]);
+    }
     let same: Vec<&&Candidate> = matched.iter().filter(|c| c.same_frame(facts)).collect();
     if !same.is_empty() {
         if same.len() > 1 {
@@ -248,5 +253,17 @@ mod tests {
         let a = decide(&f, &c);
         assert_eq!(a["state"], "unassigned");
         assert_eq!(a["reasons"][0], "intent_not_completed");
+    }
+
+    #[test]
+    fn a_background_call_site_inside_the_window_stays_unassigned() {
+        let mut f = facts("frame-a", 1_000.0, 1_010.0);
+        f.async_chain = true;
+        f.background = true;
+        let c = [candidate("intent-1", "frame-a", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["step_id"], Value::Null);
+        assert_eq!(a["reasons"][0], "background_or_timer");
     }
 }

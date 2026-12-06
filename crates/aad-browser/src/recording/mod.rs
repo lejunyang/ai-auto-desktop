@@ -104,9 +104,9 @@ pub struct Recorder {
     script_contexts: HashMap<(String, String, String), i64>,
     stacks: u64,
     messages: u64,
-    /// Stack fingerprints seen so far, so a repeating background call site is
-    /// visible without filtering by URL.
-    stack_counts: HashMap<String, usize>,
+    /// Host times of each stack fingerprint, so a call site already repeating
+    /// before an action is visible without filtering by URL.
+    stack_times: HashMap<String, Vec<u64>>,
     /// Message receipts kept in memory for cross-frame attribution.
     message_receipts: Vec<Value>,
     open_choosers: HashMap<(String, String), usize>,
@@ -316,7 +316,7 @@ impl Recorder {
             script_contexts: HashMap::new(),
             stacks: 0,
             messages: 0,
-            stack_counts: HashMap::new(),
+            stack_times: HashMap::new(),
             message_receipts: Vec::new(),
             open_choosers: HashMap::new(),
             downloads: Default::default(),
@@ -841,6 +841,7 @@ impl Recorder {
         let mut frames = 0usize;
         let mut resolved = Vec::new();
         let mut unresolved = Vec::new();
+        let mut parented = false;
         let mut queries = 0usize;
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
@@ -855,6 +856,7 @@ impl Recorder {
                 break;
             }
             if let Some(parent) = current.get("parent").filter(|v| !v.is_null()) {
+                parented = true;
                 current = parent.clone();
                 continue;
             }
@@ -889,6 +891,7 @@ impl Recorder {
             ) {
                 Ok(next) => {
                     resolved.push(parent_id);
+                    parented = true;
                     current = next;
                 }
                 Err(_) => {
@@ -902,7 +905,7 @@ impl Recorder {
             "ref":format!("stack-{}",self.network_sequence),
             "session":session,"debugger_ready":ready,
             "initiator":initiator,"has_user_gesture":has_user_gesture,
-            "fingerprint":fingerprint,"async":!resolved.is_empty(),
+            "fingerprint":fingerprint,"async":parented,
             "segments":segments,"frames":frames,
             "resolved_parents":resolved,"unresolved_parent_ids":unresolved,
             "status":status
@@ -1504,9 +1507,18 @@ impl Recorder {
                     let fingerprint = stack["fingerprint"].as_str().unwrap_or("").to_string();
                     record["stack_fingerprint"] = json!(fingerprint);
                     if !fingerprint.is_empty() {
-                        let count = self.stack_counts.entry(fingerprint).or_insert(0);
-                        *count += 1;
-                        record["background_stack"] = json!(*count >= 3);
+                        // Keep only the earliest samples per call site: a
+                        // background template is decided by repeats that
+                        // happened before the first action, so later samples
+                        // would only grow memory.
+                        if self.stack_times.contains_key(&fingerprint)
+                            || self.stack_times.len() < STACK_TEMPLATE_LIMIT
+                        {
+                            let times = self.stack_times.entry(fingerprint).or_default();
+                            if times.len() < STACK_TIME_SAMPLES {
+                                times.push(record["started_ms"].as_u64().unwrap_or(0));
+                            }
+                        }
                     }
                     self.storage.append("evidence/initiator.jsonl", &stack)?;
                 }
@@ -1770,6 +1782,25 @@ impl Recorder {
                 return;
             }
         };
+        let candidates = self.intent_candidates(page, host_now);
+        // A call site that already repeated at least twice before the earliest
+        // action on this page is a background template, not this action's work.
+        // Counting repeats after the action would mislabel the polling the
+        // action itself started.
+        let first_intent_ms = candidates
+            .iter()
+            .map(|candidate| candidate.lo_ms)
+            .fold(f64::INFINITY, f64::min);
+        let background = record["stack_fingerprint"]
+            .as_str()
+            .and_then(|fingerprint| self.stack_times.get(fingerprint))
+            .is_some_and(|times| {
+                times
+                    .iter()
+                    .filter(|time| (**time as f64) < first_intent_ms)
+                    .count()
+                    >= 2
+            });
         let facts = attribution::Facts {
             request_ref,
             frame_id: frame,
@@ -1778,11 +1809,10 @@ impl Recorder {
             script: record["stack_status"] == "complete",
             async_chain: record["stack_async"] == true,
             gesture: record["has_user_gesture"] == true,
-            background: record["background_stack"] == true,
+            background,
             message: self.nearby_message(page, frame, lo_ms, hi_ms, host_now),
             evidence,
         };
-        let candidates = self.intent_candidates(page, host_now);
         let decided = match record.get("redirect_root").filter(|root| !root.is_null()) {
             Some(root) => attribution::inherit(root, &facts),
             None => attribution::decide(&facts, &candidates),
@@ -1799,11 +1829,27 @@ impl Recorder {
         let mut records = std::mem::take(&mut self.groups.records);
         for record in records.values_mut() {
             self.attribute(record);
+            let members = record["members"].as_array().cloned().unwrap_or_default();
             if let Some(attribution) = record.get_mut("attribution") {
                 attribution["revision"] = json!(2);
                 attribution["final"] = json!(true);
                 let journal = attribution.clone();
                 let _ = self.storage.append("evidence/attribution.jsonl", &journal);
+                // Folded members share the exact request/response/business
+                // state of their group, so the group decision applies to each
+                // member ref. Writing them keeps the final journal one-to-one
+                // with the member refs in network.jsonl.
+                for member in members {
+                    let Some(member) = member.as_str() else {
+                        continue;
+                    };
+                    if Some(member) == attribution["request_ref"].as_str() {
+                        continue;
+                    }
+                    let mut copy = attribution.clone();
+                    copy["request_ref"] = json!(member);
+                    let _ = self.storage.append("evidence/attribution.jsonl", &copy);
+                }
             }
         }
         self.groups.records = records;
@@ -2312,6 +2358,12 @@ pub fn read_manifest(out: &Path) -> Result<Value> {
 
 /// How many missing ids a diagnostic lists before summarizing the rest.
 pub const MISSING_ID_LIMIT: usize = 64;
+
+/// Upper bound on distinct call sites tracked for background detection.
+const STACK_TEMPLATE_LIMIT: usize = 1024;
+/// How many early start times are kept per call site; background detection only
+/// needs repeats before the first action.
+const STACK_TIME_SAMPLES: usize = 32;
 
 /// How a finished recording's steps stream compares with its manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]

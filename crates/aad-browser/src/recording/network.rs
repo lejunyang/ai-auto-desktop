@@ -207,6 +207,10 @@ pub struct Groups {
     /// Recent request start times per endpoint identity, so a repeating
     /// periodic shape is visible without folding different business states.
     endpoint: BTreeMap<String, VecDeque<u64>>,
+    /// Which folded groups belong to an endpoint, so every group of the same
+    /// endpoint reports the same polling shape instead of the state seen when
+    /// that group happened to be created.
+    endpoint_groups: BTreeMap<String, Vec<String>>,
 }
 impl Groups {
     pub fn new() -> Self {
@@ -216,6 +220,7 @@ impl Groups {
             sequence: 0,
             bytes: 0,
             endpoint: BTreeMap::new(),
+            endpoint_groups: BTreeMap::new(),
         }
     }
 
@@ -241,6 +246,7 @@ impl Groups {
             // classification and its records keep their own evidence.
             if let Some(oldest) = self.endpoint.keys().next().cloned() {
                 self.endpoint.remove(&oldest);
+                self.endpoint_groups.remove(&oldest);
             }
         }
         if let Some(started) = record["started_ms"].as_u64() {
@@ -309,6 +315,23 @@ impl Groups {
         })
     }
 
+    /// Give every group of an endpoint the same endpoint-level polling shape.
+    /// The shape describes the repeated endpoint, so a group created before the
+    /// third sample must not keep saying "two_samples" while a later group of
+    /// the same endpoint says "yes".
+    fn apply_polling(&mut self, endpoint: &str, polling: &Value) {
+        let Some(keys) = self.endpoint_groups.get(endpoint).cloned() else {
+            return;
+        };
+        for key in keys {
+            if let Some(group) = self.records.get_mut(&key) {
+                let mut shaped = polling.clone();
+                shaped["group_ref"] = group["id"].clone();
+                group["polling"] = shaped;
+            }
+        }
+    }
+
     pub fn add(&mut self, mut record: Value) {
         let stream = json!([
             record["page_id"],
@@ -341,13 +364,11 @@ impl Groups {
                 .records
                 .get_mut(previous_key.as_ref().unwrap())
                 .unwrap();
-            polling["group_ref"] = previous["id"].clone();
             let count = previous["count"].as_u64().unwrap_or(1) + 1;
             previous["count"] = json!(count);
             previous["member_count"] = json!(count);
             previous["last_ms"] = record["finished_ms"].clone();
             previous["last_request_id"] = record["request_id"].clone();
-            previous["polling"] = polling;
             let members = previous["members"].as_array_mut();
             if let Some(members) = members {
                 if members.len() < MAX_MEMBERS {
@@ -369,11 +390,19 @@ impl Groups {
             let key = self.sequence.to_string();
             self.bytes += record.to_string().len();
             self.last.insert(stream, key.clone());
-            self.records.insert(key, record);
+            self.records.insert(key.clone(), record);
+            self.endpoint_groups
+                .entry(endpoint.clone())
+                .or_default()
+                .push(key);
         }
+        // Polling is a property of the endpoint, not of the group that saw the
+        // sample, so refresh every group of this endpoint after each request.
+        self.apply_polling(&endpoint, &polling);
     }
     pub fn take(&mut self) -> BTreeMap<String, Value> {
         self.last.clear();
+        self.endpoint_groups.clear();
         self.bytes = 0;
         std::mem::take(&mut self.records)
     }
@@ -483,6 +512,29 @@ mod tests {
         assert_eq!(groups.records.len(), 4, "different URLs stay separate");
         let latest = groups.records.values().last().unwrap();
         assert_eq!(latest["polling"]["state"], "yes");
+    }
+
+    #[test]
+    fn one_endpoint_reports_the_same_polling_shape_for_every_business_group() {
+        let mut groups = Groups::new();
+        let mut waiting = poll_record(0, "https://example.com/status", Value::Null);
+        waiting["started_ms"] = json!(1_000);
+        groups.add(waiting.clone());
+        let mut second = waiting.clone();
+        second["id"] = json!("req-1");
+        second["started_ms"] = json!(1_300);
+        groups.add(second);
+        // The third sample returns a different body, so it forms its own group
+        // while still completing the endpoint's periodic shape.
+        let mut confirmed = poll_record(2, "https://example.com/status", Value::Null);
+        confirmed["body"] = json!("confirmed");
+        confirmed["started_ms"] = json!(1_600);
+        groups.add(confirmed);
+        assert_eq!(groups.records.len(), 2);
+        for record in groups.records.values() {
+            assert_eq!(record["polling"]["state"], "yes");
+            assert_eq!(record["polling"]["group_ref"], record["id"]);
+        }
     }
 
     #[test]
