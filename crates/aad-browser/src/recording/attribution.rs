@@ -107,6 +107,42 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
     if facts.background {
         return build("unassigned", None, "none", vec!["background_or_timer"]);
     }
+    // The recorder traced the top script frame to a different document than
+    // the request frame. That is direct evidence of which action ran the code,
+    // so check it before the same-frame shortcut, which would otherwise pick an
+    // earlier action that merely shares the request's document.
+    if let Some(stack_frame) = facts.stack_frame.as_deref() {
+        if stack_frame != facts.frame_id {
+            let by_stack: Vec<&&Candidate> = matched
+                .iter()
+                .filter(|c| c.frame_id == stack_frame)
+                .collect();
+            return match by_stack.as_slice() {
+                [only] => match only.step_id {
+                    Some(step) => {
+                        let mut reasons = vec!["cross_frame", "stack_context", "within_window"];
+                        if facts.gesture {
+                            reasons.push("user_gesture");
+                        }
+                        build("assigned", Some(step), "medium", reasons)
+                    }
+                    None => build("unassigned", None, "low", vec!["intent_not_completed"]),
+                },
+                [] => build(
+                    "ambiguous",
+                    None,
+                    "low",
+                    vec!["cross_frame_stack_no_action"],
+                ),
+                _ => build(
+                    "ambiguous",
+                    None,
+                    "low",
+                    vec!["cross_frame_multiple_actions"],
+                ),
+            };
+        }
+    }
     let same: Vec<&&Candidate> = matched.iter().filter(|c| c.same_frame(facts)).collect();
     if !same.is_empty() {
         if same.len() > 1 {
@@ -124,24 +160,6 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             return build("assigned", Some(step), "medium", reasons);
         }
         return build("unassigned", None, "low", vec!["time_only_no_stack"]);
-    }
-    // A stack frame traced to a different document than the request frame is
-    // cross-frame evidence only when exactly one action in the window ran in
-    // that document.
-    if let Some(stack_frame) = facts.stack_frame.as_deref() {
-        let by_stack: Vec<&&Candidate> = matched
-            .iter()
-            .filter(|c| c.frame_id == stack_frame)
-            .collect();
-        if by_stack.len() == 1 {
-            if let Some(step) = by_stack[0].step_id {
-                let mut reasons = vec!["cross_frame", "stack_context", "within_window"];
-                if facts.gesture {
-                    reasons.push("user_gesture");
-                }
-                return build("assigned", Some(step), "medium", reasons);
-            }
-        }
     }
     // Cross-frame needs a verifiable message receipt and a unique intent.
     if facts.message && matched.len() == 1 {
@@ -294,6 +312,37 @@ mod tests {
         let a = decide(&f, &c);
         assert_eq!(a["state"], "ambiguous");
         assert_eq!(a["step_id"], Value::Null);
+    }
+
+    #[test]
+    fn a_fast_earlier_same_frame_click_does_not_steal_the_iframe_request() {
+        // Click the main button, then click the iframe's submit within 250ms.
+        // The request is sent by the main document but its top script frame is
+        // the iframe, so the iframe action must win over the earlier main one.
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.stack_frame = Some("iframe".into());
+        let c = [
+            candidate("intent-main", "main", 900.0, 950.0, Some(2)),
+            candidate("intent-iframe", "iframe", 960.0, 990.0, Some(3)),
+        ];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "assigned");
+        assert_eq!(a["step_id"], 3);
+        assert!(a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cross_frame")));
+    }
+
+    #[test]
+    fn a_stack_frame_without_a_matching_action_is_ambiguous_not_the_main_action() {
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.stack_frame = Some("iframe".into());
+        let c = [candidate("intent-main", "main", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        assert_eq!(a["step_id"], Value::Null);
+        assert_eq!(a["reasons"][0], "cross_frame_stack_no_action");
     }
 
     #[test]
