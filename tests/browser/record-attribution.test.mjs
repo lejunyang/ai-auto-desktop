@@ -96,6 +96,146 @@ test('an iframe request is not stolen by an earlier main-document click', async 
   }
 });
 
+test('an iframe postMessage that makes the main document fetch is attributed to the iframe click', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // The main document has no click action of its own. Only the iframe button is
+  // clicked; it asks the main document to fetch through postMessage.
+  const main=`<!doctype html><meta charset="UTF-8"><title>消息归属</title>
+<p id="status">idle</p><iframe id="f" src="/frame" width="420" height="200"></iframe>
+<script>
+  window.addEventListener('message',()=>{
+    fetch('/api/from-message',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='fetched';});
+  });
+</script>`;
+  const frame=`<!doctype html><meta charset="UTF-8"><button id="ifr" type="button">ifr消息</button>
+<script>document.getElementById('ifr').addEventListener('click',()=>{parent.postMessage({go:true},'*');});</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-message'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/frame'?frame:main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'postmessage');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const frame=document.getElementById('f');const fr=frame.getBoundingClientRect();const b=frame.contentDocument.getElementById('ifr').getBoundingClientRect();return {x:fr.left+b.left+b.width/2,y:fr.top+b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('message request',()=>requests.some(r=>r.url==='/api/from-message'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    const iframeStep=actions.find(s=>s.action?.label==='ifr消息'||s.action?.name==='ifr消息');
+    assert.ok(iframeStep,JSON.stringify(actions.map(s=>s.action)));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const request=network.find(r=>r.request?.url?.endsWith('/api/from-message'));
+    assert.ok(request,'the main-document request must be recorded');
+    assert.equal(request.attribution?.state,'assigned',JSON.stringify(request.attribution));
+    assert.equal(request.attribution?.step_id,iframeStep.id,JSON.stringify(request.attribution));
+    assert.ok(request.attribution?.reasons?.includes('cross_frame'),JSON.stringify(request.attribution));
+    assert.ok(request.attribution?.reasons?.includes('message_receipt'),JSON.stringify(request.attribution));
+    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
+    assert.ok(messages.some(m=>m.source_status==='child_window'),JSON.stringify(messages));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('an OOPIF postMessage that makes the main document fetch is attributed to the iframe click', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // A second origin (different port) plus --isolate-origins forces the iframe
+  // into its own process. Its button is placed at a fixed offset so the main
+  // document can click it without reading cross-origin DOM.
+  const {createServer}=await import('node:http');
+  const frame=`<!doctype html><meta charset="UTF-8"><button id="ifr" type="button"
+    style="position:absolute;left:20px;top:20px;width:140px;height:44px">ifr跨域</button>
+<script>document.getElementById('ifr').addEventListener('click',()=>{parent.postMessage({go:true},'*');});</script>`;
+  const frameServer=createServer((req,res)=>{res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});res.end(frame);});
+  await new Promise(r=>frameServer.listen(0,'127.0.0.1',r));
+  const framePort=frameServer.address().port;
+  const frameOrigin=`http://127.0.0.1:${framePort}`;
+  const main=`<!doctype html><meta charset="UTF-8"><title>跨域消息归属</title>
+<p id="status">idle</p><iframe id="f" src="${frameOrigin}/frame" width="420" height="200" style="border:0"></iframe>
+<script>
+  window.addEventListener('message',()=>{
+    fetch('/api/from-oopif',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='fetched';});
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-oopif'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server',`--isolate-origins=${frameOrigin}`,'--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'oopif-message');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    // Confirm the iframe really is cross-origin; otherwise this is not an OOPIF.
+    const crossOrigin=await f.cdp.eval(`document.getElementById('f').contentDocument===null`);
+    assert.ok(crossOrigin,'the iframe must be cross-origin for the OOPIF sample');
+    const point=await f.cdp.eval(`(()=>{const r=document.getElementById('f').getBoundingClientRect();return {x:r.left+20+70,y:r.top+20+22};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('oopif request',()=>requests.some(r=>r.url==='/api/from-oopif'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    const iframeStep=actions.find(s=>s.action?.label==='ifr跨域'||s.action?.name==='ifr跨域');
+    assert.ok(iframeStep,JSON.stringify(actions.map(s=>s.action)));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const request=network.find(r=>r.request?.url?.endsWith('/api/from-oopif'));
+    assert.ok(request,'the main-document request must be recorded');
+    assert.equal(request.attribution?.state,'assigned',JSON.stringify(request.attribution));
+    assert.equal(request.attribution?.step_id,iframeStep.id,JSON.stringify(request.attribution));
+    assert.ok(request.attribution?.reasons?.includes('message_receipt'),JSON.stringify(request.attribution));
+    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
+    // The sender is still recognizable as a child window by WindowProxy
+    // identity; its document identity is unreadable across origins.
+    assert.ok(messages.some(m=>m.source_status==='child_window'&&m.source_document_id===undefined),JSON.stringify(messages));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await new Promise(r=>frameServer.close(r));
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('the first fire of a background timer is not attributed to a click', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
