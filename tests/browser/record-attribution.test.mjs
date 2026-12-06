@@ -29,6 +29,70 @@ async function until(description,fn,ms=20000) {
 }
 const jsonl=async path=>(await readFile(path,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
 
+test('a submit click ties polling to the order POST, not the earlier log POST', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const page=`<!doctype html><meta charset="UTF-8"><title>订单归属</title>
+<button id="submit" type="button">提交订单</button><p id="status">idle</p>
+<script>
+  document.getElementById('submit').addEventListener('click',async()=>{
+    await fetch('/api/log',{method:'POST',headers:{'content-type':'application/json'},body:'{"action":"log"}'});
+    const order=await fetch('/api/order',{method:'POST',headers:{'content-type':'application/json'},body:'{"sku":"SKU-9"}'}).then(r=>r.json());
+    for(let i=0;i<3;i++)setTimeout(()=>fetch('/api/status?order_id='+order.order_id).then(r=>r.json()).then(b=>{document.getElementById('status').textContent=b.status;}),i*50);
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/log'){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    if(req.url==='/api/order'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"order_id":"ORD-9"}');});return;}
+    if(req.url.startsWith('/api/status')){res.writeHead(200,{'content-type':'application/json'});res.end('{"order_id":"ORD-9","status":"waiting"}');return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'order-root');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const apps=await ok(['apps','--title','订单归属'],env);
+    const match=apps.apps.find(a=>a.provider==='browser.cdp'&&a.metadata.url===f.url);
+    assert.ok(match,JSON.stringify(apps));
+    const id=match.resource_id;
+    await ok(['find',id,'--role','button','--name','提交订单'],env);
+    await ok(['do','click',id,'--role','button','--name','提交订单','--fx','0.5','--fy','0.5'],env);
+    await until('three polls',()=>requests.filter(r=>r.url.startsWith('/api/status')).length>=3);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const status=network.find(r=>r.request?.url?.includes('/api/status'));
+    assert.ok(status,'status polling must be recorded');
+    assert.equal(status.polling?.related,'inferred',JSON.stringify(status.polling));
+    const rootRef=status.polling?.root_request_ref;
+    assert.ok(rootRef,JSON.stringify(status.polling));
+    const root=network.find(r=>r.id===rootRef);
+    assert.ok(root,'root must be a recorded request');
+    assert.ok(root.request.url.endsWith('/api/order'),`root must be the order POST, got ${root.request.url}`);
+    assert.ok(status.polling?.reasons?.includes('shared_business_key'),JSON.stringify(status.polling));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('a long press keeps each repeated request on its own evidence', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
