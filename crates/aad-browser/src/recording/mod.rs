@@ -344,6 +344,17 @@ fn parent_trace(response: &Value) -> Option<&Value> {
         .filter(|trace| trace.is_object() && trace["callFrames"].is_array())
 }
 
+/// The `StackTraceId` sent to `Debugger.getStackTrace`. `debuggerId` is
+/// optional, and the protocol rejects a null field, so an absent id is omitted
+/// rather than serialized as `null`.
+fn stack_trace_id(parent_id: &Value) -> Value {
+    let mut id = json!({"id":parent_id["id"]});
+    if let Some(debugger_id) = parent_id["debuggerId"].as_str() {
+        id["debuggerId"] = json!(debugger_id);
+    }
+    id
+}
+
 /// A timer-like async parent name. The callback's scheduling site does not name
 /// the action that started the timer, so these requests are kept separate from
 /// the synchronous handler path.
@@ -1329,13 +1340,17 @@ impl Recorder {
         // are what bound memory, so a long run of background traffic cannot
         // starve a later action's stack.
         let mut queries = Vec::new();
+        // A parent reference without a `debuggerId` names the debugger that
+        // produced it, which is the session of the previous segment. Track that
+        // session so a chain crossing targets does not keep asking the first.
+        let mut active_session = session.to_string();
         let chain = resolve_parent_chain(initiator, ready, |parent_id| {
-            let id = parent_id["id"].as_str().unwrap_or("");
-            let debugger_id = parent_id["debuggerId"].as_str();
-            let Some(target) = target_session(&self.debugger_ids, page, session, parent_id) else {
+            let stack_trace_id = stack_trace_id(parent_id);
+            let Some(target) = target_session(&self.debugger_ids, page, &active_session, parent_id)
+            else {
                 queries.push(json!({
                     "page":page,"session":session,"target_session":Value::Null,
-                    "stack_trace_id":{"id":id,"debuggerId":debugger_id},
+                    "stack_trace_id":stack_trace_id,
                     "status":"unknown_debugger"
                 }));
                 return Err("unknown_debugger".to_string());
@@ -1343,20 +1358,21 @@ impl Recorder {
             match self.pages[index].client.session_command(
                 session_arg(&target),
                 "Debugger.getStackTrace",
-                json!({"stackTraceId":{"id":id,"debuggerId":debugger_id}}),
+                json!({"stackTraceId":stack_trace_id.clone()}),
             ) {
                 Ok(response) => {
                     queries.push(json!({
                         "page":page,"session":session,"target_session":target,
-                        "stack_trace_id":{"id":id,"debuggerId":debugger_id},
+                        "stack_trace_id":stack_trace_id,
                         "status":"ok","response":response
                     }));
+                    active_session = target;
                     Ok(response)
                 }
                 Err(error) => {
                     queries.push(json!({
                         "page":page,"session":session,"target_session":target,
-                        "stack_trace_id":{"id":id,"debuggerId":debugger_id},
+                        "stack_trace_id":stack_trace_id,
                         "status":"error","error":error.to_string()
                     }));
                     Err("error".to_string())
@@ -4694,6 +4710,19 @@ mod checkpoint_export_tests {
         // `Runtime.StackTrace` requires `callFrames`; an empty object is malformed.
         assert!(parent_trace(&json!({"stackTrace": {}})).is_none());
         assert!(parent_trace(&json!({"stackTrace": {"callFrames": null}})).is_none());
+    }
+
+    #[test]
+    fn a_parent_query_omits_an_absent_debugger_id() {
+        // An explicit id is sent as-is; an omitted one must not become `null`,
+        // which the protocol rejects as an invalid parameter.
+        assert_eq!(
+            stack_trace_id(&json!({"id":"p","debuggerId":"dbg"})),
+            json!({"id":"p","debuggerId":"dbg"})
+        );
+        let without = stack_trace_id(&json!({"id":"p"}));
+        assert_eq!(without, json!({"id":"p"}));
+        assert!(without.get("debuggerId").is_none());
     }
 
     #[test]
