@@ -1,6 +1,7 @@
 use super::*;
 use aad_platform::input_timing::{StrokeRole, TypingPlan};
 
+#[derive(Clone)]
 pub(super) struct TextState {
     text: String,
     caret: i32,
@@ -33,7 +34,12 @@ fn ordinary(role: atspi::Role, states: atspi::StateSet, interfaces: atspi::Inter
 }
 
 impl TypoProof {
-    pub(super) fn matches(&self, plan: &TypingPlan, index: usize, state: &TextState) -> bool {
+    pub(super) fn mismatch(
+        &self,
+        plan: &TypingPlan,
+        index: usize,
+        state: &TextState,
+    ) -> Option<anchored_helper::ProofMismatch> {
         let mut inserted = Vec::new();
         for stroke in plan.strokes.iter().take(index) {
             if stroke.role == StrokeRole::Backspace {
@@ -49,9 +55,15 @@ impl TypoProof {
             .chain(&inserted)
             .chain(&base[caret..])
             .collect();
-        state.selections == 0
-            && state.caret == self.base.caret + inserted.len() as i32
-            && state.text == expected
+        if state.selections != self.base.selections {
+            Some(anchored_helper::ProofMismatch::Selection)
+        } else if state.text != expected {
+            Some(anchored_helper::ProofMismatch::Text)
+        } else if state.caret != self.base.caret + inserted.len() as i32 {
+            Some(anchored_helper::ProofMismatch::Caret)
+        } else {
+            None
+        }
     }
 }
 
@@ -129,18 +141,18 @@ impl LinuxBackend {
             let count = proxy.character_count().await.map_err(|_| unavailable())?;
             let caret = proxy.caret_offset().await.map_err(|_| unavailable())?;
             let selections = proxy.get_nselections().await.map_err(|_| unavailable())?;
-            if !(0..=MAX_FIELD_CHARS as i32).contains(&count)
-                || !(0..=count).contains(&caret)
-                || selections != 0
-            {
+            if !(0..=MAX_FIELD_CHARS as i32).contains(&count) || !(0..=count).contains(&caret) {
                 return Err(unavailable());
             }
             let text = proxy.get_text(0, count).await.map_err(|_| unavailable())?;
+            // A selection is a provable state, not a read failure: it is
+            // reported as a selection mismatch by the correction decision.
+            // Only an unstable read is treated as unavailable.
             if text.contains(['\n', '\r'])
                 || text.chars().count() != count as usize
                 || proxy.caret_offset().await.map_err(|_| unavailable())? != caret
                 || proxy.character_count().await.map_err(|_| unavailable())? != count
-                || proxy.get_nselections().await.map_err(|_| unavailable())? != 0
+                || proxy.get_nselections().await.map_err(|_| unavailable())? != selections
             {
                 return Err(unavailable());
             }
@@ -157,12 +169,16 @@ impl LinuxBackend {
         target: &NativeRef,
         deadline: Instant,
     ) -> Result<TypoProof, AutomationError> {
-        Ok(TypoProof {
-            base: self.typing_state(
-                target,
-                deadline.min(Instant::now() + Duration::from_millis(150)),
-            )?,
-        })
+        let base = self.typing_state(
+            target,
+            deadline.min(Instant::now() + Duration::from_millis(150)),
+        )?;
+        // The baseline must start without a selection. Later selections are
+        // evidence for the correction decision, not a read failure.
+        if base.selections != 0 {
+            return Err(unavailable());
+        }
+        Ok(TypoProof { base })
     }
 
     pub(super) fn verify_typo_proof(
@@ -173,35 +189,44 @@ impl LinuxBackend {
         index: usize,
         deadline: Instant,
     ) -> Result<anchored_helper::KeyboardDecision, AutomationError> {
-        let role = plan.strokes[index].role;
-        if index != 0
-            && !matches!(
-                role,
-                StrokeRole::Typo | StrokeRole::Backspace | StrokeRole::Retype
-            )
-        {
-            return Ok(anchored_helper::KeyboardDecision::Continue);
+        decide(proof, plan, index, self.typing_state(target, deadline))
+    }
+}
+
+/// Turn one read of the target field into a correction decision.
+///
+/// A failed read keeps its own error (cancellation, deadline or focus loss).
+/// Only a successfully read state can prove that the content, caret or
+/// selection changed, and each of those keeps its own kind.
+fn decide(
+    proof: &TypoProof,
+    plan: &TypingPlan,
+    index: usize,
+    current: Result<TextState, AutomationError>,
+) -> Result<anchored_helper::KeyboardDecision, AutomationError> {
+    let role = plan.strokes[index].role;
+    if index != 0
+        && !matches!(
+            role,
+            StrokeRole::Typo | StrokeRole::Backspace | StrokeRole::Retype
+        )
+    {
+        return Ok(anchored_helper::KeyboardDecision::Continue);
+    }
+    let state = current?;
+    match (role, proof.mismatch(plan, index, &state)) {
+        (StrokeRole::Typo | StrokeRole::Backspace, None) => {
+            Ok(anchored_helper::KeyboardDecision::Go)
         }
-        let current = self.typing_state(target, deadline);
-        let matches = current
-            .as_ref()
-            .is_ok_and(|state| proof.matches(plan, index, state));
-        if matches {
-            Ok(
-                if matches!(role, StrokeRole::Typo | StrokeRole::Backspace) {
-                    anchored_helper::KeyboardDecision::Go
-                } else {
-                    anchored_helper::KeyboardDecision::Continue
-                },
-            )
-        } else if matches!(role, StrokeRole::Typo | StrokeRole::Backspace) {
-            Ok(anchored_helper::KeyboardDecision::Stop)
-        } else {
-            Err(driver_error(
-                "DRIVER.CORRECTION_PROOF_FAILED",
-                "typing stopped because the field text or insertion point changed",
-            ))
+        (StrokeRole::Typo | StrokeRole::Backspace, Some(mismatch)) => {
+            Ok(anchored_helper::KeyboardDecision::Stop(mismatch))
         }
+        (_, None) => Ok(anchored_helper::KeyboardDecision::Continue),
+        (_, Some(mismatch)) => Err(driver_error(
+            "DRIVER.CORRECTION_PROOF_FAILED",
+            "typing stopped because the field text or insertion point changed",
+        )
+        .with_detail("mutation_kind", json!(mismatch.as_str()))),
     }
 }
 
@@ -228,7 +253,7 @@ mod tests {
                 selections: 0,
             },
         };
-        assert!(proof.matches(&plan, 0, &proof.base));
+        assert_eq!(proof.mismatch(&plan, 0, &proof.base), None);
         let inserted: String = plan.strokes[..typo + 1]
             .iter()
             .map(|stroke| stroke.ch)
@@ -238,15 +263,24 @@ mod tests {
             caret: 4 + (typo + 1) as i32,
             selections: 0,
         };
-        assert!(proof.matches(&plan, typo + 1, &current));
+        assert_eq!(proof.mismatch(&plan, typo + 1, &current), None);
         current.caret -= 1;
-        assert!(!proof.matches(&plan, typo + 1, &current));
+        assert_eq!(
+            proof.mismatch(&plan, typo + 1, &current),
+            Some(anchored_helper::ProofMismatch::Caret)
+        );
         current.caret += 1;
         current.selections = 1;
-        assert!(!proof.matches(&plan, typo + 1, &current));
+        assert_eq!(
+            proof.mismatch(&plan, typo + 1, &current),
+            Some(anchored_helper::ProofMismatch::Selection)
+        );
         current.selections = 0;
         current.text.push('!');
-        assert!(!proof.matches(&plan, typo + 1, &current));
+        assert_eq!(
+            proof.mismatch(&plan, typo + 1, &current),
+            Some(anchored_helper::ProofMismatch::Text)
+        );
         let correct_prefix: String = plan.strokes[..typo]
             .iter()
             .map(|stroke| stroke.ch)
@@ -256,13 +290,97 @@ mod tests {
             caret: 4 + typo as i32,
             selections: 0,
         };
-        assert!(proof.matches(&plan, typo + 2, &after_backspace));
+        assert_eq!(proof.mismatch(&plan, typo + 2, &after_backspace), None);
         let final_state = TextState {
             text: format!("left{}RIGHT", chars.iter().collect::<String>()),
             caret: 4 + chars.len() as i32,
             selections: 0,
         };
-        assert!(proof.matches(&plan, plan.strokes.len(), &final_state));
+        assert_eq!(
+            proof.mismatch(&plan, plan.strokes.len(), &final_state),
+            None
+        );
+    }
+
+    #[test]
+    fn correction_decisions_name_the_changed_part_and_keep_read_errors() {
+        let chars: Vec<_> = "AaLLoo!!, .? Zz".chars().collect();
+        let plan = plan_typing(TypingRequest {
+            chars: &chars,
+            seed: 18,
+            speed: 1.0,
+            typo: true,
+        })
+        .unwrap();
+        let typo = plan.typo_index.unwrap();
+        let proof = TypoProof {
+            base: TextState {
+                text: "leftRIGHT".into(),
+                caret: 4,
+                selections: 0,
+            },
+        };
+        let inserted: String = plan.strokes[..typo + 1]
+            .iter()
+            .map(|stroke| stroke.ch)
+            .collect();
+        let base = TextState {
+            text: format!("left{inserted}RIGHT"),
+            caret: 4 + (typo + 1) as i32,
+            selections: 0,
+        };
+        let stop = |state| decide(&proof, &plan, typo + 1, Ok(state));
+        assert!(matches!(
+            stop(base.clone()),
+            Ok(anchored_helper::KeyboardDecision::Go)
+        ));
+        // Retype proves the corrected state; its mismatch is an error rather
+        // than another authorization byte.
+        let retype = decide(&proof, &plan, typo + 2, Ok(TextState { ..base.clone() }));
+        assert_eq!(retype.unwrap_err().details["mutation_kind"], "text");
+        // The Typo stroke authorizes the typo key; the Backspace stroke proves
+        // the same field immediately before deleting.
+        let mut changed = TextState { ..base.clone() };
+        changed.caret -= 1;
+        assert!(matches!(
+            stop(changed.clone()),
+            Ok(anchored_helper::KeyboardDecision::Stop(
+                anchored_helper::ProofMismatch::Caret
+            ))
+        ));
+        changed.caret += 1;
+        changed.selections = 1;
+        assert!(matches!(
+            stop(changed.clone()),
+            Ok(anchored_helper::KeyboardDecision::Stop(
+                anchored_helper::ProofMismatch::Selection
+            ))
+        ));
+        changed.selections = 0;
+        changed.text.push('!');
+        assert!(matches!(
+            stop(changed.clone()),
+            Ok(anchored_helper::KeyboardDecision::Stop(
+                anchored_helper::ProofMismatch::Text
+            ))
+        ));
+        // A read that failed keeps its own cancellation, deadline or focus
+        // error instead of being reported as changed field content.
+        for code in ["DRIVER.CANCELLED", "DRIVER.TIMEOUT", "DRIVER.FOCUS_LOST"] {
+            let error = decide(
+                &proof,
+                &plan,
+                typo + 1,
+                Err(driver_error(code, "read failed")),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(
+                error.details.get("mutation_kind").is_none(),
+                "{:?}",
+                error.details
+            );
+        }
     }
 
     #[test]
