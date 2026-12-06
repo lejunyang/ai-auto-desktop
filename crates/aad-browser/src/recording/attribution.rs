@@ -37,6 +37,33 @@ pub struct Facts<'a> {
     pub evidence: Vec<String>,
 }
 
+/// How well an intent's own clock is mapped onto the recorder timeline. An
+/// intent that could not be mapped may still be a candidate locator, but its
+/// zero-width wall-clock stamp must never support an assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockTrust {
+    Mapped,
+    Missing,
+    Conflict,
+    Uncertain,
+    Stale,
+}
+
+impl ClockTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClockTrust::Mapped => "mapped",
+            ClockTrust::Missing => "missing",
+            ClockTrust::Conflict => "conflict",
+            ClockTrust::Uncertain => "uncertain",
+            ClockTrust::Stale => "stale",
+        }
+    }
+    pub fn is_mapped(self) -> bool {
+        matches!(self, ClockTrust::Mapped)
+    }
+}
+
 /// One intent that could explain the request.
 pub struct Candidate {
     pub intent_ref: String,
@@ -44,6 +71,9 @@ pub struct Candidate {
     pub frame_id: String,
     pub lo_ms: f64,
     pub hi_ms: f64,
+    /// Trust in the interval above. Only `Mapped` may support an assignment;
+    /// the rest are kept as candidates with a `clock_*` reason.
+    pub clock: ClockTrust,
 }
 
 impl Candidate {
@@ -73,11 +103,13 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             json!({
                 "intent_ref": c.intent_ref,
                 "step_id": c.step_id,
+                "frame_id": c.frame_id,
+                "clock": c.clock.as_str(),
                 "reasons": if c.same_frame(facts) { vec!["same_frame"] } else { vec!["cross_frame"] }
             })
         })
         .collect();
-    let build = |state: &str, step: Option<u64>, confidence: &str, reasons: Vec<&str>| {
+    let build = |state: &str, step: Option<u64>, confidence: &str, reasons: Vec<String>| {
         json!({
             "schema":1,
             "request_ref":facts.request_ref,
@@ -94,18 +126,26 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             "final":false
         })
     };
+    // An intent whose own clock could not be mapped is a candidate locator, not
+    // trusted evidence. Never assign on it; keep it visible with the reason.
+    let clock_reason = |clock: ClockTrust| format!("clock_{}", clock.as_str());
     if matched.is_empty() {
         let reason = if facts.background {
             "background_or_timer"
         } else {
             "no_action_in_window"
         };
-        return build("unassigned", None, "none", vec![reason]);
+        return build("unassigned", None, "none", vec![reason.to_string()]);
     }
     // A call site already repeating before any action is background work even
     // when it happens to fall inside an action's time window.
     if facts.background {
-        return build("unassigned", None, "none", vec!["background_or_timer"]);
+        return build(
+            "unassigned",
+            None,
+            "none",
+            vec!["background_or_timer".to_string()],
+        );
     }
     // The recorder traced the top script frame to a different document than
     // the request frame. That is direct evidence of which action ran the code,
@@ -119,26 +159,36 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
                 .collect();
             return match by_stack.as_slice() {
                 [only] => match only.step_id {
-                    Some(step) => {
-                        let mut reasons = vec!["cross_frame", "stack_context", "within_window"];
+                    Some(step) if only.clock.is_mapped() => {
+                        let mut reasons = vec![
+                            "cross_frame".to_string(),
+                            "stack_context".to_string(),
+                            "within_window".to_string(),
+                        ];
                         if facts.gesture {
-                            reasons.push("user_gesture");
+                            reasons.push("user_gesture".to_string());
                         }
                         build("assigned", Some(step), "medium", reasons)
                     }
-                    None => build("unassigned", None, "low", vec!["intent_not_completed"]),
+                    Some(_) => build("unassigned", None, "low", vec![clock_reason(only.clock)]),
+                    None => build(
+                        "unassigned",
+                        None,
+                        "low",
+                        vec!["intent_not_completed".to_string()],
+                    ),
                 },
                 [] => build(
                     "ambiguous",
                     None,
                     "low",
-                    vec!["cross_frame_stack_no_action"],
+                    vec!["cross_frame_stack_no_action".to_string()],
                 ),
                 _ => build(
                     "ambiguous",
                     None,
                     "low",
-                    vec!["cross_frame_multiple_actions"],
+                    vec!["cross_frame_multiple_actions".to_string()],
                 ),
             };
         }
@@ -146,29 +196,63 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
     let same: Vec<&&Candidate> = matched.iter().filter(|c| c.same_frame(facts)).collect();
     if !same.is_empty() {
         if same.len() > 1 {
-            return build("ambiguous", None, "low", vec!["multiple_actions_in_window"]);
+            return build(
+                "ambiguous",
+                None,
+                "low",
+                vec!["multiple_actions_in_window".to_string()],
+            );
         }
         let chosen = same[0];
         let Some(step) = chosen.step_id else {
-            return build("unassigned", None, "low", vec!["intent_not_completed"]);
+            return build(
+                "unassigned",
+                None,
+                "low",
+                vec!["intent_not_completed".to_string()],
+            );
         };
+        if !chosen.clock.is_mapped() {
+            return build("unassigned", None, "low", vec![clock_reason(chosen.clock)]);
+        }
         if facts.script && !facts.background {
-            let mut reasons = vec!["same_frame", "script_stack", "within_window"];
+            let mut reasons = vec![
+                "same_frame".to_string(),
+                "script_stack".to_string(),
+                "within_window".to_string(),
+            ];
             if facts.gesture {
-                reasons.push("user_gesture");
+                reasons.push("user_gesture".to_string());
             }
             return build("assigned", Some(step), "medium", reasons);
         }
-        return build("unassigned", None, "low", vec!["time_only_no_stack"]);
+        return build(
+            "unassigned",
+            None,
+            "low",
+            vec!["time_only_no_stack".to_string()],
+        );
     }
     // Cross-frame needs a verifiable message receipt and a unique intent.
     if facts.message && matched.len() == 1 {
         if let Some(step) = matched[0].step_id {
+            if matched[0].clock.is_mapped() {
+                return build(
+                    "assigned",
+                    Some(step),
+                    "medium",
+                    vec![
+                        "cross_frame".to_string(),
+                        "message_receipt".to_string(),
+                        "unique_intent".to_string(),
+                    ],
+                );
+            }
             return build(
-                "assigned",
-                Some(step),
-                "medium",
-                vec!["cross_frame", "message_receipt", "unique_intent"],
+                "unassigned",
+                None,
+                "low",
+                vec![clock_reason(matched[0].clock)],
             );
         }
     }
@@ -176,7 +260,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
         "ambiguous",
         None,
         "low",
-        vec!["cross_frame_evidence_missing"],
+        vec!["cross_frame_evidence_missing".to_string()],
     )
 }
 
@@ -228,6 +312,20 @@ mod tests {
             frame_id: frame.into(),
             lo_ms: lo,
             hi_ms: hi,
+            clock: ClockTrust::Mapped,
+        }
+    }
+    fn candidate_with_clock(
+        intent: &str,
+        frame: &str,
+        lo: f64,
+        hi: f64,
+        step: Option<u64>,
+        clock: ClockTrust,
+    ) -> Candidate {
+        Candidate {
+            clock,
+            ..candidate(intent, frame, lo, hi, step)
         }
     }
 
@@ -364,5 +462,58 @@ mod tests {
         assert_eq!(a["state"], "unassigned");
         assert_eq!(a["step_id"], Value::Null);
         assert_eq!(a["reasons"][0], "background_or_timer");
+    }
+
+    #[test]
+    fn an_unmapped_intent_clock_cannot_assign_and_stays_a_candidate() {
+        let f = facts("frame-a", 1_000.0, 1_010.0);
+        let c = [candidate_with_clock(
+            "intent-1",
+            "frame-a",
+            900.0,
+            950.0,
+            Some(2),
+            ClockTrust::Missing,
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["step_id"], Value::Null);
+        assert_eq!(a["reasons"][0], "clock_missing");
+        // The candidate is kept so the missing clock is traceable.
+        assert_eq!(a["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(a["candidates"][0]["clock"], "missing");
+    }
+
+    #[test]
+    fn a_conflicting_intent_clock_cannot_assign() {
+        let f = facts("frame-a", 1_000.0, 1_010.0);
+        let c = [candidate_with_clock(
+            "intent-1",
+            "frame-a",
+            900.0,
+            950.0,
+            Some(2),
+            ClockTrust::Conflict,
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["reasons"][0], "clock_conflict");
+    }
+
+    #[test]
+    fn a_cross_frame_stack_action_with_an_unmapped_clock_cannot_assign() {
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.stack_frame = Some("iframe".into());
+        let c = [candidate_with_clock(
+            "intent-iframe",
+            "iframe",
+            960.0,
+            990.0,
+            Some(3),
+            ClockTrust::Uncertain,
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["reasons"][0], "clock_uncertain");
     }
 }
