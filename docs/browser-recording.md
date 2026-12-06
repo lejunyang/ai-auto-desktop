@@ -348,6 +348,12 @@ node --test --test-concurrency=1 tests/browser/record-canvas-objects.test.mjs
 $env:AAD_TEST_CHROME = '/usr/bin/chromium'
 $env:OMEM_ARTIFACTS = '<dir>'
 xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' node tests/browser/record-checkpoint-trial.mjs --aad target/debug/aad
+# 动作→请求归属：冲突/过期页时钟需要默认关闭的测试钩子。先用 feature 构建，
+# 再设 AAD_TEST_CLOCK_HOOKS=1 运行；普通构建会跳过这两例，其余用例照常。
+osdk exec --tool rust -- cargo build --locked -p aad-cli --features aad-browser/lifecycle-test-hooks
+$env:AAD_TEST_CLI = '<repo>/target/debug/aad'
+$env:AAD_TEST_CLOCK_HOOKS = '1'
+xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' node --test --test-concurrency=1 tests/browser/record-attribution.test.mjs
 ```
 
 Windows 11 + Chrome 本机串行 7/7 通过（2026-11-07）。Windows 上 Node 无法向子进程发送 Ctrl+C，生命周期用例改用 `browser-record stop` 优雅停止。本机 Edge 以相同参数启动后在 CDP 就绪前即以退出码 0 退出（无相关组策略），原因未查，Edge 下的这组用例 **[待验证]**。
