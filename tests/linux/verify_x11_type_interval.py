@@ -132,6 +132,40 @@ def pairing_self_test():
             return
         raise AssertionError(f"the pairing check accepted {what}")
 
+    def fixed_stream(strokes, holds, gaps):
+        """A fixed cadence: every hold the same, every gap from the list."""
+        assert len(gaps) == len(strokes) - 1, (len(gaps), len(strokes))
+        starts = [0]
+        for gap in gaps:
+            starts.append(starts[-1] + gap)
+        events = []
+        for stroke, start, hold in zip(strokes, starts, holds):
+            events.append(key("key_down", stroke["ch"], start))
+            events.append(key("key_up", stroke["ch"], start + hold))
+        return events
+
+    # This build's plan_typing output for the 15-character sample at seed 42.
+    # The near-fixed streams below stay inside the ±20 ms hold tolerance and
+    # above every planned gap, so only the plan-tracking check can reject them.
+    seed42_speed1 = {"version": TIMED_PLANNER, "strokes": [
+        {"ch": ch, "down_at_ms": down, "hold_ms": hold, "role": "text"}
+        for ch, down, hold in (
+            ("A", 0, 98), ("a", 265, 95), ("L", 514, 106), ("L", 742, 118),
+            ("o", 940, 110), ("o", 1175, 95), ("!", 1323, 107), ("!", 1574, 96),
+            (",", 1842, 94), (" ", 2060, 105), (".", 2250, 111), ("?", 2516, 126),
+            (" ", 2789, 104), ("Z", 2984, 128), ("z", 3194, 105))]}
+    seed42_speed2 = {"version": TIMED_PLANNER, "strokes": [
+        {"ch": ch, "down_at_ms": down, "hold_ms": hold, "role": "text"}
+        for ch, down, hold in (
+            ("A", 0, 49), ("a", 133, 48), ("L", 258, 53), ("L", 372, 59),
+            ("o", 471, 55), ("o", 589, 48), ("!", 663, 54), ("!", 789, 48),
+            (",", 923, 47), (" ", 1032, 53), (".", 1127, 56), ("?", 1260, 63),
+            (" ", 1397, 52), ("Z", 1495, 64), ("z", 1600, 53))]}
+    near_fixed_slow = [300] * 14
+    near_fixed_slow[11] = 306
+    near_fixed_fast = [150] * 14
+    near_fixed_fast[5] = 156
+
     good = [key("key_down", "a", 0), key("key_up", "a", 100),
             key("key_down", "b", 180), key("key_up", "b", 290),
             key("key_down", "c", 450), key("key_up", "c", 570),
@@ -149,6 +183,15 @@ def pairing_self_test():
          key("key_down", "b", 270), key("key_up", "b", 380),
          key("key_down", "c", 540), key("key_up", "c", 660),
          key("key_down", "d", 816), key("key_up", "d", 916)], plan))
+    # The exact near-fixed samples an independent review used to slip past the
+    # earlier lower-bound + max-min checks: fixed 110 ms holds at 300 ms gaps
+    # (one 306) against the seed 42 speed 1 plan, and fixed 55 ms holds at
+    # 150 ms gaps (one 156) against the speed 2 plan. Each hold sits inside the
+    # ±20 ms tolerance and each gap is above its planned value.
+    must_fail("a near-fixed rhythm against the seed 42 speed 1 plan", lambda: timed_measure(
+        fixed_stream(seed42_speed1["strokes"], [110] * 15, near_fixed_slow), seed42_speed1))
+    must_fail("a near-fixed rhythm against the seed 42 speed 2 plan", lambda: timed_measure(
+        fixed_stream(seed42_speed2["strokes"], [55] * 15, near_fixed_fast), seed42_speed2))
     must_fail("a hold outside the plan", lambda: timed_measure(
         [key("key_down", "a", 0), key("key_up", "a", 150),
          key("key_down", "b", 180), key("key_up", "b", 290),
@@ -175,7 +218,10 @@ def pairing_self_test():
     must_fail("a missing release around the trigger", lambda: timed_trigger_between(
         [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5,
                                    "key_held": True}], [], "a"))
-    must_fail("a trigger after the physical release", lambda: timed_trigger_between(
+    # The release reached the X server first, but the main loop still delivered
+    # down -> changed -> up. Callback order alone says "held"; the trigger's
+    # XQueryKeymap result says otherwise and must reject the sample.
+    must_fail("a queued release before the focus trigger", lambda: timed_trigger_between(
         [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5,
                                    "key_held": False},
          key("key_up", "a", 100)], [], "a"))
@@ -183,9 +229,10 @@ def pairing_self_test():
     must_fail("a cancel after the key was released", lambda: require_cancel_held(10, [50]))
     self_test_mutation_event()
     print("PASS timed-pairing-self-test: fixed rhythm (including one parked at the "
-          "longest planned gap), hold/gap drift, trigger after the physical release, "
-          "cancel after release, missing trigger/release and the original kind= "
-          "mutation conflict are rejected", flush=True)
+          "longest planned gap and the exact near-fixed seed 42 speed 1/2 samples), "
+          "hold/gap drift, a queued release before the trigger, cancel after release, "
+          "missing trigger/release and the original kind= mutation conflict are "
+          "rejected", flush=True)
 
 
 def action(text, mode, interval):
