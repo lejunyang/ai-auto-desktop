@@ -57,13 +57,14 @@ target/debug/aad --version
 
 ### 本轮核对
 
-在 `feat/x11-timed-typing@4b44f8c` 上构建并核对；重建后哈希会变，以实际构建为准：
+`aad` 与 helper 在 `feat/x11-timed-typing@4b44f8c` 上构建，`typing_plan` 在 `@91ad529` 重建；
+三次构建的源码相同（`crates/`、`plugins/` 在 `28fc6e7..91ad529` 无改动）。重建后哈希会变，以实际构建为准：
 
 | 产物 | sha256 |
 | --- | --- |
 | `plugins/linux_atspi/.build/x11_xtest_helper` | `e28509eb3a82a9d9e974099ad45f018cd18c00a0ec1e2ccc48657d4de0aaedff` |
 | `target/debug/aad` | `3d3efc89f5b65b64ca53f544a4d320dbd21c138dbb9ff5e333349a0942e8ae42` |
-| `target/debug/examples/typing_plan` | `fcfd673e402e83cc9e6262da443abf55f89f9f1bf2951ffc87761dc4a9bb1759` |
+| `target/debug/examples/typing_plan` | `301b43cb39ce449c63cfecaff5bf29a22d6d7f7f44b56fd97448d85c2ad7e626` |
 
 - `aad --version` → `aad 0.0.10`
 - `x11_xtest_helper describe` 的 `features` 含 `timed-typing-v1`、`timed-typing-correction-v1`
@@ -202,9 +203,9 @@ speed 2 时计划时长 3299→1653 ms、间隔中位 236→119 ms；seed 18 命
 helper 按设计停发并已释放（`delivered=11`、`held_released=true`）。同一构建、同一命令重跑全通过；
 这是客户端确认窗口在负载下的敏感，不是数据损坏或错投。
 
-### [待验证] 固定节奏与持按失焦的加强断言（2026-12-06）
+### 固定节奏与持按失焦的加强断言（2026-12-06 15:33 CST）
 
-独立评审指出两处验收仍可被绕过，已离线修好，尚未在独立 Xvfb 上重跑：
+独立评审指出两处验收仍可被绕过，已离线修好并在独占显示上串行重跑：
 
 - 间隔检查原为“不低于计划 + 最大最小差 ≥ 5 ms”。固定节奏停在最长计划间隔、再带一次抖动即可通过。
   现改为实际间隔与计划间隔的 Pearson 相关 ≥ 0.7。离线负例直接用本版本 seed 42 的逐笔计划：
@@ -215,8 +216,14 @@ helper 按设计停发并已释放（`delivered=11`、`held_released=true`）。
   现在夹具在切焦时查询 `XQueryKeymap` 并把 `key_held` 写进 `focus_trigger`；持按取消在发送取消前也要求键仍在按下集合里。
   离线负例保留“物理已释放但 GTK 仍给出 down→trigger→up”的样本，必须按 `key_held=false` 判失败。
 
-需要重跑的样本：`timed-focus-hold-sink`、`timed-focus-hold-sibling`、`timed-cancel-hold`，以及任一 `timed-*` 节奏样本用于确认新相关断言。
-其余六入口、seed、退格、预算与固定间隔证据可复用。重跑需重新取得 `/tmp/aad-study-gui.lock` 的明确交接，串行进行。
+重跑结果：`--group timed` 28 项通过、`checks.ndjson` 零 failure、`diagnostics.log` 零 Traceback。
+`timed-focus-hold-{sink,sibling}` 的 `focus_trigger` 均记录 `key_held=true`，trigger 落在该键按下与抬起之间；
+`timed-cancel-hold` 发送取消时 `XQueryKeymap` 含目标键（keycode 38）与 Shift（50），释放后无按键。
+近固定负例在 `timed-pairing-self-test` 中按“间隔不跟随计划”判失败；GTK 逐笔持按仍落在计划 ±20 ms。
+
+运行环境：提交 `91ad529`、`worktree_dirty=false`、`aad 3d3efc89…`、helper `e28509eb…`、
+`typing_plan 301b43cb…`、调用者 `DISPLAY=:10.0`，私有 Xvfb/D-Bus/GTK 串行，未进入 `:10`。
+原始事件与回执在 `T17/timed-negatives`。其余六入口、seed、退格、预算与固定间隔证据沿用上一轮。
 
 ## 暂缓裁决项
 
