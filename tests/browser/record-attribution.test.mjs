@@ -1381,6 +1381,115 @@ test('more than 8192 completed requests evict inputs but every group head keeps 
   }
 });
 
+test('a folded endpoint past the input cache rebuilds its head from its own evidence', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // One endpoint for every request folds them into a display group, and the
+  // 8200 completions exceed the 8192 resident input cache. The last requests
+  // lose their input, so the group that folds them is rebuilt from their own
+  // start rows and completion decisions, never the original head's template.
+  const total=8200;
+  const page=`<!doctype html><meta charset="UTF-8"><title>折叠缓存</title>
+<button id="go" type="button">重复轮询</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',async()=>{
+    const total=${total}; const chunk=10;
+    const wait=ms=>new Promise(r=>setTimeout(r,ms));
+    for(let i=0;i<total;i+=chunk){
+      const calls=[];
+      for(let j=i;j<Math.min(i+chunk,total);j++) calls.push(fetch('/api/same',{method:'POST'}).then(r=>r.json()));
+      await Promise.all(calls);
+      await wait(20);
+    }
+    document.getElementById('status').textContent='done';
+  });
+</script>`;
+  const server=(req,res)=>{
+    if(req.url==='/api/same'){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"state":"waiting"}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'folded-evict');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','180'],env,180_000);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('all requests served',()=>f.cdp.eval("document.getElementById('status').textContent==='done'"),150000);
+    await delay(1500);
+    await ok(['browser','record','stop','--out',out],env,180_000);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+
+    const starts=(await jsonl(join(out,'evidence','network-requests.jsonl'))).filter(r=>r.phase==='start');
+    assert.equal(starts.length,total,`the persisted log keeps every request start`);
+    const ownStack=new Map(starts.map(row=>[row.ref,row.stack_ref]));
+    for(const [ref,stack] of ownStack){
+      assert.equal(stack,'stack-'+ref.slice(4),`start ${ref} did not keep its own stack`);
+    }
+    // Every request keeps an attribution row that names it and cites its own
+    // stack, whether it was re-decided or evicted.
+    const latest=new Map();
+    for(const row of await jsonl(join(out,'evidence','attribution.jsonl'))){
+      const ref=row.request_ref;
+      if(!ref) continue;
+      const revision=row.revision??1;
+      if(!latest.has(ref)||revision>=(latest.get(ref).revision??1)) latest.set(ref,row);
+    }
+    for(const [ref,stack] of ownStack){
+      const row=latest.get(ref);
+      assert.ok(row,`no attribution row for ${ref}`);
+      assert.equal(row.request_ref,ref,JSON.stringify(row));
+      assert.ok((row.evidence_refs||[]).includes(stack),
+        `${ref} attribution cites ${JSON.stringify(row.evidence_refs)} instead of ${stack}`);
+    }
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    let memberTotal=0,evictedGroups=0;
+    for(const group of network){
+      memberTotal+=group.member_count??group.count??1;
+      const head=group.id;
+      assert.ok(head.startsWith('req-'),JSON.stringify(group));
+      assert.equal(group.attribution?.request_ref,head,JSON.stringify(group));
+      if(group.stack_ref){
+        assert.equal(group.stack_ref,'stack-'+head.slice(4),`group ${head} borrowed a stack`);
+        assert.ok((group.attribution?.evidence_refs||[]).includes(group.stack_ref),
+          `group ${head} stack ${group.stack_ref} missing from its own evidence ${JSON.stringify(group.attribution?.evidence_refs)}`);
+      }
+      if((group.attribution?.reasons||[]).includes('revision_evicted')){
+        evictedGroups++;
+        // The evicted members become their own group head. It must keep its
+        // own stack and drop the template's borrowed initiator.
+        assert.equal(group.stack_ref,'stack-'+head.slice(4),`evicted head ${head} borrowed a stack`);
+        assert.equal(group.initiator,null,`evicted head ${head} kept the template initiator`);
+      }
+    }
+    assert.equal(memberTotal,total,`the groups account for every request`);
+    assert.ok(evictedGroups>0,`the run must exceed the 8192 resident input cache`);
+    const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8'));
+    assert.ok(manifest.request_attribution.counts.evicted_attributions>0,JSON.stringify(manifest.request_attribution));
+    const summary=await ok(['browser','record','summary','--out',out],env,180_000);
+    assert.equal(summary.needs_review,true,JSON.stringify(summary));
+    assert.equal(summary.evidence_integrity?.complete,false,JSON.stringify(summary.evidence_integrity));
+    assert.deepEqual(summary.evidence_integrity?.problems,[],JSON.stringify(summary.evidence_integrity));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('a page-load timer sharing a product key with a button stays a root candidate only', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
