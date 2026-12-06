@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
-import {chmod,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {chmod,cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -2178,9 +2178,11 @@ test('a page-load timer sharing a product key with a button stays a root candida
   };
   const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
   let recorder;
+  const evidenceDir=process.env.AAD_TEST_EVIDENCE_DIR;
+  let out;
   try {
     env.AAD_CDP_PORT=String(f.port);
-    const out=join(env.AAD_RECORDINGS_DIR,'timer-shared-key');
+    out=join(env.AAD_RECORDINGS_DIR,'timer-shared-key');
     recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
     await until('recorder ready',async()=>{
       const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
@@ -2234,6 +2236,17 @@ test('a page-load timer sharing a product key with a button stays a root candida
     const saveGroup=network.find(r=>String(r.request?.url||'').endsWith('/api/save'));
     const tickGroup=network.find(r=>String(r.request?.url||'').includes('/api/tick'));
     assert.ok(saveGroup&&tickGroup,JSON.stringify(network.map(r=>r.request?.url)));
+    // Persist the raw server/page truth before any attribution verdict, so the
+    // failing pre-fix build still leaves its times and projected groups.
+    if(evidenceDir){
+      await mkdir(evidenceDir,{recursive:true});
+      await writeFile(join(evidenceDir,'observations.json'),JSON.stringify({
+        head:process.env.AAD_TEST_HEAD||null,
+        aad,aad_sha256:process.env.AAD_TEST_SHA256||null,
+        server_requests:requests,page:pageLog,first_gap_ms:firstGap,
+        save_group:saveGroup,tick_group:tickGroup,
+      },null,2));
+    }
     assert.equal(saveGroup.attribution?.state,'assigned',JSON.stringify(saveGroup.attribution));
     assert.ok(saveGroup.attribution?.step_id!=null,JSON.stringify(saveGroup.attribution));
     assert.equal(tickGroup.count,4,JSON.stringify(tickGroup));
@@ -2276,6 +2289,53 @@ test('a page-load timer sharing a product key with a button stays a root candida
       assert.equal(decision.final,true,JSON.stringify(decision));
       assert.equal(decision.state,'unassigned',JSON.stringify(decision));
       assert.equal(decision.step_id,null,JSON.stringify(decision));
+      // Every timer request, not only the folded head, keeps the POST as an
+      // auxiliary root candidate and never as its step.
+      assert.deepEqual(decision.root_candidates,[saveGroup.id],JSON.stringify(decision));
+      assert.ok((decision.reasons||[]).includes('polling_root_candidate'),JSON.stringify(decision));
+    }
+
+    // The first timer's persisted clock interval must sit inside the button
+    // intent's approved window: that is the condition that would have made it
+    // assignable if its own initiator were not a timer. The interval is read
+    // back from the start row, not recomputed from page time.
+    const intents=await evidence(out,'intent.jsonl');
+    const buttonIntent=beginIntentFor(intents,saveFinal.step_id);
+    assert.ok(buttonIntent,'the button POST step must link to a begin intent');
+    assert.equal(buttonIntent.clock_status,'mapped',JSON.stringify(buttonIntent));
+    assert.equal(typeof buttonIntent.mapped_lo_ms,'number',JSON.stringify(buttonIntent));
+    assert.equal(typeof buttonIntent.mapped_hi_ms,'number',JSON.stringify(buttonIntent));
+    const firstTickStart=tickStarts.slice().sort((a,b)=>a.started_ms-b.started_ms)[0];
+    assert.ok(firstTickStart,'the first timer request must persist a start row');
+    assert.equal(firstTickStart.clock_status,'mapped',JSON.stringify(firstTickStart));
+    assert.equal(typeof firstTickStart.mapped_lo_ms,'number',JSON.stringify(firstTickStart));
+    assert.equal(typeof firstTickStart.mapped_hi_ms,'number',JSON.stringify(firstTickStart));
+    const window=firstTickStart.stack_async===true?2000:250;
+    assert.ok(firstTickStart.mapped_hi_ms>=buttonIntent.mapped_lo_ms,
+      `the first timer starts before the button intent: ${JSON.stringify({firstTickStart,buttonIntent})}`);
+    assert.ok(firstTickStart.mapped_lo_ms<=buttonIntent.mapped_hi_ms+window,
+      `the first timer is outside the button's approved window: ${JSON.stringify({firstTickStart,buttonIntent,window})}`);
+    // The first timer's own decision keeps the button as a candidate only.
+    const firstTickDecision=finalByRef.get(firstTickStart.ref);
+    assert.ok(firstTickDecision,`the first timer ${firstTickStart.ref} must have a final decision`);
+    assert.ok((firstTickDecision.candidates||[]).some(c=>c.intent_ref===buttonIntent.ref),
+      `the first timer's candidates must include the button intent: ${JSON.stringify(firstTickDecision.candidates)}`);
+
+    // The folded group head projects the head request's own highest final
+    // revision and lists every folded timer request as a member.
+    const tickHead=await finalDecision(out,tickGroup.id);
+    assert.ok(tickRefs.has(tickHead.request_ref),JSON.stringify(tickHead));
+    assert.equal(tickGroup.count,4,JSON.stringify(tickGroup));
+    assert.equal(tickGroup.members?.length,4,JSON.stringify(tickGroup));
+    assert.equal(new Set(tickGroup.members).size,4,JSON.stringify(tickGroup.members));
+    for(const member of tickGroup.members) assert.ok(tickRefs.has(member),JSON.stringify(tickGroup.members));
+    if(evidenceDir){
+      await writeFile(join(evidenceDir,'verdict.json'),JSON.stringify({
+        save_final:saveFinal,tick_head:tickHead,
+        button_intent:buttonIntent,first_tick_start:firstTickStart,
+        approved_window:{window_ms:window,lo_ms:buttonIntent.mapped_lo_ms,hi_ms:buttonIntent.mapped_hi_ms},
+        first_tick_candidates:firstTickDecision.candidates,
+      },null,2));
     }
 
     // Walkthrough: the POST under its step, the timer only in the unassigned
@@ -2299,9 +2359,22 @@ test('a page-load timer sharing a product key with a button stays a root candida
     const annotations=JSON.stringify(workflow.metadata?.annotations?.request_wait_candidates||{});
     assert.ok(!annotations.includes('/api/tick'),annotations);
     assert.ok(annotations.includes('/api/save'),annotations);
+    // The derived steps and the saved workflow live outside the recording
+    // directory, so keep them next to it for offline review.
+    if(evidenceDir){
+      await writeFile(join(evidenceDir,'steps-output.json'),JSON.stringify(answer,null,2));
+      await cp(workflowPath,join(evidenceDir,'workflow.json'));
+    }
   } finally {
     if(recorder) await recorder;
     await f.close();
+    // Keep the whole recording (clocks, initiator, network, attribution,
+    // walkthrough, steps, saved workflow) for offline review before the temp
+    // root is removed.
+    if(evidenceDir&&out){
+      await mkdir(evidenceDir,{recursive:true});
+      await cp(out,join(evidenceDir,'recording'),{recursive:true,force:true});
+    }
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
