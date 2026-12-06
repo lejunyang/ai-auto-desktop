@@ -209,6 +209,23 @@ fn request_clock(record: &Value) -> clock::ClockEvidence {
 fn wire(page: &str, session: &str, request: &str) -> String {
     format!("{page}:{session}:{request}")
 }
+/// The numeric part of a `req-N` request ref, for a stable tie-break when two
+/// requests share a start millisecond.
+fn numeric_ref(reference: &str) -> u64 {
+    reference
+        .trim_start_matches("req-")
+        .parse::<u64>()
+        .unwrap_or(0)
+}
+/// The fallback attribution for a request whose completion-time row is missing
+/// from the journal. It names only the request itself and claims no evidence.
+fn revision_unavailable(reference: &str) -> Value {
+    json!({"state":"unassigned","confidence":"none","step_id":null,
+        "request_ref":reference,"reasons":["revision_unavailable"],
+        "evidence_refs":[],"candidates":[],"candidates_total":0,
+        "candidates_truncated":false,"policy_version":attribution::POLICY_VERSION,
+        "revision":1,"final":false})
+}
 /// Intent identity is page + CDP session + document + source sequence, so a
 /// completion in one document cannot link an intent from another.
 fn intent_key(page: &str, session: &str, document: &str, sequence: u64) -> String {
@@ -380,7 +397,7 @@ const REQUEST_INPUT_LIMIT: usize = 8192;
 /// The record fields a later attribution revision reads. Keeping only these
 /// avoids retaining response bodies twice while still letting each request be
 /// re-decided from its own time, stack and intent links.
-const REQUEST_INPUT_KEYS: [&str; 16] = [
+const REQUEST_INPUT_KEYS: [&str; 21] = [
     "page_id",
     "session",
     "frame_id",
@@ -391,6 +408,11 @@ const REQUEST_INPUT_KEYS: [&str; 16] = [
     "mapped_lo_ms",
     "mapped_hi_ms",
     "clock_status",
+    "clock_version",
+    "clock_sample_ref",
+    "clock_source",
+    "clock_source_identity",
+    "clock_source_ms",
     "source_timestamp",
     "stack_ref",
     "stack_status",
@@ -627,7 +649,7 @@ impl Recorder {
             "request_attribution":{
                 "schema":1,
                 "policy_version":attribution::POLICY_VERSION,
-                "files":["evidence/intent.jsonl","evidence/clocks.jsonl","evidence/initiator.jsonl","evidence/stack-queries.jsonl","evidence/messages.jsonl","evidence/attribution.jsonl","evidence/network-requests.jsonl"],
+                "files":["evidence/intent.jsonl","evidence/clocks.jsonl","evidence/initiator.jsonl","evidence/stack-queries.jsonl","evidence/messages.jsonl","evidence/attribution.jsonl","evidence/network-requests.jsonl","evidence/request-index.jsonl"],
                 "counts":{"intents":self.intents.len(),"stacks":self.stacks,"messages":self.messages,"requests":self.network_sequence,"groups":self.groups.records.len(),"evicted_attributions":self.evicted_attributions},
                 "evidence_complete":self.interruption.is_none() && self.gaps == 0 && self.evicted_attributions == 0
             },
@@ -2307,7 +2329,8 @@ impl Recorder {
     fn finalize_attributions(&mut self) -> Result<()> {
         // Group lines already on disk plus groups still buffered give the
         // request/response/body display template. Member-level inputs come from
-        // the per-request index, never from the group head.
+        // the persisted per-request log, never from the bounded display list or
+        // the group head.
         let mut groups: Vec<Value> =
             std::fs::read_to_string(self.storage.root.join("evidence/network.jsonl"))
                 .ok()
@@ -2320,61 +2343,161 @@ impl Recorder {
         groups.extend(self.groups.records.values().cloned());
         self.groups = network::Groups::new();
 
-        let mut records: Vec<Value> = Vec::new();
+        // Every request that was started, from the per-request phase log. This
+        // is the complete ref set; the group `members` list is only a bounded
+        // view.
+        let start_rows: BTreeMap<String, Value> = self
+            .read_jsonl_lenient("evidence/network-requests.jsonl")
+            .into_iter()
+            .filter(|row| row["phase"] == "start")
+            .filter_map(|row| {
+                let reference = row["ref"].as_str()?.to_string();
+                Some((reference, row))
+            })
+            .collect();
+        // The request-to-group relation is persisted at completion so a group
+        // that folded more than `MAX_MEMBERS` requests can still enumerate all
+        // of them after a flush.
+        let index: BTreeMap<String, String> = self
+            .read_jsonl_lenient("evidence/request-index.jsonl")
+            .into_iter()
+            .filter_map(|row| {
+                let reference = row["ref"].as_str()?.to_string();
+                let group = row["group_ref"].as_str()?.to_string();
+                Some((reference, group))
+            })
+            .collect();
+        // Each request's own completion-time decision, so an evicted input can
+        // still restore its own refs instead of borrowing the group head.
+        let mut prior: BTreeMap<String, Value> = BTreeMap::new();
+        for row in self.read_jsonl_lenient("evidence/attribution.jsonl") {
+            let Some(reference) = row["request_ref"].as_str().map(str::to_string) else {
+                continue;
+            };
+            let revision = row["revision"].as_u64().unwrap_or(1);
+            let newer = prior
+                .get(&reference)
+                .map(|old| revision >= old["revision"].as_u64().unwrap_or(1))
+                .unwrap_or(true);
+            if newer {
+                prior.insert(reference, row);
+            }
+        }
+
+        // Index groups by their stable head ref and by every visible member.
+        let mut group_by_head: BTreeMap<String, Value> = BTreeMap::new();
+        let mut member_head: BTreeMap<String, String> = BTreeMap::new();
         for group in groups {
-            let members: Vec<String> = group["members"]
-                .as_array()
-                .map(|members| {
-                    members
-                        .iter()
-                        .filter_map(|member| member.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    group["id"]
-                        .as_str()
-                        .map(|id| vec![id.to_string()])
-                        .unwrap_or_default()
+            let Some(head) = group["id"].as_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some(members) = group["members"].as_array() {
+                for member in members.iter().filter_map(Value::as_str) {
+                    member_head.insert(member.to_string(), head.clone());
+                }
+            }
+            group_by_head.insert(head, group);
+        }
+
+        // Union of every known ref: persisted starts, index rows, visible
+        // members and group heads. Missing a ref here would silently drop a
+        // request from the final projection.
+        let mut refs: HashSet<String> = start_rows.keys().cloned().collect();
+        refs.extend(index.keys().cloned());
+        refs.extend(member_head.keys().cloned());
+        refs.extend(group_by_head.keys().cloned());
+        let mut refs: Vec<String> = refs.into_iter().collect();
+        refs.sort_by_key(|reference| {
+            let started = start_rows
+                .get(reference)
+                .and_then(|row| row["started_ms"].as_u64())
+                .unwrap_or(0);
+            (started, numeric_ref(reference))
+        });
+
+        let mut records: Vec<Value> = Vec::new();
+        let mut no_template = 0usize;
+        for reference in refs {
+            let head = index
+                .get(&reference)
+                .cloned()
+                .or_else(|| member_head.get(&reference).cloned())
+                .or_else(|| {
+                    group_by_head
+                        .contains_key(&reference)
+                        .then(|| reference.clone())
                 });
-            for member in members {
-                let mut record = group.clone();
-                record["id"] = json!(member);
-                record["count"] = json!(1);
-                record["member_count"] = json!(1);
-                record["members"] = json!([member]);
-                record["members_truncated"] = json!(false);
-                match self.request_inputs.get(&member).and_then(Value::as_object) {
-                    Some(input) => {
-                        for (key, value) in input {
-                            record[key] = value.clone();
-                        }
-                        self.attribute(&mut record);
-                        record["attribution"]["revision"] = json!(2);
-                        record["attribution"]["final"] = json!(true);
+            let Some(template) = head.and_then(|head| group_by_head.get(&head)) else {
+                // The request was started but its display template is missing
+                // (legacy directory or truncated group). Keep the gap visible
+                // instead of fabricating a request row.
+                no_template += 1;
+                continue;
+            };
+            let mut record = template.clone();
+            record["id"] = json!(reference);
+            record["count"] = json!(1);
+            record["member_count"] = json!(1);
+            record["members"] = json!([reference]);
+            record["members_truncated"] = json!(false);
+            // Restore this request's own start time and clock identity even when
+            // its full decision input was evicted.
+            if let Some(start) = start_rows.get(&reference) {
+                for key in [
+                    "started_ms",
+                    "source_timestamp",
+                    "clock_status",
+                    "clock_version",
+                    "clock_sample_ref",
+                    "clock_source",
+                    "clock_source_identity",
+                    "clock_source_ms",
+                    "mapped_lo_ms",
+                    "mapped_hi_ms",
+                ] {
+                    if let Some(value) = start.get(key) {
+                        record[key] = value.clone();
                     }
-                    None => {
-                        // The input was evicted under the resident bound. Keep
-                        // the request visible but do not claim a revision that
-                        // was never computed for this exact request.
-                        record["attribution"]["revision"] = json!(1);
-                        record["attribution"]["final"] = json!(false);
-                        if let Some(reasons) = record["attribution"]["reasons"].as_array_mut() {
+                }
+            }
+            match self
+                .request_inputs
+                .get(&reference)
+                .and_then(Value::as_object)
+            {
+                Some(input) => {
+                    for (key, value) in input {
+                        record[key] = value.clone();
+                    }
+                    self.attribute(&mut record);
+                    record["attribution"]["revision"] = json!(2);
+                    record["attribution"]["final"] = json!(true);
+                }
+                None => {
+                    // The input was evicted under the resident bound. Restore
+                    // this request's own completion-time decision, never the
+                    // group head's, and report that it was not re-decided.
+                    let mut own = prior
+                        .get(&reference)
+                        .cloned()
+                        .unwrap_or_else(|| revision_unavailable(&reference));
+                    if own["final"].as_bool() != Some(true) {
+                        own["final"] = json!(false);
+                        if let Some(reasons) = own["reasons"].as_array_mut() {
                             reasons.push(json!("revision_evicted"));
                         }
                     }
+                    record["step_id"] = own["step_id"].clone();
+                    record["association"] = own["state"].clone();
+                    record["attribution"] = own;
                 }
-                records.push(record);
             }
+            records.push(record);
         }
         records.sort_by_key(|record| {
             (
                 record["started_ms"].as_u64().unwrap_or(0),
-                record["id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_start_matches("req-")
-                    .parse::<u64>()
-                    .unwrap_or(0),
+                numeric_ref(record["id"].as_str().unwrap_or("")),
             )
         });
         // A timer callback is not assigned on its own stack. Once every request
@@ -2382,13 +2505,17 @@ impl Recorder {
         // is recorded as a candidate root for review, but never promoted: the
         // shared object does not show that this action started the timer.
         network::mark_polling_root_candidates(&mut records);
+        // Only a re-decided member appends a new journal revision; an evicted
+        // member's completion-time row is already on disk and must not be
+        // duplicated or overwritten.
         let journal: Vec<Value> = records
             .iter()
+            .filter(|record| record["attribution"]["revision"] == 2)
             .map(|record| record["attribution"].clone())
             .collect();
         let mut rebuilt = network::Groups::new();
         for record in records {
-            rebuilt.add(record);
+            let _ = rebuilt.add(record);
         }
         let final_groups = rebuilt.take();
         let values: Vec<Value> = final_groups.values().cloned().collect();
@@ -2397,8 +2524,24 @@ impl Recorder {
             self.storage.append("evidence/attribution.jsonl", &entry)?;
         }
         self.groups.records = final_groups;
+        if no_template > 0 {
+            self.gap("request_template_missing", json!({"requests":no_template}))?;
+        }
         self.rebuild_step_network();
         Ok(())
+    }
+
+    /// Read a JSONL evidence file without failing the whole finalization on a
+    /// corrupt line; the integrity check reports the corruption at read time.
+    fn read_jsonl_lenient(&self, name: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.storage.root.join(name))
+            .ok()
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Rebuild each step's request summary from the final projection, so a
@@ -2439,10 +2582,19 @@ impl Recorder {
         self.remember_input(&record);
         self.storage
             .append("evidence/attribution.jsonl", &record["attribution"])?;
+        let request_ref = record["id"].as_str().unwrap_or("").to_string();
+        let wire_key = record["wire_key"].clone();
         if self.options.redact_network {
             network::redact(&mut record);
         }
-        self.groups.add(record);
+        let group_ref = self.groups.add(record);
+        // The group's member list is bounded for display. Persist the full
+        // request-to-group relation here so the stop-time revision can enumerate
+        // every request, not only the ones that fit in the list.
+        self.storage.append(
+            "evidence/request-index.jsonl",
+            &json!({"ref":request_ref,"group_ref":group_ref,"wire_key":wire_key,"hop":0}),
+        )?;
         if self.groups.records.len() >= 256 || self.groups.bytes >= 8 * 1024 * 1024 {
             self.flush_network()?;
         }
@@ -2800,10 +2952,16 @@ impl Recorder {
         for (_, mut request) in pending {
             request.record["body_status"] = json!("session_ended_before_completion");
             self.remember_input(&request.record);
+            let request_ref = request.record["id"].as_str().unwrap_or("").to_string();
+            let wire_key = request.record["wire_key"].clone();
             if self.options.redact_network {
                 network::redact(&mut request.record);
             }
-            self.groups.add(request.record);
+            let group_ref = self.groups.add(request.record);
+            self.storage.append(
+                "evidence/request-index.jsonl",
+                &json!({"ref":request_ref,"group_ref":group_ref,"wire_key":wire_key,"hop":0}),
+            )?;
         }
         // An intent with no completion is an aborted or unobserved press; keep
         // that outcome in the evidence journal instead of inventing an action.

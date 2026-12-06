@@ -512,7 +512,10 @@ impl Groups {
         }
     }
 
-    pub fn add(&mut self, mut record: Value) {
+    /// Fold one request into its display group and return the group head's
+    /// request ref. The head ref is stable in `network.jsonl`, so the caller can
+    /// persist a per-request index that survives the bounded `members` list.
+    pub fn add(&mut self, mut record: Value) -> String {
         let stream = json!([
             record["page_id"],
             record["session"],
@@ -550,6 +553,7 @@ impl Groups {
                 .records
                 .get_mut(previous_key.as_ref().unwrap())
                 .unwrap();
+            let head = previous["id"].as_str().unwrap_or("").to_string();
             let count = previous["count"].as_u64().unwrap_or(1) + 1;
             previous["count"] = json!(count);
             previous["member_count"] = json!(count);
@@ -566,6 +570,11 @@ impl Groups {
                     previous["members_truncated"] = json!(true);
                 }
             }
+            // Polling is a property of the endpoint, not of the group that saw
+            // the sample, so refresh every group of this endpoint after each
+            // request.
+            self.apply_polling(&endpoint, &polling);
+            head
         } else {
             record["count"] = json!(1);
             record["member_count"] = json!(1);
@@ -574,6 +583,7 @@ impl Groups {
             record["members_truncated"] = json!(false);
             self.sequence += 1;
             let key = self.sequence.to_string();
+            let head = record["id"].as_str().unwrap_or("").to_string();
             self.bytes += record.to_string().len();
             self.last.insert(stream, key.clone());
             self.records.insert(key.clone(), record);
@@ -581,10 +591,12 @@ impl Groups {
                 .entry(endpoint.clone())
                 .or_default()
                 .push(key);
+            // Polling is a property of the endpoint, not of the group that saw
+            // the sample, so refresh every group of this endpoint after each
+            // request.
+            self.apply_polling(&endpoint, &polling);
+            head
         }
-        // Polling is a property of the endpoint, not of the group that saw the
-        // sample, so refresh every group of this endpoint after each request.
-        self.apply_polling(&endpoint, &polling);
     }
     pub fn take(&mut self) -> BTreeMap<String, Value> {
         self.last.clear();
