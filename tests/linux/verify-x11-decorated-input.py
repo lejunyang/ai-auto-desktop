@@ -182,21 +182,29 @@ def drag_fixture(icon, role="both", obstructed=False, second_dnd=None):
         if second_dnd:
             # A second same-client, post-press, input-capable DND window. GTK
             # only ignores its own drag window, so two of them must be refused
-            # rather than both skipped as feedback.
-            source_origin = item.get_window().get_origin()
-            slot_origin = slot.get_window().get_origin()
+            # rather than both skipped as feedback. Centre it on the real
+            # release point (the slot centre) or on the held path so the
+            # sample obstructs what its name claims.
+            def window_center(widget):
+                origin = widget.get_window().get_origin()
+                allocation = widget.get_allocation()
+                return (origin.x + allocation.width // 2,
+                        origin.y + allocation.height // 2)
+
             if second_dnd == "destination":
-                x, y = slot_origin.x - 20, slot_origin.y - 20
+                centre = window_center(slot)
             else:
-                x = (source_origin.x + slot_origin.x) // 2 - 40
-                y = (source_origin.y + slot_origin.y) // 2 - 40
+                start = window_center(item)
+                end = window_center(slot)
+                centre = ((start[0] + end[0]) // 2, (start[1] + end[1]) // 2)
+            size = 120
             second = Gtk.Window(type=Gtk.WindowType.POPUP)
             second.set_decorated(False)
             second.set_accept_focus(False)
             second.set_focus_on_map(False)
             second.set_skip_taskbar_hint(True)
-            second.set_default_size(80, 80)
-            second.move(x, y)
+            second.set_default_size(size, size)
+            second.move(centre[0] - size // 2, centre[1] - size // 2)
             second.show_all()
 
             def tag():
@@ -204,7 +212,7 @@ def drag_fixture(icon, role="both", obstructed=False, second_dnd=None):
                 if window_ is None:
                     return True
                 window_.input_shape_combine_region(
-                    cairo.Region(cairo.RectangleInt(0, 0, 80, 80)), 0, 0)
+                    cairo.Region(cairo.RectangleInt(0, 0, size, size)), 0, 0)
                 subprocess.run(
                     ["xprop", "-id", str(GdkX11.X11Window.get_xid(window_)),
                      "-f", "_NET_WM_WINDOW_TYPE", "32a", "-set",
@@ -248,8 +256,16 @@ def drag_fixture(icon, role="both", obstructed=False, second_dnd=None):
         if not stream.readline():
             Gtk.main_quit()
             return False
-        print(json.dumps({"drops": drops, "placements": placements, "source": len(source.get_children()),
-                          "destination": row.get_parent() == destination}), flush=True)
+        state = {"drops": drops, "placements": placements,
+                 "source": len(source.get_children()),
+                 "destination": row.get_parent() == destination}
+        if second is not None and second.get_window() is not None:
+            origin = second.get_window().get_origin()
+            allocation = second.get_allocation()
+            state["second"] = {"x": origin.x, "y": origin.y,
+                               "width": allocation.width,
+                               "height": allocation.height}
+        print(json.dumps(state), flush=True)
         return True
 
     item.connect("drag-begin", begin)
