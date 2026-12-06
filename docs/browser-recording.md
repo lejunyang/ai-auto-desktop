@@ -188,6 +188,12 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 带 `--wait-name` 打下的已绑定检查点会按录制顺序变成一次只读等待：在两次动作之间读该元素的 `present`，期望为 `true`，预算用 `--within-ms`。等待只在两次操作之间生成一次，不会把两侧的相邻动作归并到一起。预算内元素没出现时该步骤以 `STEP.CHECK_FAILED` 失败，后续操作不执行。检查点损坏或仍生效的绑定失败会让整次转换失败并给出源行，`--save` 也不会覆盖已有录制或工作流；已被后续成功标记取代的失败声明列在 `skipped` 里。
 
+### 请求归属与“等待某个请求完成”的候选
+
+录制器按动作意图的时间窗和脚本 initiator（含异步父链）判断请求属于哪一步，结果写入 `evidence/attribution.jsonl`，请求详情写入 `evidence/network.jsonl`。只有证据支持时才标 `assigned`，本版最高为 `medium`；时间窗外的后台请求、跨 frame 但缺少可核查消息来源的请求、以及与多个动作无法区分的请求，分别标 `unassigned` / `ambiguous`，不会硬塞给最近一步。`walkthrough.md` 在每步下列出方法、完整地址、状态、生命周期和是否轮询；未归属和歧义请求单列，并保留 `req-*` 证据引用。旧录制没有这些证据，按 `legacy` 说明，原动作和显式检查点照旧。
+
+`aad browser record steps` 会把归属为 `assigned`、置信度 `medium`、生命周期 `finished` 的 XHR/Fetch 请求，作为 `request_wait_candidates` 附在最终回放步骤上，每步最多 8 项。候选只是建议，写明匹配的方法和完整 URL、完成条件 `loadingFinished`、失败即失败、默认 5 秒超时，以及 `business_completion:false`。轮询类请求也会生成候选，但带 `polling_requires_page_checkpoint`，表示传输结束不等于业务就绪。`--save` 会把候选保留在 Recording 的步骤里，并写入 Workflow 的 `metadata.annotations.request_wait_candidates`。当前 `aad run` 不会自动等待：人/AI 按 `request_refs` 核对证据后显式改写工作流才会生效。HTTP 200 不代表业务完成，业务就绪仍用 `mark --wait-name`、`read` 和 `expect`。
+
 ### 画布上的对象移动后，仍点击同一个对象
 
 录制器只为主文档画布上的可信、无修饰键左键点击导出 `click_object`。有 `data-aad-scene` 的编辑器画布按点击时发布的对象框核对命中，保存唯一的稳定 `id`。即使两个对象同名、后来互换位置或改名，只要编辑器保持该 ID，回放仍能定位它。
