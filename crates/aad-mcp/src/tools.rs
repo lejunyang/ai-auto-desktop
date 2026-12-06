@@ -2186,6 +2186,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn invalid_typo_modes_are_refused_before_saving_or_running_steps() {
+        let store = ScratchStore::new("invalid-typing-save");
+        for (mode, text) in [("unicode", "abc"), ("keys", "你好"), ("keys", "a\nb")] {
+            let step = json!({
+                "app":{"provider":"desktop.linux_atspi","title":"typing fixture"},
+                "locator":{"role":"entry","name":"Editor"},
+                "action":{"type":"type_text","text":text,"mode":mode,"input_timing":{"typo_correction":true}}
+            });
+            let args = json!({"name":"invalid", "steps":[step]});
+            let error = call_without_driver("save_workflow", &args).unwrap_err();
+            let error: Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(error["code"], "STEP.INVALID");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("typo_correction"));
+            let error = run_inline(
+                &stub_session(),
+                &json!({"steps":[step]}),
+                &aad_runtime::CancellationToken::new(),
+            )
+            .unwrap_err();
+            let error: Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(error["code"], "STEP.INVALID");
+            assert_eq!(std::fs::read_dir(&store.directory).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn structured_actions_survive_the_mcp_save_and_describe_round_trip() {
         let store = ScratchStore::new("structured-save");
         let app = json!({"provider": "desktop.windows_uia", "process": "fixture.exe"});
@@ -2224,12 +2253,17 @@ pub(crate) mod tests {
                         "app":{"provider":"desktop.linux_atspi","title":"wheel fixture"},
                         "locator":{"role":"scroll_pane","name":"Target list"},
                         "action":{"type":"scroll","direction":"right","notches":5,"fraction":{"fx":0.25,"fy":0.75},"input_timing":{"seed":42,"speed":2.0}}
+                    },
+                    {
+                        "app": {"provider":"desktop.linux_atspi", "title":"typing fixture"},
+                        "locator": {"role":"entry", "name":"Editor"},
+                        "action": {"type":"type_text", "text":"AaLLoo!!, .? Zz", "mode":"keys", "input_timing":{"seed":18,"speed":1,"typo_correction":true}}
                     }
                 ]
             }),
         )
         .expect("save structured actions");
-        assert_eq!(saved["executed_steps"], 5);
+        assert_eq!(saved["executed_steps"], 6);
         assert!(saved["recording_path"].is_string());
 
         let stored: Value = serde_json::from_str(
@@ -2255,14 +2289,14 @@ pub(crate) mod tests {
             aad_control::steps::steps_of(&recording)
                 .expect("steps")
                 .len(),
-            5
+            6
         );
 
         let described =
             call_without_driver("describe_workflow", &json!({"name": "structured_actions"}))
                 .expect("describe structured actions");
         let actions = described["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 5);
+        assert_eq!(actions.len(), 6);
         assert_eq!(actions[0]["action"], "key");
         assert_eq!(actions[0]["app"]["process"], "fixture.exe");
         assert_eq!(actions[0]["parameters"]["keys"], json!(["ctrl", "a"]));
@@ -2284,6 +2318,16 @@ pub(crate) mod tests {
         );
         assert_eq!(actions[4]["parameters"]["direction"], "right");
         assert_eq!(actions[4]["parameters"]["notches"], 5);
+        let options = json!({"seed":18,"speed":1,"typo_correction":true});
+        assert_eq!(actions[5]["parameters"]["input_timing"], options);
+        assert_eq!(
+            stored["steps"][5]["with"]["step"]["action"]["input_timing"],
+            options
+        );
+        assert_eq!(
+            stored["steps"][5]["with"]["step"]["locator"]["name"],
+            "Editor"
+        );
     }
 
     #[test]

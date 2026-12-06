@@ -16,7 +16,7 @@ impl Backend for Fixture {
     fn capabilities(&self) -> Vec<String> {
         vec!["click".into(), "type_text".into()]
     }
-    fn check_input_timing(&self, _: &Value, _: &Action) -> Result<()> {
+    fn check_input_timing(&self, _: InputTiming) -> Result<()> {
         Ok(())
     }
     fn check_action_support(&self, _: &Value, _: &Action, _: bool) -> Result<()> {
@@ -67,6 +67,14 @@ fn clicks_and_typing_record_the_same_receipt_on_success_and_interruption() {
             json!({"type":"type_text","text":"abc","input_timing":{"interval_ms":50}}),
             json!({"schedule":"fixed_interval_v1","interval_ms":50,"strokes":3,
                 "planned_ms":100,"actual_ms":101,"late_strokes":0}),
+            json!({"unit":"codepoint","delivered":3,"total":3,"released":true}),
+        ),
+        (
+            json!({"type":"type_text","text":"abc","mode":"keys",
+                "input_timing":{"speed":1,"seed":42}}),
+            json!({"schedule":"timed_typing_v1","planner_version":2,"seed":42,
+                "speed":1.0,"strokes":3,"planned_ms":460,"actual_ms":480,
+                "late_strokes":0,"held_released":true}),
             json!({"unit":"codepoint","delivered":3,"total":3,"released":true}),
         ),
     ] {

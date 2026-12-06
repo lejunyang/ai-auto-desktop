@@ -121,6 +121,45 @@ fn fixed_type_interval_is_opt_in_and_rejected_before_an_unsupported_provider_dis
 }
 
 #[test]
+fn human_typing_rejects_unavailable_providers_and_invalid_correction() {
+    let (session, backend) = fixture(true, Duration::ZERO);
+    let target = observed(&session);
+    for (mode, text, timing, code, message) in [
+        (
+            "unicode",
+            "text",
+            json!({}),
+            "CONTROL.ACTION_UNSUPPORTED",
+            "human typing rhythm",
+        ),
+        (
+            "unicode",
+            "text",
+            json!({"typo_correction":true}),
+            "CONTROL.INVALID_REQUEST",
+            "mode=keys",
+        ),
+        (
+            "keys",
+            "文本",
+            json!({"typo_correction":true}),
+            "CONTROL.INVALID_REQUEST",
+            "ASCII text",
+        ),
+    ] {
+        let operation = serde_json::from_value(json!({
+            "method": "act", "target": target,
+            "action": {"type":"type_text", "text":text, "mode":mode, "input_timing":timing},
+        }))
+        .unwrap();
+        let error = call(&session, operation).error.unwrap();
+        assert_eq!(error["code"], code);
+        assert!(error["message"].as_str().unwrap().contains(message));
+    }
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn targets_are_session_bound_consumed_and_not_replayable() {
     let (a, backend) = fixture(true, Duration::ZERO);
     let (b, _) = fixture(true, Duration::ZERO);

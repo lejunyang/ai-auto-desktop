@@ -4,6 +4,9 @@ use crate::atspi::{CancellationToken, DragPathValidation};
 use std::io::{ErrorKind, Write};
 use std::os::fd::{AsRawFd, RawFd};
 
+mod timed_typing;
+pub(super) use timed_typing::TimedTyping;
+
 struct WorkerPermit(Arc<AtomicBool>);
 
 impl Drop for WorkerPermit {
@@ -18,6 +21,44 @@ pub(super) enum Validation<'a> {
         validate: DragPathValidation,
     },
     Inline(&'a dyn Fn(Instant) -> Result<(), AutomationError>),
+    Keyboard {
+        prove: &'a dyn Fn(usize, Instant) -> Result<KeyboardDecision, AutomationError>,
+        focus: &'a dyn Fn(Instant) -> Result<(), AutomationError>,
+    },
+}
+
+/// Which part of the proven text state stopped a correction. The ACK byte is
+/// still `x`; this only keeps the reason the backend already read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProofMismatch {
+    Caret,
+    Selection,
+    Text,
+}
+
+impl ProofMismatch {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Caret => "caret",
+            Self::Selection => "selection",
+            Self::Text => "text",
+        }
+    }
+
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Caret => "caret_changed",
+            Self::Selection => "selection_changed",
+            Self::Text => "text_changed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum KeyboardDecision {
+    Continue,
+    Go,
+    Stop(ProofMismatch),
 }
 
 pub(super) struct Request<'a> {
@@ -25,6 +66,7 @@ pub(super) struct Request<'a> {
     pub args: &'a [String],
     pub nonce: &'a str,
     pub payload: Option<&'a [u8]>,
+    pub plan: Option<&'a [u8]>,
     pub handshakes: usize,
     pub poll: Duration,
     pub cleanup_grace: Duration,
@@ -32,6 +74,7 @@ pub(super) struct Request<'a> {
     pub token: Option<&'a CancellationToken>,
     pub validation: Validation<'a>,
     pub timing: Option<&'a mut FixedInterval>,
+    pub timed: Option<&'a mut TimedTyping>,
 }
 
 pub(super) const RELEASE_RESERVE: Duration = Duration::from_millis(250);
@@ -233,6 +276,7 @@ pub(super) fn run_drag(
         args,
         nonce,
         payload: None,
+        plan: None,
         handshakes: point_count + 1,
         poll: Duration::from_millis(5),
         cleanup_grace: Duration::from_millis(500),
@@ -240,6 +284,7 @@ pub(super) fn run_drag(
         token,
         validation: Validation::Worker { busy, validate },
         timing: None,
+        timed: None,
     })
 }
 
@@ -311,6 +356,16 @@ fn collect_frames(
                 *phase = StreamPhase::Progress;
             } else if value.get("event").is_none() && value["ok"].is_boolean() {
                 *phase = StreamPhase::Result;
+            } else if value["event"] == "stroke" {
+                let down = value["down_ms"].as_u64();
+                let up = value["up_ms"].as_u64();
+                if value.as_object().is_none_or(|frame| frame.len() != 4)
+                    || !value["index"].is_u64()
+                    || !matches!((down, up), (Some(down), Some(up)) if up >= down)
+                {
+                    return Err(protocol("invalid helper stroke measurement"));
+                }
+                validate(&value)?;
             } else {
                 return Err(protocol("unknown helper frame"));
             }
@@ -326,6 +381,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         args,
         nonce,
         payload,
+        plan,
         handshakes,
         poll,
         cleanup_grace,
@@ -333,6 +389,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         token,
         validation,
         mut timing,
+        mut timed,
     } = request;
     check_wait(deadline, token)?;
     // Retained by a blocked read-only worker after cancellation. A second path
@@ -382,13 +439,17 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             return Err(protocol("helper pipes could not be made nonblocking"));
         }
     }
-    let payload = payload
+    let mut payload = payload
         .map(|bytes| {
             let mut frame = format!("text {}\n", bytes.len()).into_bytes();
             frame.extend_from_slice(bytes);
             frame
         })
         .unwrap_or_default();
+    if let Some(plan) = plan {
+        payload.extend_from_slice(format!("plan {}\n", plan.len()).as_bytes());
+        payload.extend_from_slice(plan);
+    }
     let mut pending = payload.as_slice();
     let mut frames = Vec::new();
     let mut output = Vec::new();
@@ -399,6 +460,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
     let mut validation_pending = false;
     let mut phase = StreamPhase::Dispatch;
     let mut proof_timeout = Duration::ZERO;
+    let mut decision = KeyboardDecision::Continue;
     let result = (|| loop {
         check_wait(deadline, token)?;
         let stdin = child.stdin.as_mut().expect("piped stdin");
@@ -413,7 +475,16 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         drain(&mut stderr, &mut diagnostics)?;
         let mut validation_requested = false;
         collect_frames(&mut frames, &mut output, &mut phase, |value| {
+            if value["event"] == "stroke" {
+                if let Some(timed) = &mut timed {
+                    timed.observe(value)?;
+                }
+                return Ok(());
+            }
             if value["event"] == "dispatch_started" {
+                if let Some(timed) = &mut timed {
+                    timed.observe(value)?;
+                }
                 if next == 0 {
                     return Err(protocol("helper dispatched before validation"));
                 }
@@ -464,9 +535,24 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             }
             match &validation {
                 Validation::Inline(validate) => {
-                    let proof_deadline = ack_limit
+                    let mut proof_deadline = ack_limit
                         .map_or(deadline, |limit| limit.min(Instant::now() + proof_timeout));
+                    if let Some(timed) = &timed {
+                        proof_deadline = proof_deadline.min(Instant::now() + timed.proof_timeout);
+                    }
                     validate(proof_deadline)?;
+                    ready = true;
+                }
+                Validation::Keyboard { prove, focus } => {
+                    let proof_deadline = timed
+                        .as_ref()
+                        .unwrap()
+                        .proof_deadline(next, Instant::now())
+                        .min(deadline);
+                    decision = prove(next, proof_deadline)?;
+                    // Text reads can change the element focus while the X11
+                    // window remains focused. The final proof precedes the ACK.
+                    focus(proof_deadline)?;
                     ready = true;
                 }
                 Validation::Worker { validate, .. } => {
@@ -503,6 +589,23 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             let stdin = child.stdin.as_mut().expect("piped stdin");
             let now = Instant::now();
             let mut ack = format!("ack {nonce} {next}");
+            if let Some(timed) = timed.as_deref_mut().filter(|_| next == 0) {
+                timed.prepare_first_ack(now)?;
+                ack.push_str(&format!(" {:03}", timed.confirmation.as_millis()));
+            }
+            if let Some(timed) = &timed {
+                timed.before_ack(next, now)?;
+            }
+            match decision {
+                KeyboardDecision::Continue => {}
+                KeyboardDecision::Go => ack.push_str(" g"),
+                KeyboardDecision::Stop(_) => ack.push_str(" x"),
+            }
+            if let KeyboardDecision::Stop(mismatch) = decision {
+                if let Some(timed) = timed.as_deref_mut() {
+                    timed.stopped(mismatch);
+                }
+            }
             if let Some(timing) = timing.as_deref_mut().filter(|_| next == 0) {
                 // Startup, keyboard mapping and the first element proof
                 // have already used part of the action's budget.
@@ -544,7 +647,10 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             let refused = matches!(
                 error.code.as_str(),
                 "DRIVER.FOCUS_LOST" | "DRIVER.STALE_SNAPSHOT"
-            ) && matches!(validation, Validation::Inline(_));
+            ) && matches!(
+                validation,
+                Validation::Inline(_) | Validation::Keyboard { .. }
+            );
             if refused {
                 // Let the helper observe EOF and report its native window
                 // check and cleanup before falling back to cancellation.
@@ -560,7 +666,28 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             // frame caused the protocol loop to stop.
             output.extend_from_slice(&frames);
             let dispatched = helper_dispatched(&output);
-            let error = if matches!(validation, Validation::Inline(_)) {
+            if let Some(timed) = &mut timed {
+                for value in frames
+                    .split(|byte| *byte == b'\n')
+                    .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                    .filter(|value| {
+                        matches!(value["event"].as_str(), Some("stroke" | "dispatch_started"))
+                    })
+                {
+                    if let Err(error) = timed.observe(&value) {
+                        return Err(with_helper_receipt(
+                            error
+                                .with_effect("unknown")
+                                .with_detail("dispatch_started", json!(dispatched)),
+                            &output,
+                        ));
+                    }
+                }
+            }
+            let error = if matches!(
+                validation,
+                Validation::Inline(_) | Validation::Keyboard { .. }
+            ) {
                 if let Some(code) = helper_error_code(&output) {
                     error.with_detail("helper_code", json!(code))
                 } else {
@@ -587,9 +714,373 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const PROGRESS: &str = r#"{"event":"input_progress","unit":"button","delivered":1,"total":1,"proven_window":42,"released":true}"#;
+
+    #[test]
+    fn timed_typing_frames_preserve_text_plan_and_per_stroke_validation() {
+        let script = Script::new(&format!(
+            r#"
+IFS= read -r header || exit 1
+[ "$header" = "text 1" ] || exit 2
+[ "$(dd bs=1 count=1 2>/dev/null)" = "a" ] || exit 3
+IFS= read -r header || exit 4
+[ "$header" = "plan 6" ] || exit 5
+[ "$(dd bs=1 count=6 2>/dev/null)" = "v2plan" ] || exit 6
+printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
+IFS= read -r ack || exit 7
+[ "$ack" = "ack {NONCE} 0" ] || exit 8
+printf '{{"event":"dispatch_started"}}\n'
+printf '{{"event":"stroke","index":0,"down_ms":0,"up_ms":115}}\n'
+printf '%s\n' '{PROGRESS}'
+printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
+"#
+        ));
+        let proofs = AtomicUsize::new(0);
+        let output = run(Request {
+            path: Path::new("/bin/sh"),
+            args: &script.args,
+            nonce: NONCE,
+            payload: Some(b"a"),
+            plan: Some(b"v2plan"),
+            handshakes: 1,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: Instant::now() + Duration::from_secs(2),
+            token: None,
+            validation: Validation::Inline(&|_| {
+                proofs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            timing: None,
+            timed: None,
+        })
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(proofs.load(Ordering::SeqCst), 1);
+        assert!(String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("\"up_ms\":115"));
+    }
+
+    #[test]
+    fn timed_typing_receipts_read_normal_and_cleanup_stroke_frames() {
+        use aad_platform::input_timing::{plan_typing, TypingRequest};
+        for (cancel, report_progress) in [(false, true), (true, true), (true, false)] {
+            let progress = r#"{"event":"input_progress","unit":"codepoint","delivered":1,"total":1,"proven_window":42,"released":true}"#;
+            let stroke = r#"{"event":"stroke","index":0,"down_ms":0,"up_ms":100}"#;
+            let cleanup_progress = if report_progress { progress } else { "" };
+            let ready =
+                std::env::temp_dir().join(format!("aad-typing-ready-{}", uuid::Uuid::new_v4()));
+            let script = Script::new(&format!(
+                r#"
+trap 'printf "%s\n" '\''{{"event":"dispatch_started"}}'\'' '\''{stroke}'\'' '\''{cleanup_progress}'\''; exit 0' TERM
+printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
+IFS= read -r ack || exit 1
+[ "$ack" = "ack {NONCE} 0 250" ] || exit 2
+if [ "{cancel}" = "true" ]; then : > '{ready}'; IFS= read -r ignored; else
+printf '{{"event":"dispatch_started"}}\n'
+printf '%s\n' '{stroke}' '{progress}'
+printf '{{"ok":true,"dispatch_started":true,"events":2}}\n'
+fi
+"#,
+                ready = ready.display(),
+            ));
+            let mut timing = TimedTyping::new(
+                plan_typing(TypingRequest {
+                    chars: &['a'],
+                    seed: 42,
+                    speed: 1.0,
+                    typo: false,
+                })
+                .unwrap(),
+                1.0,
+                false,
+                Instant::now() + Duration::from_secs(3),
+            );
+            let token = CancellationToken::new();
+            let cancellation = token.clone();
+            let acknowledged = ready.clone();
+            let thread = std::thread::spawn(move || {
+                if cancel {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !acknowledged.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let received = acknowledged.exists();
+                    cancellation.cancel();
+                    assert!(received, "helper must receive the ACK before cancellation");
+                }
+            });
+            let result = run(Request {
+                path: Path::new("/bin/sh"),
+                args: &script.args,
+                nonce: NONCE,
+                payload: None,
+                plan: None,
+                handshakes: 1,
+                poll: Duration::from_millis(1),
+                cleanup_grace: RELEASE_RESERVE,
+                deadline: timing.dispatch_deadline(),
+                token: Some(&token),
+                validation: Validation::Inline(&|_| Ok(())),
+                timing: None,
+                timed: Some(&mut timing),
+            });
+            thread.join().unwrap();
+            if cancel {
+                std::fs::remove_file(&ready).unwrap();
+                let error = result.err().unwrap();
+                assert_eq!(error.code, "DRIVER.CANCELLED");
+                timing.progress(
+                    error.details.get("input_progress").unwrap_or(&Value::Null),
+                    false,
+                );
+                assert_eq!(timing.receipt()["phase"], "dispatch");
+            } else {
+                let output = result.unwrap();
+                assert!(output.status.success());
+                timing
+                    .complete(&helper_progress(&output.stdout).unwrap())
+                    .unwrap();
+            }
+            assert_eq!(timing.receipt()["measured_hold_ms"]["max"], 100);
+            assert_eq!(
+                timing.receipt()["held_released"],
+                if report_progress {
+                    json!(true)
+                } else {
+                    json!("unknown")
+                }
+            );
+            assert_eq!(timing.receipt()["delivered"], 1);
+        }
+    }
+
+    #[test]
+    fn correction_stop_ack_preserves_typo_progress_without_dispatching_backspace() {
+        use aad_platform::input_timing::{plan_typing, StrokeRole, TypingRequest};
+        let plan = plan_typing(TypingRequest {
+            chars: &"AaLLoo!!, .? Zz".chars().collect::<Vec<_>>(),
+            seed: 18,
+            speed: 1.0,
+            typo: true,
+        })
+        .unwrap();
+        let typo = plan.typo_index.unwrap();
+        let count = plan.strokes.len();
+        let script = Script::new(&format!(
+            r#"
+for index in 0 1 2 3 4 5 6; do
+printf '{{"event":"validate_segment","token":"{NONCE}","index":%s}}\n' "$index"
+IFS= read -r ack || exit 1
+if [ "$index" = 0 ]; then [ "$ack" = "ack {NONCE} 0 250" ] || exit 2; printf '{{"event":"dispatch_started"}}\n'
+elif [ "$index" = {typo} ]; then [ "$ack" = "ack {NONCE} $index g" ] || exit 3
+elif [ "$index" = 6 ]; then
+[ "$ack" = "ack {NONCE} $index x" ] || exit 4
+printf '{{"event":"input_progress","unit":"codepoint","delivered":6,"total":{count},"proven_window":42,"released":true}}\n'
+printf '{{"ok":false,"code":"caret_proof_failed","dispatch_started":true}}\n'
+exit 70
+else [ "$ack" = "ack {NONCE} $index" ] || exit 5
+fi
+printf '{{"event":"stroke","index":%s,"down_ms":%s,"up_ms":%s}}\n' "$index" "$((index*200))" "$((index*200+100))"
+done
+"#
+        ));
+        let mut timing =
+            TimedTyping::new(plan, 1.0, true, Instant::now() + Duration::from_secs(30));
+        let proof_plan = timing.plan.clone();
+        let decision = |index: usize, _| {
+            Ok(match proof_plan.strokes[index].role {
+                StrokeRole::Typo => KeyboardDecision::Go,
+                StrokeRole::Backspace => KeyboardDecision::Stop(ProofMismatch::Caret),
+                _ => KeyboardDecision::Continue,
+            })
+        };
+        let output = run(Request {
+            path: Path::new("/bin/sh"),
+            args: &script.args,
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: count,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: timing.dispatch_deadline(),
+            token: None,
+            validation: Validation::Keyboard {
+                prove: &decision,
+                focus: &|_| Ok(()),
+            },
+            timing: None,
+            timed: Some(&mut timing),
+        })
+        .unwrap();
+        assert_eq!(output.status.code(), Some(70));
+        let error = parse_input_helper(output, "keyboard_dispatch", 2, 42).unwrap_err();
+        timing.progress(&error.details["input_progress"], false);
+        timing.failed(&error);
+        assert_eq!(timing.receipt()["delivered"], 6);
+        assert_eq!(timing.receipt()["held_released"], true);
+        assert_eq!(
+            timing.receipt()["typo_correction"]["correction_pending"],
+            true
+        );
+        assert_eq!(timing.receipt()["typo_correction"]["applied"], false);
+        assert_eq!(
+            timing.receipt()["typo_correction"]["reason"],
+            "caret_changed"
+        );
+    }
+
+    #[test]
+    fn correction_go_ack_delivers_the_planned_sequence_and_receipt() {
+        use aad_platform::input_timing::{plan_typing, StrokeRole, TypingRequest};
+        let plan = plan_typing(TypingRequest {
+            chars: &"AaLLoo!!, .? Zz".chars().collect::<Vec<_>>(),
+            seed: 18,
+            speed: 1.0,
+            typo: true,
+        })
+        .unwrap();
+        let typo = plan.typo_index.unwrap();
+        let backspace = typo + 1;
+        let count = plan.strokes.len();
+        let indices = (0..count)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = Script::new(&format!(
+            r#"
+for index in {indices}; do
+printf '{{"event":"validate_segment","token":"{NONCE}","index":%s}}\n' "$index"
+IFS= read -r ack || exit 1
+expected="ack {NONCE} $index"
+if [ "$index" = 0 ]; then expected="$expected 250"; fi
+if [ "$index" = {typo} ] || [ "$index" = {backspace} ]; then expected="$expected g"; fi
+[ "$ack" = "$expected" ] || exit 2
+if [ "$index" = 0 ]; then printf '{{"event":"dispatch_started"}}\n'; fi
+printf '{{"event":"stroke","index":%s,"down_ms":%s,"up_ms":%s}}\n' "$index" "$((index*200))" "$((index*200+100))"
+done
+printf '{{"event":"input_progress","unit":"codepoint","delivered":{count},"total":{count},"proven_window":42,"released":true}}\n'
+printf '{{"ok":true,"dispatch_started":true,"events":34}}\n'
+"#
+        ));
+        let mut timing =
+            TimedTyping::new(plan, 1.0, true, Instant::now() + Duration::from_secs(30));
+        let proof_plan = timing.plan.clone();
+        let decision = |index: usize, _| {
+            Ok(
+                if matches!(
+                    proof_plan.strokes[index].role,
+                    StrokeRole::Typo | StrokeRole::Backspace
+                ) {
+                    KeyboardDecision::Go
+                } else {
+                    KeyboardDecision::Continue
+                },
+            )
+        };
+        let output = run(Request {
+            path: Path::new("/bin/sh"),
+            args: &script.args,
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: count,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: timing.dispatch_deadline(),
+            token: None,
+            validation: Validation::Keyboard {
+                prove: &decision,
+                focus: &|_| Ok(()),
+            },
+            timing: None,
+            timed: Some(&mut timing),
+        })
+        .unwrap();
+        assert!(output.status.success());
+        let result = parse_input_helper(output, "keyboard_dispatch", 2, 42).unwrap();
+        timing.complete(&result["input_progress"]).unwrap();
+        assert_eq!(timing.receipt()["typo_correction"]["applied"], true);
+        assert_eq!(
+            timing.receipt()["typo_correction"]["correction_pending"],
+            false
+        );
+        assert_eq!(timing.receipt()["seed"], 18);
+        assert_eq!(timing.receipt()["delivered"], count);
+    }
+
+    #[test]
+    fn correction_rechecks_element_focus_after_the_text_read_before_acknowledging() {
+        use aad_platform::input_timing::{plan_typing, TypingRequest};
+        let script = Script::new(&format!(
+            r#"
+printf '{{"event":"validate_segment","token":"{NONCE}","index":0}}\n'
+if IFS= read -r ack; then printf '{{"event":"dispatch_started"}}\n'; exit 70; fi
+printf '{{"event":"input_progress","unit":"codepoint","delivered":0,"total":3,"proven_window":42,"released":true}}\n'
+printf '{{"ok":false,"code":"path_ack_eof","dispatch_started":false}}\n'
+exit 1
+"#
+        ));
+        let mut timing = TimedTyping::new(
+            plan_typing(TypingRequest {
+                chars: &['a', 'b', 'c'],
+                seed: 42,
+                speed: 1.0,
+                typo: true,
+            })
+            .unwrap(),
+            1.0,
+            true,
+            Instant::now() + Duration::from_secs(3),
+        );
+        let focused = AtomicBool::new(true);
+        let order = Mutex::new(Vec::new());
+        let text = |_: usize, _| {
+            order.lock().unwrap().push("text");
+            // Same-window sibling takes focus while the old text/caret still match.
+            focused.store(false, Ordering::SeqCst);
+            Ok(KeyboardDecision::Go)
+        };
+        let focus = |_| {
+            order.lock().unwrap().push("focus");
+            if focused.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(driver_error(
+                    "DRIVER.FOCUS_LOST",
+                    "the observed control lost keyboard focus",
+                )
+                .with_detail("cause", json!("focused_element_changed")))
+            }
+        };
+        let result = run(Request {
+            path: Path::new("/bin/sh"),
+            args: &script.args,
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: 3,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: timing.dispatch_deadline(),
+            token: None,
+            validation: Validation::Keyboard {
+                prove: &text,
+                focus: &focus,
+            },
+            timing: None,
+            timed: Some(&mut timing),
+        });
+        let error = result.err().unwrap();
+        assert_eq!(error.code, "DRIVER.FOCUS_LOST");
+        assert_eq!(error.details["dispatch_started"], false);
+        assert_eq!(error.details["input_progress"]["delivered"], 0);
+        assert_eq!(*order.lock().unwrap(), vec!["text", "focus"]);
+    }
 
     #[test]
     fn fixed_interval_uses_absolute_offsets_and_does_not_catch_up_after_a_late_ack() {
@@ -736,20 +1227,54 @@ mod tests {
         }
     }
 
-    struct Script(PathBuf);
+    struct Script {
+        path: PathBuf,
+        args: Vec<String>,
+    }
     impl Script {
         fn new(body: &str) -> Self {
             let path =
                 std::env::temp_dir().join(format!("aad-path-protocol-{}", uuid::Uuid::new_v4()));
-            std::fs::write(&path, format!("#!/bin/sh\ntrap 'exit 0' TERM\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            Self(path)
+            std::fs::write(&path, format!("trap 'exit 0' TERM\n{body}\n")).unwrap();
+            // Other test threads can fork while this file is being written.
+            // Execute the installed shell and read the fixture as data, so an
+            // inherited writable descriptor cannot make exec fail with ETXTBSY.
+            let args = vec![path.to_str().unwrap().to_owned()];
+            Self { path, args }
         }
     }
     impl Drop for Script {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    #[test]
+    fn protocol_fixture_runs_while_a_writable_descriptor_is_retained() {
+        let script = Script::new("printf '{\"ok\":true}\\n'");
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&script.path)
+            .unwrap();
+        let result = run(Request {
+            path: Path::new("/bin/sh"),
+            args: &script.args,
+            nonce: NONCE,
+            payload: None,
+            plan: None,
+            handshakes: 0,
+            poll: Duration::from_millis(1),
+            cleanup_grace: RELEASE_RESERVE,
+            deadline: Instant::now() + Duration::from_secs(2),
+            token: None,
+            validation: Validation::Inline(&|_| panic!("fixture has no input")),
+            timing: None,
+            timed: None,
+        })
+        .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"{\"ok\":true}\n");
+        drop(writer);
     }
 
     fn handshake() -> Script {
@@ -784,10 +1309,11 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             FixedInterval::new(interval, 4, Instant::now() + Duration::from_secs(5), true);
         let proofs = Mutex::new(Vec::new());
         let output = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: None,
+            plan: None,
             handshakes: 4,
             poll: Duration::from_millis(1),
             cleanup_grace: RELEASE_RESERVE,
@@ -798,6 +1324,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
                 Ok(())
             }),
             timing: Some(&mut timing),
+            timed: None,
         })
         .unwrap();
         assert!(output.status.success());
@@ -815,8 +1342,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
         let seen = visited.clone();
         let busy = Arc::new(AtomicBool::new(false));
         let result = run_drag(
-            &script.0,
-            &[],
+            Path::new("/bin/sh"),
+            &script.args,
             NONCE,
             3,
             Instant::now() + Duration::from_secs(2),
@@ -839,8 +1366,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
         ] {
             let script = Script::new(&format!("printf '%s\\n' '{event}'\nread ignored"));
             let error = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 Instant::now() + Duration::from_secs(2),
@@ -886,8 +1413,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
         ] {
             let script = Script::new(&format!("{body}\nexit 73"));
             let error = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 Instant::now() + Duration::from_secs(2),
@@ -923,10 +1450,11 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             "#,
         ));
         let result = run(Request {
-            path: &script.0,
-            args: &[],
+            path: Path::new("/bin/sh"),
+            args: &script.args,
             nonce: NONCE,
             payload: Some(b"hi\nab"),
+            plan: None,
             handshakes: 1024,
             poll: Duration::from_millis(1),
             cleanup_grace: Duration::from_millis(500),
@@ -934,6 +1462,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             token: None,
             validation: Validation::Inline(&|_| Ok(())),
             timing: None,
+            timed: None,
         })
         .unwrap();
         assert!(result.status.success(), "{:?}", result.stdout);
@@ -962,8 +1491,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             });
             let started = Instant::now();
             let failure = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 started
@@ -1002,8 +1531,8 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
                 "blocked worker must keep its admission permit"
             );
             let denied = run_drag(
-                &script.0,
-                &[],
+                Path::new("/bin/sh"),
+                &script.args,
                 NONCE,
                 3,
                 Instant::now() + Duration::from_secs(1),

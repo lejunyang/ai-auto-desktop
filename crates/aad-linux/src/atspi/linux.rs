@@ -34,6 +34,8 @@ pub(super) mod kde_picker;
 mod table;
 mod timed_click;
 mod timed_scroll;
+mod timed_typing;
+mod typing_proof;
 mod wayland_input;
 use focus_discovery::FocusDiscovery;
 pub use timed_click::check_x11_timed_click_support;
@@ -51,6 +53,7 @@ const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const ANCHORED_KEYBOARD: &str = "anchored-type-text";
 const TEXT_EVENT_BARRIER: &str = "text-event-barrier";
 const TEXT_CONFIRMATION_ACK: &str = "text-confirmation-ack-v1";
+const TIMED_TYPING: &str = "timed-typing-v1";
 const XTEST_OUTPUT_LIMIT: usize = 64 * 1024;
 const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
@@ -303,6 +306,7 @@ impl LinuxBackend {
                 support: &support,
                 args,
                 payload: Some(text.as_bytes()),
+                plan: None,
                 strokes,
                 target,
                 process_id,
@@ -310,6 +314,8 @@ impl LinuxBackend {
                 phase: "keyboard_dispatch",
                 minimum_events: 2,
                 timing: timing.as_mut(),
+                timed: None,
+                validate: None,
             })
             .map_err(|error| match &timing {
                 Some(timing) => error.with_detail("input_timing", timing.receipt()),
@@ -1218,6 +1224,21 @@ impl AtspiBackend for LinuxBackend {
         Ok(())
     }
 
+    fn check_timed_typing_support(
+        &self,
+        correction: bool,
+        deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        if crate::wayland_portal::is_wayland_session() {
+            return Err(driver_error(
+                "DRIVER.ACTION_UNSUPPORTED",
+                "human typing rhythm is only available on Linux X11",
+            ));
+        }
+        let support = self.probe_input(deadline)?;
+        require_x11_timed_typing_features(correction, |feature| support.has(feature))
+    }
+
     fn list_applications(
         &self,
         deadline: Instant,
@@ -1514,6 +1535,12 @@ impl AtspiBackend for LinuxBackend {
         interval: Option<Duration>,
     ) -> Result<Value, AutomationError> {
         self.type_text_mode(target, window, text, true, process_id, deadline, interval)
+    }
+    fn type_text_timed(
+        &self,
+        request: crate::atspi::TimedTextRequest<'_>,
+    ) -> Result<Value, AutomationError> {
+        self.run_timed_typing(request)
     }
     fn pointer_click_in_window(
         &self,
@@ -1863,6 +1890,7 @@ impl AtspiBackend for LinuxBackend {
             support: &support,
             args,
             payload: None,
+            plan: None,
             strokes: 1,
             target,
             process_id,
@@ -1870,6 +1898,8 @@ impl AtspiBackend for LinuxBackend {
             phase: "input_dispatch",
             minimum_events: 2 * keys.len() as u64,
             timing: None,
+            timed: None,
+            validate: None,
         })?;
         input["focus"] = focus;
         Ok(
@@ -2027,6 +2057,7 @@ impl AtspiBackend for LinuxBackend {
             support: &support,
             args,
             payload: Some(text.as_bytes()),
+            plan: None,
             strokes: 1,
             target,
             process_id,
@@ -2034,6 +2065,8 @@ impl AtspiBackend for LinuxBackend {
             phase: "keyboard_dispatch",
             minimum_events: 4,
             timing: None,
+            timed: None,
+            validate: None,
         })?;
         if input["consumed"] != true {
             let mut error = driver_error(
@@ -2416,7 +2449,10 @@ fn anchored_keyboard_features(feature: &str) -> impl Iterator<Item = &str> {
     std::iter::once(feature)
         .chain([ANCHORED_KEYBOARD])
         .chain(KEYBOARD_ROUTE_FEATURES)
-        .chain(matches!(feature, "type-text" | "type-text-keys").then_some(TEXT_EVENT_BARRIER))
+        .chain(
+            matches!(feature, "type-text" | "type-text-keys" | TIMED_TYPING)
+                .then_some(TEXT_EVENT_BARRIER),
+        )
 }
 
 /// Check the XTest keyboard route against features from a successful helper handshake.
@@ -2427,6 +2463,26 @@ pub fn require_x11_keyboard_features(
     if let Some(missing) = anchored_keyboard_features(command).find(|feature| !has_feature(feature))
     {
         return Err(missing_helper_feature(missing));
+    }
+    Ok(())
+}
+
+/// Use the same helper capability check for native workflows and control.
+pub fn require_x11_timed_typing_features(
+    correction: bool,
+    mut has_feature: impl FnMut(&str) -> bool,
+) -> Result<(), AutomationError> {
+    if !has_feature(TIMED_TYPING) {
+        return Err(super::timed_typing_unavailable());
+    }
+    require_x11_keyboard_features(TIMED_TYPING, &mut has_feature)?;
+    for feature in [TEXT_CONFIRMATION_ACK, "cooperative-cancel"] {
+        if !has_feature(feature) {
+            return Err(missing_helper_feature(feature));
+        }
+    }
+    if correction && !has_feature("timed-typing-correction-v1") {
+        return Err(missing_helper_feature("timed-typing-correction-v1"));
     }
     Ok(())
 }

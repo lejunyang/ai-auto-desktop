@@ -57,6 +57,102 @@ impl Fixture {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn human_typing_options_preserve_native_parameters_and_helper_prerequisites() {
+    let provider = Fixture::new("desktop.linux_atspi", Flavor::Linux);
+    let backend = NativeBackend::new(provider.clone(), Flavor::Linux);
+    let node = json!({"node_id":"n", "role":"entry", "actions":["type_text"],
+        "provenance":{"bus_name":":1.2","object_path":"/field"}});
+    let mut snapshot = json!({"snapshot_id":"s", "revision":1, "nodes":[node]});
+    for options in [
+        json!({}),
+        json!({"seed":18,"speed":0.5,"typo_correction":true}),
+    ] {
+        let action: Action = serde_json::from_value(
+            json!({"type":"type_text", "mode":"keys", "text":"abc", "input_timing":options}),
+        )
+        .unwrap();
+        for (helper, code) in [
+            (
+                json!({"ready":false,"code":"DRIVER.HELPER_INCOMPATIBLE","message":"bad protocol"}),
+                "DRIVER.HELPER_INCOMPATIBLE",
+            ),
+            (json!({"ready":false}), "DRIVER.ACTION_UNSUPPORTED"),
+            (
+                json!({"ready":true,"features":[]}),
+                "DRIVER.ACTION_UNSUPPORTED",
+            ),
+        ] {
+            snapshot["metadata"]["input_helper"] = helper;
+            let error = backend
+                .check_action_support(&snapshot, &action, false)
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.effect, "not_applied");
+            if code == "DRIVER.ACTION_UNSUPPORTED" {
+                assert_eq!(error.details["required_feature"], "timed-typing-v1");
+            }
+        }
+        assert!(provider.calls.lock().unwrap().is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            snapshot["metadata"]["input_helper"] = json!({"ready":true,"features":[
+                "timed-typing-v1","anchored-type-text","focus-info","window-focus",
+                "atomic-key-dispatch","window-geometry-proof-v1","text-event-barrier",
+                "text-confirmation-ack-v1","cooperative-cancel","timed-typing-correction-v1"
+            ]});
+            if options["typo_correction"] == true {
+                let full = snapshot.clone();
+                snapshot["metadata"]["input_helper"]["features"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|feature| feature != "timed-typing-correction-v1");
+                let refused = backend
+                    .check_action_support(&snapshot, &action, false)
+                    .unwrap_err();
+                assert_eq!(
+                    refused.details["required_feature"],
+                    "timed-typing-correction-v1"
+                );
+                assert!(provider.calls.lock().unwrap().is_empty());
+                snapshot = full;
+            }
+            backend
+                .check_action_support(&snapshot, &action, false)
+                .unwrap();
+            let result = backend
+                .act(
+                    &snapshot,
+                    &node,
+                    &action,
+                    &Context::new(Duration::from_secs(1), true),
+                )
+                .unwrap();
+            assert_eq!(result["input"]["input_progress"]["delivered"], 3);
+            assert_eq!(result["input_timing"]["schedule"], "timed_typing_v1");
+            let mut calls = provider.calls.lock().unwrap();
+            let (name, args) = calls.pop().unwrap();
+            assert_eq!(name, "desktop.linux_atspi.type_text@1");
+            assert_eq!(args["input_timing"], options);
+            assert_eq!(args["mode"], "keys");
+        }
+    }
+    for (name, flavor) in [
+        ("desktop.windows_uia", Flavor::Windows),
+        ("desktop.macos_ax", Flavor::MacOS),
+    ] {
+        let provider = Fixture::new(name, flavor);
+        let backend = NativeBackend::new(provider.clone(), flavor);
+        let timing: InputTiming = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            backend.check_input_timing(timing).unwrap_err().code,
+            "CONTROL.ACTION_UNSUPPORTED"
+        );
+        assert!(provider.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn explicit_layout_keys_reach_only_supported_native_providers() {
     for (name, flavor) in [
         ("desktop.windows_uia", Flavor::Windows),
@@ -458,7 +554,18 @@ impl Provider for Fixture {
         &self.manifest
     }
     fn invoke(&self, action: &str, args: Value, _: Option<Duration>) -> Result<Value> {
-        self.calls.lock().unwrap().push((action.into(), args));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((action.into(), args.clone()));
+        if action.ends_with(".type_text@1")
+            && args["input_timing"].is_object()
+            && args["input_timing"].get("interval_ms").is_none()
+        {
+            return Ok(json!({"ok":true,"backend_result":{
+                "input_timing":{"schedule":"timed_typing_v1","seed":args["input_timing"]["seed"]},
+                "input":{"input_progress":{"unit":"codepoint","total":3,"delivered":3,"released":true}}}}));
+        }
         if action.contains("list_") {
             return Ok(match self.flavor {
                 Flavor::Windows => json!({"windows":[{"window_id":"hwnd:1","title":"test"}]}),

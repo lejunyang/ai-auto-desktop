@@ -53,6 +53,7 @@ pub(super) struct AnchoredKeyboard<'a> {
     pub support: &'a InputSupport,
     pub args: Vec<String>,
     pub payload: Option<&'a [u8]>,
+    pub plan: Option<&'a [u8]>,
     pub strokes: usize,
     pub target: &'a NativeRef,
     pub process_id: u32,
@@ -60,6 +61,10 @@ pub(super) struct AnchoredKeyboard<'a> {
     pub phase: &'a str,
     pub minimum_events: u64,
     pub timing: Option<&'a mut anchored_helper::FixedInterval>,
+    pub timed: Option<&'a mut anchored_helper::TimedTyping>,
+    pub validate: Option<
+        &'a dyn Fn(usize, Instant) -> Result<anchored_helper::KeyboardDecision, AutomationError>,
+    >,
 }
 
 const ANCHOR_POLL: Duration = Duration::from_millis(1);
@@ -140,6 +145,7 @@ impl LinuxBackend {
             support,
             mut args,
             payload,
+            plan,
             strokes,
             target,
             process_id,
@@ -147,10 +153,15 @@ impl LinuxBackend {
             phase,
             minimum_events,
             timing,
+            timed,
+            validate: extra_proof,
         } = request;
         let deadline = if let Some(timing) = &timing {
             timing.preflight(Instant::now())?;
             timing.dispatch_deadline()
+        } else if let Some(timed) = &timed {
+            timed.preflight(Instant::now())?;
+            timed.dispatch_deadline()
         } else {
             deadline
         };
@@ -165,7 +176,7 @@ impl LinuxBackend {
             |proof_deadline| self.verify_keyboard_anchor(target, process_id, proof_deadline);
         // Clipboard handoff is allowed to finish on its own two-second
         // deadline, even if the request was cancelled or timed out.
-        let cleanup_grace = if timing.is_some() {
+        let cleanup_grace = if timing.is_some() || timed.is_some() {
             anchored_helper::RELEASE_RESERVE
         } else if args[0] == "paste" {
             Duration::from_secs(3)
@@ -177,13 +188,22 @@ impl LinuxBackend {
             args: &args,
             nonce: &nonce,
             payload,
+            plan,
             handshakes: strokes,
             poll: ANCHOR_POLL,
             cleanup_grace,
             deadline,
             token: self.cancellation.as_ref(),
-            validation: anchored_helper::Validation::Inline(&validate),
+            validation: if let Some(prove) = extra_proof {
+                anchored_helper::Validation::Keyboard {
+                    prove,
+                    focus: &validate,
+                }
+            } else {
+                anchored_helper::Validation::Inline(&validate)
+            },
             timing,
+            timed,
         })
         .map_err(keyboard_anchor_error)?;
         if !output.status.success()
@@ -240,6 +260,14 @@ impl LinuxBackend {
         };
         // The bus connection's method timeout may be longer than the time
         // left for this request. Keep both deadline and cancellation bounded.
+        self.bounded_keyboard_read(deadline, proof)
+    }
+
+    pub(super) fn bounded_keyboard_read<T>(
+        &self,
+        deadline: Instant,
+        proof: impl std::future::Future<Output = Result<T, AutomationError>>,
+    ) -> Result<T, AutomationError> {
         let interrupted = async {
             loop {
                 self.check_cancelled(false)?;

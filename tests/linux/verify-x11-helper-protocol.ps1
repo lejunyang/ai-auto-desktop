@@ -23,7 +23,7 @@ $required = @('focus-info', 'type-text', 'pointer-click', 'pointer-gesture', 'dr
     'x11-desktop-independent', 'bounded-hold', 'window-focus', 'cooperative-cancel',
     'anchored-drag-path', 'type-text-keys', 'anchored-drag-between', 'atomic-key-dispatch',
     'anchored-type-text', 'text-event-barrier', 'window-geometry-proof-v1', 'anchored-straight-drag',
-    'timed-click-v1', 'timed-scroll-v1')
+    'timed-click-v1', 'timed-scroll-v1', 'timed-typing-v1', 'timed-typing-correction-v1')
 foreach ($feature in $required) {
     if ($description.features -notcontains $feature) { throw "missing helper feature: $feature" }
 }

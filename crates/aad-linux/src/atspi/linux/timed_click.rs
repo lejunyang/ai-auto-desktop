@@ -203,6 +203,7 @@ impl LinuxBackend {
             args: &args,
             nonce: &nonce,
             payload: Some(payload.as_bytes()),
+            plan: None,
             handshakes,
             poll: Duration::from_millis(1),
             cleanup_grace: CLEANUP,
@@ -213,6 +214,7 @@ impl LinuxBackend {
                 busy: self.path_validation_busy.clone(),
                 validate: validate_phase,
             },
+            timed: None,
         })
         .and_then(|output| {
             parse_input_helper(

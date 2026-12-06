@@ -1,4 +1,4 @@
-//! Deterministic movement and timing for physical input.
+//! Versioned, deterministic physical input plans.
 
 pub const CLICK_PLANNER_VERSION: u32 = 1;
 pub const MIN_CLICK_SPEED: f64 = 0.5;
@@ -308,5 +308,419 @@ mod tests {
         edge.start = edge.target;
         assert!(plan_click(edge, seed, 1.0, None).unwrap().moves.is_empty());
         assert!(plan_click(edge, seed, f64::NAN, None).is_none());
+    }
+}
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+
+pub const MIN_TYPE_INTERVAL_MS: u32 = 1;
+pub const MAX_TYPE_INTERVAL_MS: u32 = 2_000;
+pub const TYPING_PLANNER_VERSION: u32 = 2;
+pub const MIN_TYPING_SPEED: f64 = 0.5;
+pub const MAX_TYPING_SPEED: f64 = 2.0;
+pub const MAX_TYPING_HOLD_MS: u32 = 300;
+
+/// Keeping the wire shape here gives native workflows and control the same
+/// validation rules without a dependency on either runner.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum InputTiming {
+    Fixed {
+        interval_ms: u32,
+    },
+    Timed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        speed: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seed: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        typo_correction: Option<bool>,
+    },
+}
+
+impl InputTiming {
+    pub fn validate(self) -> Result<(), &'static str> {
+        match self {
+            Self::Fixed { interval_ms }
+                if !(MIN_TYPE_INTERVAL_MS..=MAX_TYPE_INTERVAL_MS).contains(&interval_ms) =>
+            {
+                Err("interval_ms must be 1..=2000")
+            }
+            Self::Timed {
+                speed: Some(speed), ..
+            } if !(MIN_TYPING_SPEED..=MAX_TYPING_SPEED).contains(&speed) => {
+                Err("speed must be 0.5..=2")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn validate_text(self, keys: bool, text: &str) -> Result<(), &'static str> {
+        self.validate()?;
+        if matches!(
+            self,
+            Self::Timed {
+                typo_correction: Some(true),
+                ..
+            }
+        ) && (!keys || !text.bytes().all(|byte| matches!(byte, b' '..=b'~')))
+        {
+            return Err("typo_correction requires mode=keys and single-line ASCII text");
+        }
+        Ok(())
+    }
+
+    pub fn unsupported_message(self) -> &'static str {
+        match self {
+            Self::Fixed { .. } => "a fixed keystroke interval is only available on Linux X11",
+            Self::Timed { .. } => "human typing rhythm is only available on Linux X11",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InputTiming {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{value::MapAccessDeserializer, Error, MapAccess, Visitor};
+
+        // A present null differs from an omitted field in the public schema.
+        fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default, deserialize_with = "present")]
+            interval_ms: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            speed: Option<f64>,
+            #[serde(default, deserialize_with = "present")]
+            seed: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            typo_correction: Option<bool>,
+        }
+
+        struct TimingObject;
+        impl<'de> Visitor<'de> for TimingObject {
+            type Value = Fields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an input_timing object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(MapAccessDeserializer::new(fields))
+            }
+        }
+
+        let Fields {
+            interval_ms,
+            speed,
+            seed,
+            typo_correction,
+        } = deserializer.deserialize_map(TimingObject)?;
+        let timing = if let Some(interval_ms) = interval_ms {
+            if speed.is_some() || seed.is_some() || typo_correction.is_some() {
+                return Err(D::Error::custom(
+                    "interval_ms is mutually exclusive with speed, seed and typo_correction",
+                ));
+            }
+            Self::Fixed { interval_ms }
+        } else {
+            Self::Timed {
+                speed,
+                seed,
+                typo_correction,
+            }
+        };
+        timing.validate().map_err(D::Error::custom)?;
+        Ok(timing)
+    }
+}
+
+pub fn typing_options_schema() -> Value {
+    json!({
+        "description": "Optional Linux X11 timing. Use a fixed interval or enable human typing rhythm with a seeded schedule.",
+        "oneOf": [
+            {
+                "type": "object", "additionalProperties": false, "required": ["interval_ms"],
+                "properties": {"interval_ms": {"type": "integer", "minimum": MIN_TYPE_INTERVAL_MS, "maximum": MAX_TYPE_INTERVAL_MS}}
+            },
+            {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "speed": {"type": "number", "minimum": MIN_TYPING_SPEED, "maximum": MAX_TYPING_SPEED, "default": 1},
+                    "seed": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Generated and reported when omitted."},
+                    "typo_correction": {"type": "boolean", "default": false, "description": "Allow at most one corrected typo, with a seeded 5% trigger, in a provable ordinary single-line field with mode=keys and ASCII text."}
+                }
+            }
+        ]
+    })
+}
+
+pub struct TypingRequest<'a> {
+    pub chars: &'a [char],
+    pub seed: u32,
+    pub speed: f64,
+    pub typo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeRole {
+    Text,
+    Typo,
+    Backspace,
+    Retype,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypingStroke {
+    pub ch: char,
+    pub down_at_ms: u32,
+    pub hold_ms: u32,
+    pub role: StrokeRole,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypingPlan {
+    pub version: u32,
+    pub seed: u32,
+    pub strokes: Vec<TypingStroke>,
+    pub typo_index: Option<usize>,
+    pub duration_ms: u32,
+}
+
+// One neighboring key per letter on US QWERTY. The backend checks both
+// the intended character and its substitute against the live key map.
+const LETTER_NEIGHBORS: &[u8; 26] = b"svxswdfguhjknbiowearycqztx";
+
+fn neighboring_letter(ch: char) -> Option<char> {
+    let lower = ch.to_ascii_lowercase();
+    if !lower.is_ascii_lowercase() {
+        return None;
+    }
+    let neighbor = char::from(LETTER_NEIGHBORS[lower as usize - 'a' as usize]);
+    Some(if ch.is_ascii_uppercase() {
+        neighbor.to_ascii_uppercase()
+    } else {
+        neighbor
+    })
+}
+
+fn extra_gap(previous: char, next: char) -> u32 {
+    let mut extra = match previous {
+        ' ' => 30,
+        ch if ch.is_ascii_punctuation()
+            || matches!(ch, '，' | '。' | '！' | '？' | '、' | '；' | '：') =>
+        {
+            70
+        }
+        _ => 0,
+    };
+    if previous == next {
+        extra += 35;
+    }
+    if (previous.is_uppercase() && next.is_lowercase())
+        || (previous.is_lowercase() && next.is_uppercase())
+    {
+        extra += 45;
+    }
+    extra
+}
+
+pub fn plan_typing(request: TypingRequest<'_>) -> Option<TypingPlan> {
+    let TypingRequest {
+        chars,
+        seed,
+        speed,
+        typo,
+    } = request;
+    if chars.is_empty() || !(MIN_TYPING_SPEED..=MAX_TYPING_SPEED).contains(&speed) {
+        return None;
+    }
+    let mut rng = Rng(seed);
+    let typo = if typo && chars.len() >= 3 && chars.iter().all(char::is_ascii) {
+        let candidates: Vec<_> = chars
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &ch)| neighboring_letter(ch).map(|wrong| (index, wrong)))
+            .collect();
+        // Version 2 draws once per eligible, explicitly enabled action. Five
+        // outcomes out of 100 permit one correction; the next draw selects its
+        // position. Disabled or ineligible actions consume no trigger draw.
+        if candidates.is_empty() || rng.draw(100) >= 5 {
+            None
+        } else {
+            Some(candidates[rng.draw(candidates.len() as u32) as usize])
+        }
+    } else {
+        None
+    };
+    let events = chars.iter().enumerate().flat_map(|(index, &ch)| {
+        if let Some((_, wrong)) = typo.filter(|(at, _)| *at == index) {
+            [
+                Some((wrong, StrokeRole::Typo)),
+                Some(('\u{8}', StrokeRole::Backspace)),
+                Some((ch, StrokeRole::Retype)),
+            ]
+        } else {
+            [Some((ch, StrokeRole::Text)), None, None]
+        }
+    });
+    let scaled = |ms: u32| (f64::from(ms) / speed).round() as u32;
+    let mut strokes: Vec<TypingStroke> =
+        Vec::with_capacity(chars.len() + 2 * usize::from(typo.is_some()));
+    for (ch, role) in events.flatten() {
+        let down_at_ms = match strokes.last() {
+            Some(previous) => previous
+                .down_at_ms
+                .checked_add(scaled(140 + rng.draw(81) + extra_gap(previous.ch, ch)))?,
+            None => 0,
+        };
+        strokes.push(TypingStroke {
+            ch,
+            down_at_ms,
+            hold_ms: scaled(94 + rng.draw(45)),
+            role,
+        });
+    }
+    let last = strokes.last()?;
+    Some(TypingPlan {
+        version: TYPING_PLANNER_VERSION,
+        seed,
+        typo_index: typo.map(|(index, _)| index),
+        duration_ms: last.down_at_ms.checked_add(last.hold_ms)?,
+        strokes,
+    })
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+
+    fn plan(text: &str, seed: u32, speed: f64, typo: bool) -> Option<TypingPlan> {
+        plan_typing(TypingRequest {
+            chars: &text.chars().collect::<Vec<_>>(),
+            seed,
+            speed,
+            typo,
+        })
+    }
+
+    #[test]
+    fn version_two_has_stable_draws_and_speed_scaling() {
+        let text = "AaLLoo!!, .? Zz";
+        let normal = plan(text, 42, 1.0, false).unwrap();
+        assert_eq!(normal, plan(text, 42, 1.0, false).unwrap());
+        let different = plan(text, 43, 1.0, false).unwrap();
+        let fast = plan(text, 42, 2.0, false).unwrap();
+        let slow = plan(text, 42, 0.5, false).unwrap();
+        assert_eq!(normal.version, 2);
+        assert_eq!(normal.seed, 42);
+        assert_eq!(
+            normal.strokes.iter().map(|s| s.ch).collect::<String>(),
+            text
+        );
+        assert_eq!(normal.strokes[0].down_at_ms, 0);
+        assert_eq!(normal.strokes[0].hold_ms, 98);
+        assert_ne!(
+            normal.strokes[1].down_at_ms,
+            different.strokes[1].down_at_ms
+        );
+        assert_ne!(normal.strokes[0].hold_ms, different.strokes[0].hold_ms);
+        for ((stroke, fast), slow) in normal.strokes.iter().zip(&fast.strokes).zip(&slow.strokes) {
+            assert!((94..=138).contains(&stroke.hold_ms));
+            assert_eq!(fast.hold_ms, stroke.hold_ms.div_ceil(2));
+            assert_eq!(slow.hold_ms, stroke.hold_ms * 2);
+            assert!(slow.hold_ms <= MAX_TYPING_HOLD_MS);
+        }
+        assert!(fast.duration_ms < normal.duration_ms && normal.duration_ms < slow.duration_ms);
+    }
+
+    #[test]
+    fn transition_penalties_are_separate_from_seeded_jitter() {
+        let gap = |text| plan(text, 42, 1.0, false).unwrap().strokes[1].down_at_ms;
+        let base = gap("ab");
+        assert!((140..=220).contains(&base));
+        assert_eq!(gap("aa"), base + 35);
+        assert_eq!(gap("aA"), base + 45);
+        assert_eq!(gap(" a"), base + 30);
+        assert_eq!(gap("!a"), base + 70);
+        assert_eq!(gap("，好"), gap("你好") + 70);
+    }
+
+    #[test]
+    fn correction_has_one_layout_neighbor_backspace_and_retype() {
+        let text = "AaLLoo!!, .? Zz";
+        let plain = plan(text, 347, 1.0, false).unwrap();
+        assert_eq!(plain.typo_index, None);
+        assert!(plain.strokes.iter().all(|s| s.role == StrokeRole::Text));
+        let mut hits = 0;
+        for seed in 0..1000 {
+            let disabled = plan(text, seed, 1.0, false).unwrap();
+            assert_eq!(disabled.typo_index, None);
+            let corrected = plan(text, seed, 1.0, true).unwrap();
+            let Some(at) = corrected.typo_index else {
+                assert_eq!(corrected.strokes.len(), plain.strokes.len());
+                assert!(corrected.strokes.iter().all(|s| s.role == StrokeRole::Text));
+                continue;
+            };
+            hits += 1;
+            let original = plain.strokes[at].ch;
+            assert_eq!(corrected.strokes.len(), plain.strokes.len() + 2);
+            assert_eq!(corrected.strokes[at].role, StrokeRole::Typo);
+            assert_ne!(corrected.strokes[at].ch, original);
+            assert_eq!(
+                corrected.strokes[at].ch.is_uppercase(),
+                original.is_uppercase()
+            );
+            assert_eq!(
+                (corrected.strokes[at + 1].role, corrected.strokes[at + 1].ch),
+                (StrokeRole::Backspace, '\u{8}')
+            );
+            assert_eq!(
+                (corrected.strokes[at + 2].role, corrected.strokes[at + 2].ch),
+                (StrokeRole::Retype, original)
+            );
+            assert_eq!(
+                corrected
+                    .strokes
+                    .iter()
+                    .filter(|s| matches!(s.role, StrokeRole::Text | StrokeRole::Retype))
+                    .map(|s| s.ch)
+                    .collect::<String>(),
+                text
+            );
+        }
+        assert_eq!(hits, 51, "version 2: 51 of seeds 0..1000 trigger a typo");
+        for text in ["你好，世界！你好。", "Ab", "!?."] {
+            assert_eq!(plan(text, 42, 1.0, true), plan(text, 42, 1.0, false));
+        }
+    }
+
+    #[test]
+    fn fixed_typo_samples_cover_hit_miss_and_disabled() {
+        let text = "AaLLoo!!, .? Zz";
+        for (name, seed, enabled, hit) in [
+            ("hit", 18, true, true),
+            ("miss", 42, true, false),
+            ("disabled", 18, false, false),
+        ] {
+            let sample = plan(text, seed, 1.0, enabled).unwrap();
+            assert_eq!(sample, plan(text, seed, 1.0, enabled).unwrap());
+            assert_eq!(sample.typo_index.is_some(), hit);
+            println!("{name}: speed=1 typo={enabled} {sample:?}");
+        }
+    }
+
+    #[test]
+    fn empty_text_and_invalid_speeds_have_no_plan() {
+        assert!(plan("", 0, 1.0, false).is_none());
+        for speed in [0.49, 2.01, f64::NAN, f64::INFINITY] {
+            assert!(plan("a", 0, speed, false).is_none());
+        }
     }
 }

@@ -353,13 +353,13 @@ impl Backend for NativeBackend {
             .map(|name| name.to_string())
             .collect()
     }
-    fn check_input_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
+    fn check_input_timing(&self, timing: crate::InputTiming) -> Result<()> {
         #[cfg(target_os = "linux")]
         if matches!(self.flavor, Flavor::Linux) && !aad_linux::wayland_portal::is_wayland_session()
         {
             return Ok(());
         }
-        Err(crate::input_timing_unsupported())
+        Err(crate::input_timing_unsupported(timing))
     }
 
     fn check_action_support(
@@ -415,14 +415,33 @@ impl Backend for NativeBackend {
                     .unwrap_or("Linux XTest helper handshake is incompatible"),
             ));
         }
-        if helper["ready"] != true {
-            return Ok(());
-        }
         let straight_drag =
             matches!(action, Action::Drag { path, .. } if path.is_empty() && !cross_resource);
         let features = helper["features"].as_array();
         let has_feature =
             |name: &str| features.is_some_and(|list| list.iter().any(|feature| feature == name));
+        #[cfg(target_os = "linux")]
+        if matches!(
+            action,
+            Action::TypeText {
+                input_timing: Some(crate::InputTiming::Timed { .. }),
+                ..
+            }
+        ) {
+            return aad_linux::atspi::require_x11_timed_typing_features(
+                matches!(
+                    action.input_timing(),
+                    Some(crate::InputTiming::Timed {
+                        typo_correction: Some(true),
+                        ..
+                    })
+                ),
+                has_feature,
+            );
+        }
+        if helper["ready"] != true {
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         match action {
             Action::TypeText { mode, .. } => {

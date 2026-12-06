@@ -87,8 +87,8 @@ pub trait Backend: Send + Sync {
         ))
     }
     fn capabilities(&self) -> Vec<String>;
-    fn check_input_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
-        Err(input_timing_unsupported())
+    fn check_input_timing(&self, timing: InputTiming) -> Result<()> {
+        Err(input_timing_unsupported(timing))
     }
     /// Report an explicit action's backend prerequisite before the generic
     /// capability check. Discovery can omit an unavailable action.
@@ -1654,8 +1654,8 @@ impl Session {
                         }
                     }
                 }
-                if action.input_timing().is_some() {
-                    backend.check_input_timing(&observation.raw, action)?;
+                if let Some(timing) = action.input_timing() {
+                    backend.check_input_timing(*timing)?;
                 }
                 backend.check_action_support(&observation.raw, action, drag_destination.is_some())?;
                 if let Some((_, destination_node)) = &drag_destination {
@@ -2596,22 +2596,14 @@ fn text_answer(read: &Value, provider: &str) -> Value {
     answer
 }
 
-fn input_timing_unsupported() -> AutomationError {
-    error(
-        "CONTROL.ACTION_UNSUPPORTED",
-        "a fixed keystroke interval is only available on Linux X11",
-    )
+fn input_timing_unsupported(timing: InputTiming) -> AutomationError {
+    error("CONTROL.ACTION_UNSUPPORTED", timing.unsupported_message())
 }
 
 fn validate_action(action: &Action, access: &browser_access::BrowserAccess) -> Result<()> {
-    if action.input_timing().is_some_and(|timing| {
-        !(MIN_TYPE_INTERVAL_MS..=MAX_TYPE_INTERVAL_MS).contains(&timing.interval_ms)
-    }) {
-        return Err(error(
-            "CONTROL.INVALID_REQUEST",
-            "interval_ms must be 1..=2000",
-        ));
-    }
+    action
+        .validate_input_timing()
+        .map_err(|message| error("CONTROL.INVALID_REQUEST", message))?;
     if let Action::SecretInput { secret_ref } = action {
         if !valid_secret_ref(secret_ref) {
             return Err(error(

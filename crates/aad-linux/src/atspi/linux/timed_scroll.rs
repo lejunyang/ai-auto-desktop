@@ -81,6 +81,7 @@ impl LinuxBackend {
                 args: &args,
                 nonce: &nonce,
                 payload: Some(payload.as_bytes()),
+                plan: None,
                 // One before moving the pointer, one before each detent.
                 handshakes: usize::from(notches) + 1,
                 poll: Duration::from_millis(1),
@@ -92,6 +93,7 @@ impl LinuxBackend {
                     validate,
                 },
                 timing: None,
+                timed: None,
             })?;
             parse_input_helper(output, "timed_scroll", u64::from(notches), process_id)
         };

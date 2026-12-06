@@ -5,6 +5,7 @@
 //! accessibility D-Bus with pure-Rust `zbus`; no Python worker is involved.
 
 use aad_core::AutomationError;
+use aad_platform::input_timing::{typing_options_schema, InputTiming};
 use aad_plugin::{manifest, CapabilityManifest};
 use aad_runtime::{ArtifactStore, CancellationToken, Provider};
 use serde_json::{json, Map, Value};
@@ -92,6 +93,27 @@ pub struct WindowAnchor {
     pub native: NativeRef,
     pub bounds: Bounds,
     x11: Option<X11WindowBinding>,
+}
+
+/// Explicit timed input bound to a freshly resolved AT-SPI element.
+pub struct TimedTextRequest<'a> {
+    pub target: &'a NativeRef,
+    pub window: Option<&'a WindowAnchor>,
+    pub text: &'a str,
+    pub keys: bool,
+    pub process_id: u32,
+    pub deadline: Instant,
+    pub seed: Option<u32>,
+    pub speed: f64,
+    pub typo_correction: bool,
+}
+
+fn timed_typing_unavailable() -> AutomationError {
+    driver_error(
+        "DRIVER.ACTION_UNSUPPORTED",
+        "Linux XTest helper is missing timed-typing-v1",
+    )
+    .with_detail("required_feature", json!("timed-typing-v1"))
 }
 
 /// Private platform state returned by the Linux backend for this observation.
@@ -377,6 +399,16 @@ pub trait AtspiBackend: Send + Sync {
             "DRIVER.ACTION_UNSUPPORTED",
             "layout-aware key typing is unavailable",
         ))
+    }
+    fn check_timed_typing_support(
+        &self,
+        _correction: bool,
+        _deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        Err(timed_typing_unavailable())
+    }
+    fn type_text_timed(&self, _request: TimedTextRequest<'_>) -> Result<Value, AutomationError> {
+        Err(timed_typing_unavailable())
     }
     fn pointer_click(
         &self,
@@ -1505,9 +1537,14 @@ impl AtspiProvider {
             _ => {}
         }
         only_keys(args, &allowed)?;
-        let (interval, timing) = match action {
+        let (type_timing, timing) = match action {
             "type_text" => (
-                args.get("input_timing").map(type_interval).transpose()?,
+                args.get("input_timing")
+                    .map(|value| {
+                        serde_json::from_value::<InputTiming>(value.clone())
+                            .map_err(|error| invalid(error.to_string()))
+                    })
+                    .transpose()?,
                 None,
             ),
             "pointer_gesture" => (
@@ -1528,6 +1565,23 @@ impl AtspiProvider {
         } else {
             false
         };
+        if let Some(timing) = type_timing {
+            timing
+                .validate_text(type_keys, ordinary_text(args.get("text"))?)
+                .map_err(invalid)?;
+            if matches!(timing, InputTiming::Timed { .. }) {
+                self.backend.check_timed_typing_support(
+                    matches!(
+                        timing,
+                        InputTiming::Timed {
+                            typo_correction: Some(true),
+                            ..
+                        }
+                    ),
+                    deadline,
+                )?;
+            }
+        }
         let path = if action == "drag" {
             parse_drag_path(args)?
         } else {
@@ -1824,6 +1878,29 @@ impl AtspiProvider {
                 "type_text" => {
                     let text = ordinary_text(args.get("text"))?;
                     let process = process_id(&node, &fresh)?;
+                    let interval = match type_timing {
+                        None => None,
+                        Some(InputTiming::Fixed { interval_ms }) => {
+                            Some(Duration::from_millis(interval_ms.into()))
+                        }
+                        Some(InputTiming::Timed {
+                            seed,
+                            speed,
+                            typo_correction,
+                        }) => {
+                            return self.backend.type_text_timed(TimedTextRequest {
+                                target: &native,
+                                window: window.as_ref(),
+                                text,
+                                keys: type_keys,
+                                process_id: process,
+                                deadline,
+                                seed,
+                                speed: speed.unwrap_or(1.0),
+                                typo_correction: typo_correction.unwrap_or(false),
+                            });
+                        }
+                    };
                     if type_keys {
                         self.backend.type_text_keys(
                             &native,
@@ -2798,18 +2875,6 @@ fn redact_secret_error(error: AutomationError) -> AutomationError {
         .with_detail("redacted", json!(true))
 }
 
-fn type_interval(value: &Value) -> Result<Duration, AutomationError> {
-    let fields = value
-        .as_object()
-        .ok_or_else(|| invalid("input_timing must be an object"))?;
-    only_keys(fields, &["interval_ms"])?;
-    value["interval_ms"]
-        .as_u64()
-        .filter(|ms| (1..=2_000).contains(ms))
-        .map(Duration::from_millis)
-        .ok_or_else(|| invalid("interval_ms must be 1..=2000"))
-}
-
 fn ordinary_text(value: Option<&Value>) -> Result<&str, AutomationError> {
     let text = bounded_text(value, true)?;
     if text.chars().count() > MAX_TYPE_TEXT_CHARS
@@ -3751,10 +3816,7 @@ fn manifest_document() -> Value {
         } else {
             actions[name]["input_schema"]["properties"]["mode"] =
                 json!({"type": ["string", "null"], "enum": ["unicode", "keys", null]});
-            actions[name]["input_schema"]["properties"]["input_timing"] = json!({
-                "type": "object", "additionalProperties": false, "required": ["interval_ms"],
-                "properties": {"interval_ms": {"type": "integer", "minimum": 1, "maximum": 2000}}
-            });
+            actions[name]["input_schema"]["properties"]["input_timing"] = typing_options_schema();
             actions[name]["description"] = json!(
                 "重新验证并聚焦目标后输入；unicode 为默认普通文本路径，keys 使用现有布局键位参与输入法组合，不保证提交文本等于键串。"
             );
@@ -3939,6 +4001,7 @@ pub(crate) use linux::kde_picker::KdeDialog;
 #[cfg(target_os = "linux")]
 pub use linux::{
     check_x11_timed_click_support, check_x11_timed_scroll_support, require_x11_keyboard_features,
+    require_x11_timed_typing_features,
 };
 
 #[cfg(test)]
@@ -4922,6 +4985,33 @@ mod tests {
     }
 
     #[test]
+    fn native_timed_typing_rejects_bad_options_and_missing_helper_before_capture() {
+        let backend = Arc::new(FakeBackend::default());
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let observed = take_snapshot(&provider);
+        for (timing, code) in [
+            (json!({"interval_ms":50,"seed":1}), "DRIVER.INVALID_REQUEST"),
+            (json!({"typo_correction":true}), "DRIVER.INVALID_REQUEST"),
+            (json!({}), "DRIVER.ACTION_UNSUPPORTED"),
+        ] {
+            let error = provider.invoke(
+                "desktop.linux_atspi.type_text@1",
+                json!({
+                    "target":{"snapshot_id":observed["snapshot_id"],"revision":observed["revision"],"node_id":"n0"},
+                    "locator":locator(), "text":"nihao", "input_timing":timing,
+                }),
+                Some(Duration::from_secs(1)),
+            ).unwrap_err();
+            assert_eq!(error.code, code);
+            if code == "DRIVER.ACTION_UNSUPPORTED" {
+                assert_eq!(error.details["required_feature"], "timed-typing-v1");
+            }
+        }
+        assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn input_timing_options_are_parsed_by_their_action() {
         for mode in ["unicode", "keys"] {
             for interval in [None, Some(50)] {
@@ -4957,7 +5047,7 @@ mod tests {
                 json!({"interval_ms":50}),
                 "DRIVER.INVALID_REQUEST",
             ),
-            ("type_text", json!({"seed":42}), "DRIVER.INVALID_REQUEST"),
+            ("type_text", json!({"seed":42}), "DRIVER.ACTION_UNSUPPORTED"),
         ] {
             let backend = Arc::new(FakeBackend::default());
             let provider = AtspiProvider::new(backend.clone()).unwrap();

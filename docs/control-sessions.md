@@ -50,6 +50,7 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 | --- | --- | --- |
 | 单次、无修饰键的物理左键单击 | `speed` 默认 1、范围 0.5–2；`seed` 为可选的 32 位无符号整数 | `aad do click --human`，可加 `--speed`、`--seed` |
 | `type_text` 的 `keys` 或 `unicode` 模式 | `interval_ms` 为 1–2000 毫秒整数 | `aad do type-text --interval-ms 150` |
+| `type_text` 的拟人节奏 | `speed` 默认 1、范围 0.5–2；可选 `seed`、`typo_correction` | `aad do type-text --human`，可加 `--speed`、`--seed`、`--typo-correction` |
 
 ```json
 {"type":"click","input_timing":{"speed":1.5,"seed":42}}
@@ -59,7 +60,7 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 {"type":"type_text","mode":"keys","text":"Hello","input_timing":{"interval_ms":150}}
 ```
 
-两种动作共用回执字段 `input_timing` 与 `input_progress`。前者记录计划和时序测量，
+这些动作共用回执字段 `input_timing` 与 `input_progress`。前者记录计划和时序测量，
 后者记录实际派发进度及释放状态。保存的步骤只有应用选择器、locator 和动作参数；
 每次回放都先重新观察和定位，不保存会话引用或运行回执。
 单击回放按实时指针和新几何重算轨迹。
@@ -72,7 +73,7 @@ control NDJSON、MCP `control_act`、`run_steps` 和保存的 control 工作流�
 | 动作失败 | `error.details.input_timing` 与 `error.details.input_progress`；有时序信息的失败步骤也保留回执 |
 
 单击的 `input_timing` 给出规划器版本、种子、速度、移动数及计划的移动、停稳和持按时长。
-打字的 `input_timing` 给出 `schedule: fixed_interval_v1`、`interval_ms`、`strokes`、
+固定间隔打字的 `input_timing` 给出 `schedule: fixed_interval_v1`、`interval_ms`、`strokes`、
 `planned_ms`、`actual_ms` 和 `late_strokes`。`actual_ms` 测量首次至最后一次发出焦点校验确认的耗时；
 首笔前被拒绝时为 `null`。应用实收时间另由应用记录。
 
@@ -96,7 +97,7 @@ helper 支持 `text-confirmation-ack-v1` 时，最低预算取两种估算中较
 预算能容纳全部完整回执时用 250 毫秒，否则缩短，最低为 50 毫秒。
 兼容的旧 helper 在所有字间都使用 250 毫秒的回执上限，预算也按这一上限计算。
 
-上述打字预算均为末笔留出 10 毫秒派发和 250 毫秒窗口回执，另留 250 毫秒清理。
+上述固定间隔打字预算均为末笔留出 10 毫秒派发和 250 毫秒窗口回执，另留 250 毫秒清理。
 只有末笔使用临时 Unicode 键码时，helper 才在恢复键表前等待该笔的窗口回执。
 首笔前预算不足时返回 `DRIVER.TIMEOUT`，不发按键。
 应用超出分配到的回执时限时停止后续派发，已收到的文字可能保留。
@@ -160,6 +161,37 @@ helper 握手中的完整证明次数为 `1 + ceil(notches / 3)`（移动前一�
 每次获取一次证明树，不含动作入口已有的观察与定位。D-Bus 属性读取量仍取决于树规模与定位器。
 完整矩阵结果、历史样本、复现命令和当前时序口径见 [GTK 滚轮验收](testing/x11-timed-scroll.md)。
 GUI 验证须持有 `/tmp/aad-study-gui.lock`，避开 `DISPLAY=:10`。
+
+**X11 拟人打字。** `aad do type-text --human` 为每个字符规划实际持键时长和相邻按下间隔。
+`--speed` 为 0.5–2，默认 1；`--seed` 为无符号 32 位整数，省略时生成并在回执中返回。
+control、MCP、即时步骤、保存工作流及原生 `desktop.linux_atspi.type_text@1` 的 `with` 使用同一对象：
+
+```json
+{"type":"type_text","mode":"keys","text":"AaLLoo!!, .? Zz","input_timing":{"speed":1,"seed":18,"typo_correction":true}}
+```
+
+空对象 `{}` 也显式启用拟人节奏。固定 `{interval_ms}` 与 `speed`、`seed`、`typo_correction` 互斥。
+其他后端在派发前返回 `CONTROL.ACTION_UNSUPPORTED`；X11 helper 必须支持 `timed-typing-v1`。
+保存时保留选项与 locator，回放重新观察和定位。
+
+`--typo-correction` 默认关闭。开启后，打字规划器 v2 在合格动作中按种子以 5% 概率规划至多一次错键、退格和补字。
+只适用于普通单行、非保护、无输入法组合、可映射 ASCII 布局键的 `keys` 动作。
+退格前必须重新证实同一字段的焦点、正文、无选区和插入位置；证明失效则停发并返回部分派发进度。
+`unicode`、非 ASCII 和多行请求使用纠错时在输入前拒绝。
+无法读取文本或插入点、存在选区、无法证明输入法条件时，也在首笔前拒绝。
+纠错要求 helper 的 `timed-typing-correction-v1` 能力，旧的计时 helper 可继续执行关闭纠错的请求。
+`typo_correction.correction_pending` 表示纠错序列尚未完成。最终字段内容仍由独立回读确认。
+
+拟人计划保留每笔持按、按下间隔、窗口确认、焦点复核与 250 毫秒释放预算。
+启动时和首笔确认时都检查剩余预算，确认时限按可用时间在 50–250 毫秒内选择。
+长文可显式提高 `timeout_ms`，上限仍为 30000；超预算先拒绝整段。
+迟到会顺延后续间隔，每笔按下前仍重新验证原元素。
+
+`backend_result.input_timing` 的 `schedule=timed_typing_v1` 回报实际 seed、打字规划器版本、速度、计划耗时、
+实测持按和间隔摘要、已派发计数、阶段及释放状态。计划时间和应用事件时间分别保留。
+即时与保存步骤按 step id 带上回执；失败回执也保留进度。回执不包含正文、字符、键码或坐标。
+
+[待验证] 拟人打字的 GTK 实收时序、纠错最终文本、失焦隔离和取消释放，需在独立 Xvfb/D-Bus/GTK 环境串行验收。
 
 Chromium/CDP 键盘：先聚焦被观察元素并确认焦点（含开放 shadow root 内的深层焦点）和文档焦点都在它上面，再发键。
 `type_text` 只在可编辑节点上提供，逐字符发送，每个字符前重新确认焦点，焦点移走即以 `CONTROL.FOCUS_LOST`
