@@ -1138,3 +1138,86 @@ test('more than 256 groups flush and each head keeps its own stack', async () =>
   }
 });
 
+
+test('more than 8192 completed requests evict inputs but every group head keeps its own stack', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // One endpoint per request forces a group flush every 256 requests, and the
+  // 8200 completed requests exceed the 8192 resident input cache. The paced
+  // chunks keep the recorder's pending set under its 1024 limit so every
+  // request start is persisted; without pacing the burst is rejected.
+  const total=8200;
+  const page=`<!doctype html><meta charset="UTF-8"><title>超过缓存</title>
+<button id="go" type="button">多请求</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',async()=>{
+    const total=${total}; const chunk=10;
+    const wait=ms=>new Promise(r=>setTimeout(r,ms));
+    for(let i=0;i<total;i+=chunk){
+      const calls=[];
+      for(let j=i;j<Math.min(i+chunk,total);j++) calls.push(fetch('/api/item/'+j,{method:'POST'}).then(r=>r.json()));
+      await Promise.all(calls);
+      await wait(30);
+    }
+    document.getElementById('status').textContent='done';
+  });
+</script>`;
+  const server=(req,res)=>{
+    if(req.url.startsWith('/api/item/')){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'evict-inputs');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','180'],env,180_000);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('all requests served',()=>f.cdp.eval("document.getElementById('status').textContent==='done'"),150000);
+    await delay(1500);
+    await ok(['browser','record','stop','--out',out],env,180_000);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const starts=(await jsonl(join(out,'evidence','network-requests.jsonl'))).filter(r=>r.phase==='start');
+    assert.equal(starts.length,total,`the persisted log keeps every request start`);
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    assert.equal(network.length,total,`each distinct endpoint is its own group`);
+    let evicted=0, memberTotal=0;
+    for(const group of network){
+      memberTotal+=group.member_count??group.count??1;
+      const ref=group.id;
+      assert.ok(ref.startsWith('req-'),JSON.stringify(group));
+      assert.equal(group.attribution?.request_ref,ref,JSON.stringify(group));
+      if((group.attribution?.reasons||[]).includes('revision_evicted')) evicted++;
+      if(group.stack_ref){
+        assert.equal(group.stack_ref,'stack-'+ref.slice(4),`group ${ref} borrowed a stack`);
+        assert.ok((group.attribution?.evidence_refs||[]).includes(group.stack_ref),
+          `group ${ref} stack ${group.stack_ref} missing from its own evidence ${JSON.stringify(group.attribution?.evidence_refs)}`);
+      }
+    }
+    assert.equal(memberTotal,total,`the groups account for every request`);
+    assert.ok(evicted>0,`the run must exceed the 8192 resident input cache`);
+    // Eviction is a degraded but honest state: the evidence is marked
+    // incomplete for review, and it must not report a concrete inconsistency.
+    const summary=await ok(['browser','record','summary','--out',out],env,180_000);
+    assert.equal(summary.needs_review,true,JSON.stringify(summary));
+    assert.equal(summary.evidence_integrity?.complete,false,JSON.stringify(summary.evidence_integrity));
+    assert.deepEqual(summary.evidence_integrity?.problems,[],JSON.stringify(summary.evidence_integrity));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
