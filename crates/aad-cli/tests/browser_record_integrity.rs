@@ -145,12 +145,14 @@ impl AttributionFixture {
         )
         .unwrap();
         let members: Vec<String> = (1..=self.requests).map(|id| format!("req-{id}")).collect();
-        let mut group = json!({"id": "req-1", "step_id": 1, "count": self.requests,
+        let mut group = json!({"id": "req-1", "step_id": 1, "association": "assigned",
+            "count": self.requests,
             "member_count": self.requests, "members": members, "members_truncated": false,
             "request": {"method": "POST", "url": "https://example.test/api"},
             "response": {"status": 200}, "body_status": "ok",
             "attribution": {"request_ref": "req-1", "state": "assigned", "step_id": 1,
-                "confidence": "medium", "reasons": ["same_frame"]}});
+                "confidence": "medium", "reasons": ["same_frame"],
+                "evidence_refs": [], "candidates": []}});
         if self.stacks > 0 {
             group["stack_ref"] = json!("stack-1");
         }
@@ -655,6 +657,149 @@ fn a_network_projection_that_disagrees_with_the_final_decision_fails() {
                 let problem = problem.as_str().unwrap();
                 problem.contains("group req-1 has attribution state=")
                     && problem.contains("unassigned")
+            }),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_projection_top_level_step_that_disagrees_with_the_final_decision_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // Consumers read the top-level `step_id`, so a projection that points the
+    // request at another step while the nested attribution and the final
+    // decision still say step 1 must be rejected.
+    let path = temp.path().join("evidence/network.jsonl");
+    let mut group: Value = serde_json::from_str(fs::read_to_string(&path).unwrap().trim()).unwrap();
+    group["step_id"] = json!(2);
+    fs::write(&path, group.to_string() + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| {
+                let problem = problem.as_str().unwrap();
+                problem.contains("group req-1 has top-level step_id=")
+                    && problem.contains("final decision has step_id=1")
+            }),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_projection_evidence_ref_that_does_not_exist_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // Point both the projection and the decision at a stack no initiator
+    // journal records. Only checking that a decision cites a ref is not
+    // enough; the ref must resolve.
+    let decision_path = temp.path().join("evidence/attribution.jsonl");
+    let rows: Vec<String> = (1..=2u64)
+        .map(|id| {
+            let evidence = if id == 1 {
+                json!(["missing-stack"])
+            } else {
+                json!([])
+            };
+            json!({"schema": 1, "request_ref": format!("req-{id}"), "state": "assigned",
+                "step_id": 1, "confidence": "medium", "reasons": ["same_frame"],
+                "evidence_refs": evidence, "candidates": [], "candidates_total": 0,
+                "candidates_truncated": false, "policy_version": "action-window-1",
+                "revision": 2, "final": true})
+            .to_string()
+        })
+        .collect();
+    fs::write(&decision_path, rows.join("\n") + "\n").unwrap();
+    let group_path = temp.path().join("evidence/network.jsonl");
+    let mut group: Value =
+        serde_json::from_str(fs::read_to_string(&group_path).unwrap().trim()).unwrap();
+    group["attribution"]["evidence_refs"] = json!(["missing-stack"]);
+    fs::write(&group_path, group.to_string() + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem
+                .as_str()
+                .unwrap()
+                .contains("cites missing-stack")),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_member_evidence_ref_that_belongs_to_another_request_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // `req-2` cites `stack-1`, which resolves but belongs to `req-1`. A member
+    // past the group head must not borrow a neighbour's stack either.
+    let path = temp.path().join("evidence/attribution.jsonl");
+    let rows: Vec<String> = (1..=2u64)
+        .map(|id| {
+            let evidence = if id == 2 {
+                json!(["stack-1"])
+            } else {
+                json!([])
+            };
+            json!({"schema": 1, "request_ref": format!("req-{id}"), "state": "assigned",
+                "step_id": 1, "confidence": "medium", "reasons": ["same_frame"],
+                "evidence_refs": evidence, "candidates": [], "candidates_total": 0,
+                "candidates_truncated": false, "policy_version": "action-window-1",
+                "revision": 2, "final": true})
+            .to_string()
+        })
+        .collect();
+    fs::write(&path, rows.join("\n") + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| {
+                let problem = problem.as_str().unwrap();
+                problem.contains("attribution for req-2 cites stack-1")
+                    && problem.contains("belongs to req-1")
             }),
         "{summary}"
     );

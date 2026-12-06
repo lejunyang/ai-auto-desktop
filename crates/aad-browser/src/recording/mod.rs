@@ -3450,6 +3450,18 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
                             "attribution for {reference} cites {evidence} that evidence/initiator.jsonl does not record"
                         ));
                     }
+                    // A stack ref names the request that produced it:
+                    // `stack-N` belongs to `req-N`. A copied neighbour's stack
+                    // resolves but is the wrong request's evidence, so check
+                    // the identity on every decision, not only the group head.
+                    if let Some(number) = evidence.strip_prefix("stack-") {
+                        let owner = format!("req-{number}");
+                        if reference != &owner {
+                            problems.push(format!(
+                                "attribution for {reference} cites {evidence} which belongs to {owner}"
+                            ));
+                        }
+                    }
                 }
             }
             if let Some(candidates) = row["candidates"].as_array() {
@@ -3502,14 +3514,32 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
             }
             // The folded group speaks for its head request. Its projection must
             // match that request's final decision instead of an older revision.
+            // Consumers read the top-level `step_id`/`association`, and the
+            // nested attribution's evidence refs, so compare both layers.
             if let Some(head) = group["id"].as_str() {
                 match final_by_ref.get(head) {
                     Some(decision) => {
-                        for key in ["state", "confidence", "step_id", "request_ref"] {
+                        for key in [
+                            "state",
+                            "confidence",
+                            "step_id",
+                            "request_ref",
+                            "evidence_refs",
+                            "candidates",
+                            "root_request_ref",
+                        ] {
                             if group["attribution"][key] != decision[key] {
                                 problems.push(format!(
                                     "evidence/network.jsonl group {head} has attribution {key}={} but its final decision is {}",
                                     group["attribution"][key], decision[key]
+                                ));
+                            }
+                        }
+                        for (top, nested) in [("step_id", "step_id"), ("association", "state")] {
+                            if group[top] != decision[nested] {
+                                problems.push(format!(
+                                    "evidence/network.jsonl group {head} has top-level {top}={} but its final decision has {nested}={}",
+                                    group[top], decision[nested]
                                 ));
                             }
                         }
