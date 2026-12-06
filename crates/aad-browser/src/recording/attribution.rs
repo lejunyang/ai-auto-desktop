@@ -5,6 +5,7 @@
 //! agree inside a bounded time window. Time proximity alone yields a candidate,
 //! never an assignment, and unresolved cross-frame or clock cases stay visible.
 
+use super::clock::ClockEvidence;
 use serde_json::{json, Value};
 
 /// Requests this soon after an intent may belong to it without async evidence.
@@ -38,6 +39,8 @@ pub struct Facts<'a> {
     pub timer: bool,
     /// Cross-frame message receipts that arrived just before this request.
     pub message: Option<MessageEvidence>,
+    /// The request's own source time, mapping status and evidence version.
+    pub clock: ClockEvidence,
     pub evidence: Vec<String>,
 }
 
@@ -49,33 +52,6 @@ pub struct MessageEvidence {
     pub sources: Vec<Option<String>>,
 }
 
-/// How well an intent's own clock is mapped onto the recorder timeline. An
-/// intent that could not be mapped may still be a candidate locator, but its
-/// zero-width wall-clock stamp must never support an assignment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClockTrust {
-    Mapped,
-    Missing,
-    Conflict,
-    Uncertain,
-    Stale,
-}
-
-impl ClockTrust {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ClockTrust::Mapped => "mapped",
-            ClockTrust::Missing => "missing",
-            ClockTrust::Conflict => "conflict",
-            ClockTrust::Uncertain => "uncertain",
-            ClockTrust::Stale => "stale",
-        }
-    }
-    pub fn is_mapped(self) -> bool {
-        matches!(self, ClockTrust::Mapped)
-    }
-}
-
 /// One intent that could explain the request.
 pub struct Candidate {
     pub intent_ref: String,
@@ -85,11 +61,14 @@ pub struct Candidate {
     /// cross-frame message can only be matched to a candidate from the sending
     /// document.
     pub document_id: Option<String>,
+    /// Where the intent locates on the recorder timeline. When the clock could
+    /// not be mapped this is only a locator, never a trusted interval.
     pub lo_ms: f64,
     pub hi_ms: f64,
-    /// Trust in the interval above. Only `Mapped` may support an assignment;
-    /// the rest are kept as candidates with a `clock_*` reason.
-    pub clock: ClockTrust,
+    /// The intent's source time, mapping status, evidence version and sample.
+    /// Only a mapped clock may support an assignment; the rest are kept as
+    /// candidates with a `clock_*` reason.
+    pub clock: ClockEvidence,
 }
 
 impl Candidate {
@@ -121,7 +100,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
                 "step_id": c.step_id,
                 "frame_id": c.frame_id,
                 "document_id": c.document_id,
-                "clock": c.clock.as_str(),
+                "clock": c.clock.to_json(),
                 "reasons": if c.same_frame(facts) { vec!["same_frame"] } else { vec!["cross_frame"] }
             })
         })
@@ -138,6 +117,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             "candidates_total":total,
             "candidates_truncated":total > MAX_CANDIDATES,
             "evidence_refs":facts.evidence,
+            "request_clock":facts.clock.to_json(),
             "policy_version":POLICY_VERSION,
             "revision":1,
             "final":false
@@ -145,7 +125,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
     };
     // An intent whose own clock could not be mapped is a candidate locator, not
     // trusted evidence. Never assign on it; keep it visible with the reason.
-    let clock_reason = |clock: ClockTrust| format!("clock_{}", clock.as_str());
+    let clock_reason = |clock: &ClockEvidence| format!("clock_{}", clock.status.as_str());
     if matched.is_empty() {
         let reason = if facts.background {
             "background_or_timer"
@@ -211,7 +191,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
                     }
                     build("assigned", Some(step), "medium", reasons)
                 }
-                Some(_) => build("unassigned", None, "low", vec![clock_reason(only.clock)]),
+                Some(_) => build("unassigned", None, "low", vec![clock_reason(&only.clock)]),
                 None => build(
                     "unassigned",
                     None,
@@ -256,7 +236,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
                         }
                         build("assigned", Some(step), "medium", reasons)
                     }
-                    Some(_) => build("unassigned", None, "low", vec![clock_reason(only.clock)]),
+                    Some(_) => build("unassigned", None, "low", vec![clock_reason(&only.clock)]),
                     None => build(
                         "unassigned",
                         None,
@@ -299,7 +279,7 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
             );
         };
         if !chosen.clock.is_mapped() {
-            return build("unassigned", None, "low", vec![clock_reason(chosen.clock)]);
+            return build("unassigned", None, "low", vec![clock_reason(&chosen.clock)]);
         }
         if facts.script && !facts.background {
             let mut reasons = vec![
@@ -342,6 +322,7 @@ pub fn inherit(root: &Value, facts: &Facts) -> Value {
         "candidates_total":0,
         "candidates_truncated":false,
         "evidence_refs":facts.evidence,
+        "request_clock":facts.clock.to_json(),
         "root_request_ref":root["request_ref"],
         "policy_version":POLICY_VERSION,
         "revision":1,
@@ -353,6 +334,31 @@ pub fn inherit(root: &Value, facts: &Facts) -> Value {
 mod tests {
     use super::*;
 
+    fn mapped_clock(lo: f64, hi: f64) -> ClockEvidence {
+        ClockEvidence {
+            source: super::super::clock::ClockSource::Performance,
+            source_identity: "perf::doc".into(),
+            source_ms: lo,
+            status: super::super::clock::ClockStatus::Mapped,
+            version: 1,
+            sample_ref: Some("clock-1".into()),
+            interval: Some(super::super::clock::MappedTime {
+                lo_ms: lo,
+                hi_ms: hi,
+            }),
+        }
+    }
+    fn unmapped_clock(status: super::super::clock::ClockStatus) -> ClockEvidence {
+        ClockEvidence {
+            source: super::super::clock::ClockSource::Performance,
+            source_identity: "perf::doc".into(),
+            source_ms: 0.0,
+            status,
+            version: 1,
+            sample_ref: Some("clock-1".into()),
+            interval: None,
+        }
+    }
     fn facts<'a>(frame: &'a str, lo: f64, hi: f64) -> Facts<'a> {
         Facts {
             request_ref: "req-1",
@@ -366,6 +372,7 @@ mod tests {
             background: false,
             timer: false,
             message: None,
+            clock: mapped_clock(lo, hi),
             evidence: vec!["stack-1".into()],
         }
     }
@@ -377,7 +384,7 @@ mod tests {
             document_id: None,
             lo_ms: lo,
             hi_ms: hi,
-            clock: ClockTrust::Mapped,
+            clock: mapped_clock(lo, hi),
         }
     }
     fn candidate_in_document(
@@ -399,7 +406,7 @@ mod tests {
         lo: f64,
         hi: f64,
         step: Option<u64>,
-        clock: ClockTrust,
+        clock: ClockEvidence,
     ) -> Candidate {
         Candidate {
             clock,
@@ -659,7 +666,7 @@ mod tests {
             900.0,
             950.0,
             Some(2),
-            ClockTrust::Missing,
+            unmapped_clock(super::super::clock::ClockStatus::Missing),
         )];
         let a = decide(&f, &c);
         assert_eq!(a["state"], "unassigned");
@@ -667,7 +674,8 @@ mod tests {
         assert_eq!(a["reasons"][0], "clock_missing");
         // The candidate is kept so the missing clock is traceable.
         assert_eq!(a["candidates"].as_array().unwrap().len(), 1);
-        assert_eq!(a["candidates"][0]["clock"], "missing");
+        assert_eq!(a["candidates"][0]["clock"]["status"], "missing");
+        assert_eq!(a["candidates"][0]["clock"]["version"], 1);
     }
 
     #[test]
@@ -679,7 +687,7 @@ mod tests {
             900.0,
             950.0,
             Some(2),
-            ClockTrust::Conflict,
+            unmapped_clock(super::super::clock::ClockStatus::Conflict),
         )];
         let a = decide(&f, &c);
         assert_eq!(a["state"], "unassigned");
@@ -696,7 +704,7 @@ mod tests {
             960.0,
             990.0,
             Some(3),
-            ClockTrust::Uncertain,
+            unmapped_clock(super::super::clock::ClockStatus::Uncertain),
         )];
         let a = decide(&f, &c);
         assert_eq!(a["state"], "unassigned");
