@@ -52,6 +52,12 @@ async function clockSample(out,ref){
   assert.ok(row,`clock sample ${ref} is not persisted`);
   return row;
 }
+// The begin row of the intent that a step was linked to. Begin rows keep
+// `step_id:null`; a separate link row carries the step, so resolve through it.
+function beginIntentFor(intents,stepId){
+  const link=intents.find(i=>i.phase==='link'&&i.step_id===stepId);
+  return link?intents.find(i=>i.phase==='begin'&&i.ref===link.ref):undefined;
+}
 // Compare a request's clock evidence field by field with its own start row and
 // the persisted sample it cites.
 async function assertRequestClock(out,clock,start){
@@ -273,8 +279,19 @@ test('an iframe postMessage that makes the main document fetch is attributed to 
     assert.equal(request.attribution?.step_id,iframeStep.id,JSON.stringify(request.attribution));
     assert.ok(request.attribution?.reasons?.includes('cross_frame'),JSON.stringify(request.attribution));
     assert.ok(request.attribution?.reasons?.includes('message_receipt'),JSON.stringify(request.attribution));
+    // The decision must name the specific receipt it relied on, not just a time.
+    assert.ok(request.attribution?.message_ref,JSON.stringify(request.attribution));
     const messages=await jsonl(join(out,'evidence','messages.jsonl'));
-    assert.ok(messages.some(m=>m.source_status==='child_window'),JSON.stringify(messages));
+    const receipt=messages.find(m=>m.ref===request.attribution.message_ref);
+    assert.ok(receipt,'the cited message ref must be a recorded receipt');
+    assert.equal(receipt.source_status,'child_window',JSON.stringify(receipt));
+    // The request's own initiator must name the postMessage parent that
+    // supports the association; a nearby receipt alone is not enough.
+    const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
+    const initiator=stacks.find(s=>s.ref===request.stack_ref);
+    assert.ok(initiator,'the request must point at its own initiator');
+    assert.equal(initiator.message,true,'the initiator must name a postMessage dispatch');
+    assert.equal(initiator.source,'async',JSON.stringify(initiator));
   } finally {
     if(recorder) await recorder;
     await f.close();
@@ -564,6 +581,195 @@ test('an iframe message that only updates the UI does not take the later main-bu
     // The message was still captured; it is just not the trigger.
     const messages=await jsonl(join(out,'evidence','messages.jsonl'));
     assert.ok(messages.some(m=>m.source_status==='child_window'&&m.source_document_id),JSON.stringify(messages));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('an iframe message that arrives during a main-button hold does not take the main click request', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Iframe B is clicked; its handler waits until the main save button is held
+  // down, then posts a message that only updates the UI. The user releases the
+  // main button, whose own synchronous click handler fetches. Both actions are
+  // inside the request window and the message arrives after the main intent,
+  // but the request's own initiator is the click, so the message must not hand
+  // it to B.
+  const b=`<!doctype html><meta charset="UTF-8"><button id="notify" type="button"
+    style="position:absolute;left:20px;top:20px;width:140px;height:44px">通知</button>
+<script>
+  document.getElementById('notify').addEventListener('click',()=>{
+    const wait=setInterval(()=>{if(parent.__holding){clearInterval(wait);parent.postMessage({note:true},'*');}},5);
+  });
+</script>`;
+  const main=`<!doctype html><meta charset="UTF-8"><title>按住期间消息</title>
+<button id="save" type="button">保存</button><p id="status">idle</p>
+<iframe id="b" src="/b" width="300" height="160"></iframe>
+<script>
+  window.__holding=false;
+  document.getElementById('save').addEventListener('mousedown',()=>{window.__holding=true;});
+  window.addEventListener('message',()=>{document.getElementById('status').textContent='notified';});
+  document.getElementById('save').addEventListener('click',()=>{
+    window.__holding=false;
+    fetch('/api/from-main',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-main'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/b'?b:main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'message-during-hold');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const points=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();const frame=document.getElementById('b');const fr=frame.getBoundingClientRect();const n=frame.contentDocument.getElementById('notify').getBoundingClientRect();return {save:{x:b.left+b.width/2,y:b.top+b.height/2},notify:{x:fr.left+n.left+n.width/2,y:fr.top+n.top+n.height/2}};})()`);
+    const press=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...p});
+    const release=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...p});
+    await press(points.notify);
+    await release(points.notify);
+    // Hold the main save button down so the message lands inside the hold.
+    await press(points.save);
+    await until('message during hold',()=>f.cdp.eval("document.getElementById('status').textContent==='notified'"),5000);
+    await release(points.save);
+    await until('main request',()=>requests.some(r=>r.url==='/api/from-main'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    const notifyStep=actions.find(s=>s.action?.label==='通知'||s.action?.name==='通知');
+    const saveStep=actions.find(s=>s.action?.label==='保存'||s.action?.name==='保存');
+    assert.ok(notifyStep&&saveStep,JSON.stringify(actions.map(s=>s.action)));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const group=network.find(r=>r.request?.url?.endsWith('/api/from-main'));
+    assert.ok(group,'the main-document request must be recorded');
+    const decision=await finalDecision(out,group.id);
+    assert.equal(decision.state,'assigned',JSON.stringify(decision));
+    assert.equal(decision.step_id,saveStep.id,JSON.stringify(decision));
+    assert.notEqual(decision.step_id,notifyStep.id);
+    assert.ok(!decision.reasons?.includes('message_receipt'),JSON.stringify(decision));
+    // Both actions must sit inside the request candidate window; the regression
+    // is only real if B is still a candidate when the request lands.
+    const candidateSteps=(decision.candidates??[]).map(c=>c.step_id);
+    assert.ok(candidateSteps.includes(saveStep.id),JSON.stringify(decision.candidates));
+    assert.ok(candidateSteps.includes(notifyStep.id),`both actions must be candidates: ${JSON.stringify(decision.candidates)}`);
+    // The receipt really did arrive after the main intent began.
+    const intents=await jsonl(join(out,'evidence','intent.jsonl'));
+    const saveIntent=beginIntentFor(intents,saveStep.id);
+    assert.ok(saveIntent,JSON.stringify(intents));
+    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
+    const receipt=messages.find(m=>m.source_status==='child_window'&&m.source_document_id);
+    assert.ok(receipt,JSON.stringify(messages));
+    assert.ok(receipt.mapped_lo_ms>=saveIntent.mapped_lo_ms,`receipt ${receipt.mapped_lo_ms} did not arrive after the main intent ${saveIntent.mapped_lo_ms}`);
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('an iframe message just before the main intent does not take the main click request', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Iframe B is clicked and immediately posts a message that only updates the
+  // UI. The main save button is clicked less than the clock precision floor
+  // later, so the message predates the main intent by under 50ms. Both actions
+  // are inside the request window, but the request's own initiator is the
+  // click, so the near-in-time message must not hand it to B.
+  const b=`<!doctype html><meta charset="UTF-8"><button id="notify" type="button"
+    style="position:absolute;left:20px;top:20px;width:140px;height:44px">通知</button>
+<script>document.getElementById('notify').addEventListener('click',()=>{parent.postMessage({note:true},'*');});</script>`;
+  const main=`<!doctype html><meta charset="UTF-8"><title>紧邻消息</title>
+<button id="save" type="button">保存</button><p id="status">idle</p>
+<iframe id="b" src="/b" width="300" height="160"></iframe>
+<script>
+  window.addEventListener('message',()=>{document.getElementById('status').textContent='notified';});
+  document.getElementById('save').addEventListener('click',()=>{
+    fetch('/api/from-main',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-main'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/b'?b:main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'message-near-intent');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const points=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();const frame=document.getElementById('b');const fr=frame.getBoundingClientRect();const n=frame.contentDocument.getElementById('notify').getBoundingClientRect();return {save:{x:b.left+b.width/2,y:b.top+b.height/2},notify:{x:fr.left+n.left+n.width/2,y:fr.top+n.top+n.height/2}};})()`);
+    const press=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...p});
+    const release=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...p});
+    await press(points.notify);
+    await release(points.notify);
+    // Poll tightly so the click follows the message by under 50ms.
+    const end=Date.now()+5000;
+    while(Date.now()<end){
+      if(await f.cdp.eval("document.getElementById('status').textContent==='notified'")) break;
+      await delay(5);
+    }
+    await press(points.save);
+    await release(points.save);
+    await until('main request',()=>requests.some(r=>r.url==='/api/from-main'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    const notifyStep=actions.find(s=>s.action?.label==='通知'||s.action?.name==='通知');
+    const saveStep=actions.find(s=>s.action?.label==='保存'||s.action?.name==='保存');
+    assert.ok(notifyStep&&saveStep,JSON.stringify(actions.map(s=>s.action)));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const group=network.find(r=>r.request?.url?.endsWith('/api/from-main'));
+    assert.ok(group,'the main-document request must be recorded');
+    const decision=await finalDecision(out,group.id);
+    assert.equal(decision.state,'assigned',JSON.stringify(decision));
+    assert.equal(decision.step_id,saveStep.id,JSON.stringify(decision));
+    assert.notEqual(decision.step_id,notifyStep.id);
+    assert.ok(!decision.reasons?.includes('message_receipt'),JSON.stringify(decision));
+    const candidateSteps=(decision.candidates??[]).map(c=>c.step_id);
+    assert.ok(candidateSteps.includes(saveStep.id),JSON.stringify(decision.candidates));
+    assert.ok(candidateSteps.includes(notifyStep.id),`both actions must be candidates: ${JSON.stringify(decision.candidates)}`);
+    // The message really did predate the main intent, and by under 50ms.
+    const intents=await jsonl(join(out,'evidence','intent.jsonl'));
+    const saveIntent=beginIntentFor(intents,saveStep.id);
+    assert.ok(saveIntent,JSON.stringify(intents));
+    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
+    const receipt=messages.find(m=>m.source_status==='child_window'&&m.source_document_id);
+    assert.ok(receipt,JSON.stringify(messages));
+    const gap=saveIntent.mapped_lo_ms-receipt.mapped_hi_ms;
+    assert.ok(gap>=-5&&gap<50,`message must precede the main intent by under 50ms, got ${gap}ms`);
   } finally {
     if(recorder) await recorder;
     await f.close();
