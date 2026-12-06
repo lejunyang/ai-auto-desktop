@@ -3358,6 +3358,18 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
             .iter()
             .filter_map(|row| row["ref"].as_str().map(str::to_string))
             .collect();
+        // The start row is a request's own immutable identity, including the
+        // stack it produced. The folded group's top-level fields must project
+        // that head request, not a neighbour's.
+        let start_by_ref: HashMap<String, &Value> = phases
+            .iter()
+            .filter(|row| row["phase"] == "start")
+            .filter_map(|row| {
+                row["ref"]
+                    .as_str()
+                    .map(|reference| (reference.to_string(), row))
+            })
+            .collect();
         if phase_refs.len() as u64 != requests {
             problems.push(format!(
                 "evidence/network-requests.jsonl names {} requests but manifest records {}",
@@ -3509,6 +3521,32 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
                     problems.push(format!(
                         "evidence/network.jsonl references stack {reference} that evidence/initiator.jsonl does not record"
                     ));
+                }
+            }
+            // The group's top-level stack is the head request's own evidence.
+            // A stack that resolves but belongs to a different request still
+            // projects another request's frames, so compare it with the start
+            // row and the final decision, not merely with the journal set.
+            if let Some(head) = group["id"].as_str() {
+                if let Some(start) = start_by_ref.get(head) {
+                    if group["stack_ref"] != start["stack_ref"] {
+                        problems.push(format!(
+                            "evidence/network.jsonl group {head} has top-level stack_ref={} but its start row records {}",
+                            group["stack_ref"], start["stack_ref"]
+                        ));
+                    }
+                }
+                if !group["stack_ref"].is_null() {
+                    let cited = final_by_ref
+                        .get(head)
+                        .and_then(|decision| decision["evidence_refs"].as_array())
+                        .is_some_and(|refs| refs.iter().any(|value| value == &group["stack_ref"]));
+                    if !cited {
+                        problems.push(format!(
+                            "evidence/network.jsonl group {head} projects stack_ref={} but its final decision does not cite it",
+                            group["stack_ref"]
+                        ));
+                    }
                 }
             }
             // The folded group speaks for its head request. Its projection must

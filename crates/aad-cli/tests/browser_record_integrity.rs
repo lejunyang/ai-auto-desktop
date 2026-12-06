@@ -122,8 +122,15 @@ impl AttributionFixture {
         }
         let phases: Vec<String> = (1..=self.requests)
             .map(|id| {
+                // The head request owns the group's stack; a folded member's
+                // start row records its own (here absent) identity.
+                let stack_ref = if id == 1 && self.stacks > 0 {
+                    json!("stack-1")
+                } else {
+                    Value::Null
+                };
                 json!({"ref": format!("req-{id}"), "wire_key": format!("page|s|{id}"),
-                    "hop": 0, "phase": "start"})
+                    "hop": 0, "phase": "start", "stack_ref": stack_ref})
                 .to_string()
             })
             .collect();
@@ -152,16 +159,22 @@ impl AttributionFixture {
             "response": {"status": 200}, "body_status": "ok",
             "attribution": {"request_ref": "req-1", "state": "assigned", "step_id": 1,
                 "confidence": "medium", "reasons": ["same_frame"],
-                "evidence_refs": [], "candidates": []}});
+                "evidence_refs": if self.stacks > 0 { json!(["stack-1"]) } else { json!([]) },
+                "candidates": []}});
         if self.stacks > 0 {
             group["stack_ref"] = json!("stack-1");
         }
         fs::write(dir.join("evidence/network.jsonl"), group.to_string() + "\n").unwrap();
         let attributions: Vec<String> = (1..=self.requests)
             .map(|id| {
+                let evidence_refs = if id == 1 && self.stacks > 0 {
+                    json!(["stack-1"])
+                } else {
+                    json!([])
+                };
                 json!({"schema": 1, "request_ref": format!("req-{id}"),
                     "state": "assigned", "step_id": 1, "confidence": "medium",
-                    "reasons": ["same_frame"], "evidence_refs": [], "candidates": [],
+                    "reasons": ["same_frame"], "evidence_refs": evidence_refs, "candidates": [],
                     "candidates_total": 0, "candidates_truncated": false,
                     "policy_version": "action-window-1", "revision": 2, "final": true})
                 .to_string()
@@ -797,6 +810,83 @@ fn a_member_evidence_ref_that_belongs_to_another_request_fails() {
                 let problem = problem.as_str().unwrap();
                 problem.contains("attribution for req-2 cites stack-1")
                     && problem.contains("belongs to req-1")
+            }),
+        "{summary}"
+    );
+
+    assert_evidence_refused(temp.path(), recordings.path(), sentinel);
+}
+
+#[test]
+fn a_projection_stack_ref_that_belongs_to_another_request_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    AttributionFixture::new(2).write(temp.path(), &complete_recording(), 4);
+    // Give `req-2` its own stack, then point the folded group head (`req-1`)
+    // at that stack. It resolves, but it is another request's evidence.
+    let initiators = temp.path().join("evidence/initiator.jsonl");
+    let mut rows = fs::read_to_string(&initiators).unwrap();
+    rows.push_str("{\"ref\":\"stack-2\",\"status\":\"complete\"}\n");
+    fs::write(&initiators, rows).unwrap();
+    let manifest_path = temp.path().join("manifest.json");
+    let mut manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["request_attribution"]["counts"]["stacks"] = json!(2);
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let starts_path = temp.path().join("evidence/network-requests.jsonl");
+    let starts: Vec<String> = fs::read_to_string(&starts_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["ref"] == "req-2" {
+                row["stack_ref"] = json!("stack-2");
+            }
+            row.to_string()
+        })
+        .collect();
+    fs::write(&starts_path, starts.join("\n") + "\n").unwrap();
+    let decisions_path = temp.path().join("evidence/attribution.jsonl");
+    let decisions: Vec<String> = fs::read_to_string(&decisions_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["request_ref"] == "req-2" {
+                row["evidence_refs"] = json!(["stack-2"]);
+            }
+            row.to_string()
+        })
+        .collect();
+    fs::write(&decisions_path, decisions.join("\n") + "\n").unwrap();
+    let group_path = temp.path().join("evidence/network.jsonl");
+    let mut group: Value =
+        serde_json::from_str(fs::read_to_string(&group_path).unwrap().trim()).unwrap();
+    group["stack_ref"] = json!("stack-2");
+    fs::write(&group_path, group.to_string() + "\n").unwrap();
+    let sentinel = b"old walkthrough bytes";
+    fs::write(temp.path().join("walkthrough.md"), sentinel).unwrap();
+    let recordings = tempfile::tempdir().unwrap();
+
+    let summary = run(
+        temp.path(),
+        &["browser", "record", "summary", "--out", "."],
+        None,
+    );
+    let summary = json(&summary);
+    assert_eq!(summary["needs_review"], true);
+    assert!(
+        summary["evidence_integrity"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| {
+                let problem = problem.as_str().unwrap();
+                problem.contains("group req-1 has top-level stack_ref=\"stack-2\"")
+                    && problem.contains("start row records \"stack-1\"")
             }),
         "{summary}"
     );
