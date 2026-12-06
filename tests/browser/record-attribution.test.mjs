@@ -751,3 +751,67 @@ test('a request stays attributed to its action after the document navigates', as
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
+
+test('an async initiator chain is captured from a real page', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // The fetch is raised from a promise continuation, so the initiator carries
+  // an async parent chain that the recorder must keep on the request's stack.
+  const page=`<!doctype html><meta charset="UTF-8"><title>异步父栈</title>
+<button id="go" type="button">异步请求</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    Promise.resolve().then(()=>Promise.resolve().then(()=>fetch('/api/async',{method:'POST'}).then(()=>{document.getElementById('status').textContent='done';})));
+  });
+</script>`;
+  let done=false;
+  const server=(req,res)=>{
+    if(req.url==='/api/async'){req.resume();req.on('end',()=>{done=true;res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'async-stack');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('async request',()=>done);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
+    const asyncStack=stacks.find(s=>s.async===true&&s.source==='async');
+    assert.ok(asyncStack,'the promise continuation must be recorded as an async initiator');
+    assert.ok(asyncStack.segments>=2,JSON.stringify(asyncStack));
+    assert.equal(asyncStack.status,'complete',JSON.stringify(asyncStack));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const request=network.find(r=>r.request?.url?.endsWith('/api/async'));
+    assert.ok(request,'the async request must be recorded');
+    assert.ok(request.stack_ref,'the request must point at its stack evidence');
+    // A parent lookup is only written when Chromium externalises a parent
+    // stack. When it does, every row must carry the response and its session.
+    const queries=await jsonl(join(out,'evidence','stack-queries.jsonl')).catch(()=>[]);
+    for(const query of queries){
+      assert.ok(query.stack_trace_id?.debuggerId,JSON.stringify(query));
+      if(query.status==='ok') assert.ok(query.response?.stackTrace,JSON.stringify(query));
+    }
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
