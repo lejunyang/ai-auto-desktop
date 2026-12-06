@@ -255,7 +255,7 @@ fn revision_unavailable(reference: &str) -> Value {
 /// The per-request fields a start row persists so a request whose full decision
 /// input was evicted can still be projected from its own evidence rather than
 /// the display group head's.
-const START_EVIDENCE_KEYS: [&str; 18] = [
+const START_EVIDENCE_KEYS: [&str; 19] = [
     "started_ms",
     "source_timestamp",
     "clock_status",
@@ -272,6 +272,7 @@ const START_EVIDENCE_KEYS: [&str; 18] = [
     "stack_async",
     "stack_frame",
     "stack_source",
+    "stack_message",
     "stack_fingerprint",
     "has_user_gesture",
 ];
@@ -368,6 +369,14 @@ fn is_timer_description(value: &Value) -> bool {
     )
 }
 
+/// An async parent that names a cross-window message dispatch. Chromium reports
+/// the `Window.postMessage` scheduling site as `"postMessage"`; a request whose
+/// own initiator carries such a parent was raised by a message handler, not by
+/// a click that merely happened nearby.
+fn is_message_description(value: &Value) -> bool {
+    value.as_str() == Some("postMessage")
+}
+
 /// The session that owns a referenced async parent. `StackTraceId.debuggerId`
 /// is optional: an omitted id means the debugger that produced the reference,
 /// which is the session that emitted the initiator. An explicit id the recorder
@@ -415,6 +424,7 @@ struct ParentChain {
     unresolved: Vec<Value>,
     parented: bool,
     timer: bool,
+    message: bool,
 }
 
 /// Walk an initiator stack into bounded evidence. Inline parents expand
@@ -434,6 +444,7 @@ where
         unresolved: Vec::new(),
         parented: false,
         timer: false,
+        message: false,
     };
     let Some(mut current) = initiator
         .get("stack")
@@ -479,6 +490,9 @@ where
             if is_timer_description(&parent["description"]) {
                 chain.timer = true;
             }
+            if is_message_description(&parent["description"]) {
+                chain.message = true;
+            }
             current = parent.clone();
             continue;
         }
@@ -515,6 +529,9 @@ where
                 chain.parented = true;
                 if is_timer_description(&trace["description"]) {
                     chain.timer = true;
+                }
+                if is_message_description(&trace["description"]) {
+                    chain.message = true;
                 }
                 current = trace.clone();
             }
@@ -612,7 +629,7 @@ const REQUEST_INPUT_LIMIT: usize = 8192;
 /// The record fields a later attribution revision reads. Keeping only these
 /// avoids retaining response bodies twice while still letting each request be
 /// re-decided from its own time, stack and intent links.
-const REQUEST_INPUT_KEYS: [&str; 21] = [
+const REQUEST_INPUT_KEYS: [&str; 22] = [
     "page_id",
     "session",
     "frame_id",
@@ -634,6 +651,7 @@ const REQUEST_INPUT_KEYS: [&str; 21] = [
     "stack_async",
     "stack_frame",
     "stack_source",
+    "stack_message",
 ];
 
 fn attribution_input(record: &Value) -> Value {
@@ -1481,6 +1499,7 @@ impl Recorder {
                 "initiator":initiator,"has_user_gesture":has_user_gesture,
                 "fingerprint":fingerprint,"async":chain.parented,"frame":stack_frame,
                 "source":source,
+                "message":chain.message,
                 "segments":chain.segments,"frames":chain.frames,
                 "resolved_parents":chain.resolved,"unresolved_parent_ids":chain.unresolved,
                 "status":chain.status
@@ -2141,6 +2160,7 @@ impl Recorder {
                     record["stack_async"] = stack["async"].clone();
                     record["stack_frame"] = stack["frame"].clone();
                     record["stack_source"] = stack["source"].clone();
+                    record["stack_message"] = stack["message"].clone();
                     let fingerprint = stack["fingerprint"].as_str().unwrap_or("").to_string();
                     record["stack_fingerprint"] = json!(fingerprint);
                     if !fingerprint.is_empty() {
@@ -2185,6 +2205,7 @@ impl Recorder {
                         "stack_async":record.get("stack_async").cloned().unwrap_or(Value::Null),
                         "stack_frame":record.get("stack_frame").cloned().unwrap_or(Value::Null),
                         "stack_source":record.get("stack_source").cloned().unwrap_or(Value::Null),
+                        "stack_message":record.get("stack_message").cloned().unwrap_or(Value::Null),
                         "stack_fingerprint":record.get("stack_fingerprint").cloned().unwrap_or(Value::Null),
                         "has_user_gesture":record.get("has_user_gesture").cloned().unwrap_or(Value::Null)}),
                 )?;
@@ -2414,6 +2435,7 @@ impl Recorder {
     ) -> Option<attribution::MessageEvidence> {
         let mut sources: Vec<Option<String>> = Vec::new();
         let mut at_ms = f64::NEG_INFINITY;
+        let mut reference = String::new();
         for message in &self.message_receipts {
             if message["page_id"].as_str() != Some(page) {
                 continue;
@@ -2449,10 +2471,17 @@ impl Recorder {
                 sources.push(source);
             }
             // The latest receipt is the one that could have just triggered the
-            // request; the decision compares it with the newest action.
-            at_ms = at_ms.max(mhi);
+            // request; keep its ref so a positive decision cites the dispatch.
+            if mhi >= at_ms {
+                at_ms = mhi;
+                reference = message["ref"].as_str().unwrap_or("").to_string();
+            }
         }
-        (!sources.is_empty()).then_some(attribution::MessageEvidence { sources, at_ms })
+        (!sources.is_empty()).then_some(attribution::MessageEvidence {
+            reference,
+            sources,
+            at_ms,
+        })
     }
 
     /// Decide which intent, if any, a request belongs to. The request is only
@@ -2527,6 +2556,7 @@ impl Recorder {
             gesture: record["has_user_gesture"] == true,
             background,
             timer: record["stack_source"] == "timer",
+            message_dispatch: record["stack_message"] == true,
             message: self.nearby_message(&page, &frame, lo_ms, hi_ms),
             clock: request_clock(record),
             evidence,
