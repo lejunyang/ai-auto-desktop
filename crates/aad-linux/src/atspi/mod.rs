@@ -35,6 +35,7 @@ const DEFAULT_MAX_NODES: usize = 1000;
 const MAX_DEPTH: u32 = 128;
 const MAX_NODES: usize = 5000;
 const MAX_CANDIDATE_SUMMARIES: usize = 10;
+const MAX_WITHIN_CONTAINERS: usize = 8;
 const WRITE_ACTIONS: &[&str] = &[
     "activate",
     "close_window",
@@ -1401,6 +1402,7 @@ impl AtspiProvider {
         .to_string();
         let locator = parse_locator(args.get("locator"))?;
         let expected = resolve(record, &locator, deadline)?;
+        let expected_containers = resolve_within(record, &locator, deadline)?;
         let expected_id = expected["node_id"].as_str().expect("normalized node id");
         if !record.members.contains(&node_id)
             || !record.handles.contains_key(&node_id)
@@ -1423,6 +1425,27 @@ impl AtspiProvider {
                 error
             }
         })?;
+        let fresh_containers = resolve_within(fresh, &locator, deadline).map_err(|error| {
+            if matches!(error.code.as_str(), "DRIVER.NOT_FOUND" | "DRIVER.AMBIGUOUS") {
+                stale("the container named by within no longer resolves uniquely").with_cause(error)
+            } else {
+                error
+            }
+        })?;
+        if expected_containers.len() != fresh_containers.len() {
+            return Err(stale("the containers named by within changed"));
+        }
+        for (before, after) in expected_containers.iter().zip(&fresh_containers) {
+            let before_id = before["node_id"].as_str().expect("normalized node id");
+            let after_id = after["node_id"].as_str().expect("normalized node id");
+            if record.handles.get(before_id) != fresh.handles.get(after_id)
+                || record.fingerprints.get(before_id) != fresh.fingerprints.get(after_id)
+            {
+                return Err(stale(
+                    "the container named by within resolved to a different native target",
+                ));
+            }
+        }
         let fresh_id = resolved["node_id"]
             .as_str()
             .expect("normalized node id")
@@ -3033,9 +3056,13 @@ fn parse_locator(value: Option<&Value>) -> Result<Map<String, Value>, Automation
         "states",
         "actions",
         "match",
+        "within",
     ];
     only_keys(object, &allowed)?;
-    if object.keys().all(|key| key == "match") {
+    if object
+        .keys()
+        .all(|key| matches!(key.as_str(), "match" | "within"))
+    {
         return Err(invalid("locator requires at least one selection condition"));
     }
     if object.get("match").is_some_and(|value| value != "exact") {
@@ -3107,7 +3134,56 @@ fn parse_locator(value: Option<&Value>) -> Result<Map<String, Value>, Automation
         }
         result.insert("actions".into(), value.clone());
     }
+    if let Some(value) = object.get("within") {
+        result.insert("within".into(), parse_within(value)?);
+    }
     Ok(result)
+}
+
+/// A container filter: `{name, role?}`, or 1..8 of them that must all hold.
+/// Normalized to an array either way so matching has one shape to read.
+fn parse_within(value: &Value) -> Result<Value, AutomationError> {
+    let conditions: Vec<&Value> = match value {
+        Value::Object(_) => vec![value],
+        Value::Array(items) if (1..=MAX_WITHIN_CONTAINERS).contains(&items.len()) => {
+            items.iter().collect()
+        }
+        Value::Array(_) => {
+            return Err(invalid(
+                "locator.within must hold between 1 and 8 containers",
+            ))
+        }
+        _ => {
+            return Err(invalid(
+                "locator.within must be a container object or an array of them",
+            ))
+        }
+    };
+    let mut parsed = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        let condition = condition
+            .as_object()
+            .ok_or_else(|| invalid("locator.within must describe a container"))?;
+        only_keys(condition, &["name", "role"])?;
+        let mut container = Map::new();
+        container.insert(
+            "name".into(),
+            json!(required_string(
+                condition
+                    .get("name")
+                    .ok_or_else(|| invalid("locator.within.name is required"))?,
+                "locator.within.name"
+            )?),
+        );
+        if let Some(role) = condition.get("role") {
+            container.insert(
+                "role".into(),
+                json!(required_string(role, "locator.within.role")?),
+            );
+        }
+        parsed.push(Value::Object(container));
+    }
+    Ok(Value::Array(parsed))
 }
 
 fn node_matches(node: &Value, locator: &Map<String, Value>) -> bool {
@@ -3161,42 +3237,185 @@ fn resolve(
     locator: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, AutomationError> {
+    let containers = resolve_within(record, locator, deadline)?;
+    let scoped = if containers.is_empty() {
+        None
+    } else {
+        let mut allowed: Option<BTreeSet<String>> = None;
+        for container in &containers {
+            let id = container["node_id"].as_str().expect("normalized node id");
+            let subtree = descendants(record, id);
+            allowed = Some(match allowed {
+                None => subtree,
+                Some(current) => current.intersection(&subtree).cloned().collect(),
+            });
+        }
+        let mut allowed = allowed.expect("at least one container");
+        // A container is not its own descendant, even if it also matches the
+        // leaf conditions.
+        for container in &containers {
+            allowed.remove(container["node_id"].as_str().expect("normalized node id"));
+        }
+        Some(allowed)
+    };
     let mut candidates = Vec::new();
     for node in record.public["nodes"].as_array().expect("normalized nodes") {
         remaining(deadline, false)?;
-        if record
-            .members
-            .contains(node["node_id"].as_str().expect("normalized node id"))
-            && node_matches(node, locator)
-        {
-            // Multiple tree paths can expose the same accessible. Collapse only
-            // identical native identities with identical identity fingerprints.
+        let id = node["node_id"].as_str().expect("normalized node id");
+        if !record.members.contains(id) || !node_matches(node, locator) {
+            continue;
+        }
+        if scoped.as_ref().is_some_and(|allowed| !allowed.contains(id)) {
+            continue;
+        }
+        // Multiple tree paths can expose the same accessible. Collapse only
+        // identical native identities with identical identity fingerprints.
+        if candidates.iter().any(|candidate: &Value| {
+            let other = candidate["node_id"].as_str().expect("normalized node id");
+            record.handles.get(id) == record.handles.get(other)
+                && record.fingerprints.get(id) == record.fingerprints.get(other)
+        }) {
+            continue;
+        }
+        candidates.push(node.clone());
+    }
+    match candidates.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => {
+            let mut failure = driver_error("DRIVER.NOT_FOUND", "locator matched no node");
+            if scoped.is_some() {
+                failure = failure.with_detail("layer", json!("target"));
+                if let Some(within) = within_detail(locator) {
+                    failure = failure.with_detail("within", within);
+                }
+            }
+            Err(failure)
+        }
+        many => Err(ambiguous_error(
+            record,
+            many,
+            "target",
+            within_detail(locator),
+        )),
+    }
+}
+
+/// The failing container as a caller wrote it, not the normalized array.
+fn within_detail(locator: &Map<String, Value>) -> Option<Value> {
+    locator.get("within").map(|within| match within.as_array() {
+        Some(items) if items.len() == 1 => items[0].clone(),
+        _ => within.clone(),
+    })
+}
+
+/// Each `within` condition must name exactly one container among the observed
+/// scope members. The leaf is then searched only in the intersection of their
+/// subtrees.
+fn resolve_within(
+    record: &Record,
+    locator: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Vec<Value>, AutomationError> {
+    let Some(conditions) = locator.get("within").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut containers = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        remaining(deadline, false)?;
+        let wanted = condition.as_object().expect("normalized within condition");
+        let mut matching: Vec<Value> = Vec::new();
+        for node in record.public["nodes"].as_array().expect("normalized nodes") {
             let id = node["node_id"].as_str().expect("normalized node id");
-            if candidates.iter().any(|candidate: &Value| {
-                let other = candidate["node_id"].as_str().expect("normalized node id");
+            if !record.members.contains(id) || !node_matches(node, wanted) {
+                continue;
+            }
+            if matching.iter().any(|other| {
+                let other = other["node_id"].as_str().expect("normalized node id");
                 record.handles.get(id) == record.handles.get(other)
                     && record.fingerprints.get(id) == record.fingerprints.get(other)
             }) {
                 continue;
             }
-            candidates.push(node.clone());
+            matching.push(node.clone());
+        }
+        match matching.as_slice() {
+            [only] => containers.push(only.clone()),
+            [] => {
+                return Err(driver_error(
+                    "DRIVER.NOT_FOUND",
+                    "the container named by within matched no node",
+                )
+                .with_detail("layer", json!("container"))
+                .with_detail("within", condition.clone()))
+            }
+            many => {
+                return Err(ambiguous_error(
+                    record,
+                    many,
+                    "container",
+                    Some(condition.clone()),
+                ))
+            }
         }
     }
-    match candidates.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(driver_error("DRIVER.NOT_FOUND", "locator matched no node")),
-        many => Err(
-            driver_error("DRIVER.AMBIGUOUS", "locator matched multiple nodes")
-                .with_detail("candidate_count", json!(many.len()))
-                .with_detail(
-                    "candidates",
-                    json!(many
-                        .iter()
-                        .take(MAX_CANDIDATE_SUMMARIES)
-                        .collect::<Vec<_>>()),
-                ),
+    Ok(containers)
+}
+
+fn ambiguous_error(
+    record: &Record,
+    matches: &[Value],
+    layer: &str,
+    within: Option<Value>,
+) -> AutomationError {
+    let mut failure = driver_error(
+        "DRIVER.AMBIGUOUS",
+        format!(
+            "locator matched {} nodes at the {layer} layer",
+            matches.len()
         ),
+    )
+    .with_detail("layer", json!(layer))
+    .with_detail("candidate_count", json!(matches.len()))
+    .with_detail(
+        "candidates",
+        json!(matches
+            .iter()
+            .take(MAX_CANDIDATE_SUMMARIES)
+            .map(|node| candidate_summary(record, node))
+            .collect::<Vec<_>>()),
+    );
+    if let Some(within) = within {
+        failure = failure.with_detail("within", within);
     }
+    failure
+}
+
+/// A candidate with the nearest named ancestor, so a caller can copy a
+/// container selector without reading the whole tree.
+fn candidate_summary(record: &Record, node: &Value) -> Value {
+    let mut summary = node.clone();
+    let ancestor = nearest_named_ancestor(
+        record,
+        node["node_id"].as_str().expect("normalized node id"),
+    );
+    if let Some(object) = summary.as_object_mut() {
+        object.insert("ancestor".into(), ancestor);
+    }
+    summary
+}
+
+fn nearest_named_ancestor(record: &Record, node_id: &str) -> Value {
+    let nodes = record.public["nodes"].as_array().expect("normalized nodes");
+    for id in ancestor_chain(record, node_id).into_iter().skip(1) {
+        let Some(node) = nodes.iter().find(|node| node["node_id"] == id) else {
+            continue;
+        };
+        let name = node["name"].as_str().unwrap_or_default();
+        if !name.is_empty() {
+            return json!({"node_id": id, "role": node["role"], "name": name});
+        }
+    }
+    Value::Null
 }
 
 fn target(record: &Record, node_id: &str) -> Value {
@@ -3620,8 +3839,16 @@ fn locator_schema() -> Value {
         "toolkit_name": {"type": "string", "maxLength": MAX_FIELD_CHARS},
         "attributes": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string", "maxLength": MAX_FIELD_CHARS}},
         "states": {"type": "object", "minProperties": 1, "properties": STATE_NAMES.iter().map(|name| ((*name).to_string(), json!({"type": ["boolean", "null"]}))).collect::<Map<_,_>>(), "additionalProperties": false},
-        "actions": {"type": "array", "minItems": 1, "items": {"enum": WRITE_ACTIONS}, "uniqueItems": true}, "match": {"const": "exact"}
+        "actions": {"type": "array", "minItems": 1, "items": {"enum": WRITE_ACTIONS}, "uniqueItems": true}, "match": {"const": "exact"},
+        "within": {"oneOf": [within_schema(), {"type": "array", "minItems": 1, "maxItems": MAX_WITHIN_CONTAINERS, "items": within_schema()}]}
     }, "additionalProperties": false, "minProperties": 1})
+}
+
+fn within_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": MAX_FIELD_CHARS},
+        "role": {"type": "string", "minLength": 1, "maxLength": 256}
+    }, "required": ["name"], "additionalProperties": false})
 }
 
 fn application_schema() -> Value {
@@ -4129,6 +4356,10 @@ mod tests {
         cross_supported: bool,
         /// Containers above the target, which is then `n{depth}`.
         depth: usize,
+        /// Two named panels, each holding a button with the same name.
+        panels: bool,
+        /// How the panel fixture changes after its first capture.
+        panels_change: Option<&'static str>,
     }
 
     impl FakeBackend {
@@ -4248,6 +4479,75 @@ mod tests {
                 }
             }
             node
+        }
+
+        /// Two named panels with a same-named button in each. Later captures
+        /// can rename a panel, move a button out of its panel, replace the
+        /// panel's native object or add a second same-named container/leaf.
+        fn panel_snapshot(&self) -> BackendSnapshot {
+            let changed = self.captures.load(Ordering::SeqCst) > 1;
+            let panel = |path: &str, role: &str, name: &str, parent: Option<usize>| {
+                let mut node = self.node(path);
+                node.role = role.into();
+                node.name = Some(name.into());
+                node.description = None;
+                node.attributes.clear();
+                node.parent_index = parent;
+                node.provenance.insert("accessible_id".into(), json!(path));
+                node
+            };
+            let mut application = self.node("/panels/app");
+            application.role = "application".into();
+            application.name = Some("Fixture".into());
+            application.bounds = None;
+            application.parent_index = None;
+            application
+                .provenance
+                .insert("accessible_id".into(), json!("/panels/app"));
+            let filler = panel("/panels/filler", "filler", "Fixture", Some(0));
+            let sales = panel("/panels/sales", "panel", "销售面板", Some(1));
+            let mut stock = panel("/panels/stock", "panel", "库存面板", Some(1));
+            let sales_button = panel("/panels/sales/detail", "push button", "详情", Some(2));
+            let mut stock_button = panel("/panels/stock/detail", "push button", "详情", Some(3));
+            if changed {
+                match self.panels_change {
+                    Some("rename") => stock.name = Some("库存面板（改）".into()),
+                    Some("move") => stock_button.parent_index = Some(2),
+                    Some("replace") => {
+                        stock.native.object_path = "/panels/stock-2".into();
+                        stock
+                            .provenance
+                            .insert("object_path".into(), json!("/panels/stock-2"));
+                    }
+                    _ => {}
+                }
+            }
+            let mut nodes = vec![
+                application,
+                filler,
+                sales,
+                stock,
+                sales_button,
+                stock_button,
+            ];
+            if changed && self.panels_change == Some("extra_container") {
+                nodes.push(panel("/panels/stock-2", "panel", "库存面板", Some(1)));
+            }
+            if changed && self.panels_change == Some("extra_leaf") {
+                nodes.push(panel(
+                    "/panels/stock/detail-2",
+                    "push button",
+                    "详情",
+                    Some(3),
+                ));
+            }
+            BackendSnapshot {
+                application: Self::application(),
+                nodes,
+                truncated: false,
+                truncation_reasons: vec![],
+                qt_x11_windows: None,
+            }
         }
     }
 
@@ -4385,6 +4685,9 @@ mod tests {
                     truncation_reasons: vec![],
                     qt_x11_windows: None,
                 });
+            }
+            if self.panels {
+                return Ok(self.panel_snapshot());
             }
             if self.drag_windows {
                 let mut app = self.node("/app");
@@ -6984,5 +7287,181 @@ mod tests {
                 Some(Duration::from_secs(2)),
             )
             .is_err());
+    }
+
+    fn detail_locator(within: Value) -> Value {
+        json!({"role": "push_button", "name": "详情", "within": within})
+    }
+
+    fn panel_provider(change: Option<&'static str>) -> AtspiProvider {
+        AtspiProvider::new(Arc::new(FakeBackend {
+            panels: true,
+            panels_change: change,
+            ..Default::default()
+        }))
+        .unwrap()
+    }
+
+    fn find(
+        provider: &AtspiProvider,
+        snapshot: &Value,
+        locator: Value,
+    ) -> Result<Value, AutomationError> {
+        provider.invoke(
+            "desktop.linux_atspi.find@1",
+            json!({
+                "snapshot_id": snapshot["snapshot_id"],
+                "revision": snapshot["revision"],
+                "locator": locator,
+            }),
+            Some(Duration::from_secs(2)),
+        )
+    }
+
+    #[test]
+    fn find_within_resolves_a_unique_container_then_a_unique_leaf() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        for within in [
+            json!({"name": "库存面板"}),
+            json!({"name": "库存面板", "role": "panel"}),
+            json!([{"name": "库存面板"}, {"role": "panel", "name": "库存面板"}]),
+        ] {
+            let found = find(&provider, &snapshot, detail_locator(within.clone()))
+                .unwrap_or_else(|error| panic!("{within}: {error:?}"));
+            assert_eq!(found["node"]["node_id"], "n5", "{within}");
+        }
+    }
+
+    #[test]
+    fn find_without_within_names_the_target_layer_and_readable_ancestors() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        let error = find(
+            &provider,
+            &snapshot,
+            json!({"role": "push_button", "name": "详情"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.AMBIGUOUS");
+        assert_eq!(error.details["layer"], "target");
+        assert_eq!(error.details["candidate_count"], 2);
+        let candidates = error.details["candidates"].as_array().unwrap();
+        for panel in ["销售面板", "库存面板"] {
+            assert!(
+                candidates
+                    .iter()
+                    .any(|candidate| candidate["ancestor"]["name"] == panel),
+                "{panel}: {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_within_names_the_container_layer_and_missing_conditions() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        // The application and its filler share a name: the container is not unique.
+        let error = find(
+            &provider,
+            &snapshot,
+            detail_locator(json!({"name": "Fixture"})),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.AMBIGUOUS");
+        assert_eq!(error.details["layer"], "container");
+        assert_eq!(error.details["candidate_count"], 2);
+        // Narrowing the role leaves one container, but two leaves inside it.
+        let error = find(
+            &provider,
+            &snapshot,
+            detail_locator(json!({"name": "Fixture", "role": "filler"})),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.AMBIGUOUS");
+        assert_eq!(error.details["layer"], "target");
+
+        let error = find(
+            &provider,
+            &snapshot,
+            detail_locator(json!({"name": "不存在的面板"})),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.NOT_FOUND");
+        assert_eq!(error.details["layer"], "container");
+
+        let error = find(
+            &provider,
+            &snapshot,
+            json!({"role": "push_button", "name": "不存在", "within": {"name": "库存面板"}}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DRIVER.NOT_FOUND");
+        assert_eq!(error.details["layer"], "target");
+        assert_eq!(error.details["within"], json!({"name": "库存面板"}));
+    }
+
+    #[test]
+    fn find_within_requires_a_leaf_condition_and_bounded_containers() {
+        let provider = panel_provider(None);
+        let snapshot = take_snapshot(&provider);
+        for locator in [
+            json!({"within": {"name": "库存面板"}}),
+            json!({"name": "详情", "within": {"role": "panel"}}),
+            json!({"name": "详情", "within": {"name": ""}}),
+            json!({"name": "详情", "within": {"name": "库存面板", "extra": true}}),
+            json!({"name": "详情", "within": [{"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}, {"name": "销售面板"}, {"name": "库存面板"}]}),
+            json!({"name": "详情", "within": "库存面板"}),
+        ] {
+            let error = find(&provider, &snapshot, locator.clone())
+                .expect_err(&format!("{locator} must be refused"));
+            assert_eq!(error.code, "DRIVER.INVALID_REQUEST", "{locator}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn actions_refuse_a_container_that_renamed_moved_or_changed_identity() {
+        for change in ["rename", "move", "replace", "extra_container", "extra_leaf"] {
+            let backend = Arc::new(FakeBackend {
+                panels: true,
+                panels_change: Some(change),
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let error = provider
+                .invoke(
+                    "desktop.linux_atspi.invoke@1",
+                    json!({
+                        "target": {"snapshot_id": snapshot["snapshot_id"], "revision": snapshot["revision"], "node_id": "n5"},
+                        "locator": detail_locator(json!({"name": "库存面板"})),
+                    }),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "DRIVER.STALE_SNAPSHOT", "{change}: {error:?}");
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0, "{change}");
+        }
+    }
+
+    #[test]
+    fn actions_revalidate_an_unchanged_container_and_leaf() {
+        let backend = Arc::new(FakeBackend {
+            panels: true,
+            ..Default::default()
+        });
+        let provider = AtspiProvider::new(backend.clone()).unwrap();
+        let snapshot = take_snapshot(&provider);
+        provider
+            .invoke(
+                "desktop.linux_atspi.invoke@1",
+                json!({
+                    "target": {"snapshot_id": snapshot["snapshot_id"], "revision": snapshot["revision"], "node_id": "n5"},
+                    "locator": detail_locator(json!({"name": "库存面板"})),
+                }),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
     }
 }

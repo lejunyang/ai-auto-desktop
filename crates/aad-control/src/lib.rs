@@ -65,6 +65,25 @@ pub struct DragEndpoint<'a> {
 }
 
 const MAX_RESOURCE_OBSERVATIONS: usize = 16;
+/// A node keeps at most this many distinct container filters for later
+/// capture or write revalidation.
+const MAX_RETAINED_WITHIN: usize = 8;
+
+/// Append a container filter to a node's retained list, deduping identical
+/// ones and refusing a ninth distinct filter.
+fn push_retained_within(retained: &mut Vec<Value>, within: Value) -> Result<()> {
+    if retained.iter().any(|existing| existing == &within) {
+        return Ok(());
+    }
+    if retained.len() >= MAX_RETAINED_WITHIN {
+        return Err(error(
+            "CONTROL.INVALID_REQUEST",
+            "a node can keep at most 8 container filters",
+        ));
+    }
+    retained.push(within);
+    Ok(())
+}
 
 /// Implementations retain their native stale-target checks. The facade never
 /// turns an unsupported native operation into a coordinate or script fallback.
@@ -2366,9 +2385,21 @@ impl Session {
         if resolved["found"] != true {
             return Ok(json!({"found": false, "match_count": 0, "observation_id": observation_id}));
         }
-        let node = resolved["node_id"]
-            .as_str()
-            .and_then(|id| observation.nodes.iter().find(|n| n["node_id"] == id))
+        let node_id = resolved["node_id"].as_str().ok_or_else(|| {
+            error(
+                "CONTROL.BAD_PROVIDER_OUTPUT",
+                "find omitted the resolved node",
+            )
+        })?;
+        // A container filter the native driver used to pick the node must
+        // keep applying to every later capture or write on the same target.
+        if let Some(within) = resolved.get("retain_within").filter(|v| !v.is_null()) {
+            self.remember_within(observation_id, node_id, within.clone())?;
+        }
+        let node = observation
+            .nodes
+            .iter()
+            .find(|n| n["node_id"] == node_id)
             .ok_or_else(|| {
                 error(
                     "CONTROL.BAD_PROVIDER_OUTPUT",
@@ -2378,6 +2409,44 @@ impl Session {
         Ok(
             json!({"found": true, "match_count": resolved["match_count"].as_u64().unwrap_or(1), "node": node, "target": node["target"], "observation_id": observation_id}),
         )
+    }
+
+    /// Keep a container filter on the retained observation's raw node so a
+    /// later capture or write revalidates both the container and the leaf.
+    fn remember_within(&self, observation_id: &str, node_id: &str, within: Value) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let observation = state.observations.get_mut(observation_id).ok_or_else(|| {
+            error(
+                "CONTROL.STALE_TARGET",
+                "observation expired or is no longer current",
+            )
+        })?;
+        let node = observation.raw["nodes"]
+            .as_array_mut()
+            .and_then(|nodes| nodes.iter_mut().find(|n| n["node_id"] == node_id))
+            .ok_or_else(|| {
+                error(
+                    "CONTROL.BAD_PROVIDER_OUTPUT",
+                    "find named a node outside the observation",
+                )
+            })?;
+        let retained = node
+            .as_object_mut()
+            .ok_or_else(|| {
+                error(
+                    "CONTROL.BAD_PROVIDER_OUTPUT",
+                    "observed node is not an object",
+                )
+            })?
+            .entry("retained_within")
+            .or_insert_with(|| json!([]));
+        let list = retained.as_array_mut().ok_or_else(|| {
+            error(
+                "CONTROL.BAD_PROVIDER_OUTPUT",
+                "retained container list is not an array",
+            )
+        })?;
+        push_retained_within(list, within)
     }
 
     /// Observe and find again and again until the condition holds. Built only
@@ -3429,5 +3498,28 @@ mod native_cancel_boundary_tests {
         let error = remaining.unwrap_err();
         assert_eq!(error.code, "CONTROL.CANCELLED");
         assert_eq!(error.effect, "unknown");
+    }
+}
+
+#[cfg(test)]
+mod retained_within_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dedupes_identical_filters_and_refuses_a_ninth() {
+        let mut retained = Vec::new();
+        for index in 0..MAX_RETAINED_WITHIN {
+            push_retained_within(&mut retained, json!({"name": format!("panel-{index}")})).unwrap();
+        }
+        // The same filter is deduped, not counted again.
+        push_retained_within(&mut retained, json!({"name": "panel-0"})).unwrap();
+        assert_eq!(retained.len(), MAX_RETAINED_WITHIN);
+        assert_eq!(
+            push_retained_within(&mut retained, json!({"name": "panel-8"}))
+                .unwrap_err()
+                .code,
+            "CONTROL.INVALID_REQUEST"
+        );
     }
 }

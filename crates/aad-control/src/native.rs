@@ -187,6 +187,21 @@ impl NativeBackend {
             }
         }
         if matches!(self.flavor, Flavor::Linux) {
+            // A node found through a named container keeps that filter for
+            // every later capture or write revalidation.
+            if let Some(retained) = node["retained_within"]
+                .as_array()
+                .filter(|list| !list.is_empty())
+            {
+                locator.insert(
+                    "within".into(),
+                    if retained.len() == 1 {
+                        retained[0].clone()
+                    } else {
+                        Value::Array(retained.clone())
+                    },
+                );
+            }
             for field in ["bus_name", "object_path"] {
                 if let Some(value) = node["provenance"][field].as_str() {
                     locator.insert(field.into(), json!(value));
@@ -214,6 +229,23 @@ impl NativeBackend {
 }
 
 pub use crate::pixel_text::tesseract_language;
+
+/// Linux evaluates only the portable exact fields plus a single container
+/// `within`; every other extension stays with the portable refusal.
+fn linux_find_supported(locator: &Locator) -> bool {
+    if !locator.extended() {
+        return true;
+    }
+    locator.within.as_ref().is_some_and(Value::is_object)
+        && locator.value.is_none()
+        && locator.automation_id.is_none()
+        && locator.class_name.is_none()
+        && locator.framework_id.is_none()
+        && locator.states.is_none()
+        && locator.match_mode.is_none()
+        && locator.near.is_none()
+        && locator.nth.is_none()
+}
 
 impl Backend for NativeBackend {
     fn read_grid(
@@ -731,7 +763,7 @@ impl Backend for NativeBackend {
         if locator.node_id.is_some() {
             return Ok(None);
         }
-        if matches!(self.flavor, Flavor::Linux) && !locator.extended() {
+        if matches!(self.flavor, Flavor::Linux) && linux_find_supported(locator) {
             let found = self.invoke(
                 "find",
                 json!({
@@ -742,9 +774,15 @@ impl Backend for NativeBackend {
                 timeout,
             );
             return match found {
-                Ok(found) => Ok(Some(
-                    json!({"found": true, "node_id": found["target"]["node_id"], "match_count": 1}),
-                )),
+                Ok(found) => {
+                    let mut answer = json!({"found": true, "node_id": found["target"]["node_id"], "match_count": 1});
+                    // The session keeps this container filter for every later
+                    // capture or write on the same observed node.
+                    if let Some(within) = &locator.within {
+                        answer["retain_within"] = within.clone();
+                    }
+                    Ok(Some(answer))
+                }
                 Err(err) if expect == Expect::Optional && err.code == "DRIVER.NOT_FOUND" => {
                     Ok(Some(json!({"found": false})))
                 }

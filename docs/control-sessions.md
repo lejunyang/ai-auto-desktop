@@ -587,9 +587,10 @@ Windows 的 outline 和 overview 直接复用本次观察的 driver 快照，不
 
 `find` 的定位器：`role`、`name`、`node_id` 在所有 provider 上精确匹配；`value`、`automation_id`、
 `class_name`、`framework_id`、`states`、`match`（exact/contains）、`within`、`near`、`nth` 由 Windows
-driver 求值；浏览器页面求值 `value`、`states`、`match`（contains 不区分大小写）、`within`（另一个必须唯一的定位器，或 overview 的区域名作 `name`）和 `nth`（1 起，或 first/last，按屏幕从上到下、从左到右计数，在 `within` 内计数），对 `automation_id`、`class_name`、`framework_id`、`near` 返回 `CONTROL.LOCATOR_UNSUPPORTED` 并点名字段；其他 provider 对扩展字段一律返回 `CONTROL.LOCATOR_UNSUPPORTED`，不会悄悄忽略。匹配多个时返回
+driver 求值；浏览器页面求值 `value`、`states`、`match`（contains 不区分大小写）、`within`（另一个必须唯一的定位器，或 overview 的区域名作 `name`）和 `nth`（1 起，或 first/last，按屏幕从上到下、从左到右计数，在 `within` 内计数），对 `automation_id`、`class_name`、`framework_id`、`near` 返回 `CONTROL.LOCATOR_UNSUPPORTED` 并点名字段；
+Linux AT-SPI 在 `role`、`name` 之外还求值 `within`：`{"name": …, "role": …}` 精确匹配一个命名容器（name 必填、role 可省），先在未截断的观察里确认容器唯一，再在它的子树里按原生身份去重找唯一叶子；容器或叶子任一层缺失返回 `DRIVER.NOT_FOUND`（`details.layer` 标出哪层），重名返回 `DRIVER.AMBIGUOUS`（同样带 `layer`，候选带最近的有名祖先），`within` 只接受单个对象；其他 provider 对扩展字段一律返回 `CONTROL.LOCATOR_UNSUPPORTED`，不会悄悄忽略。匹配多个时返回
 `CONTROL.AMBIGUOUS`（浏览器和 macOS AX；Windows 为 `DRIVER.AMBIGUOUS_MATCH`，Linux AT-SPI 为 `DRIVER.AMBIGUOUS`）并在 `details.candidates` 列出候选；
-`expect: optional` 时找不到返回 `found: false` 而不是错误，多个匹配仍然报错。
+`expect: optional` 时找不到返回 `found: false` 而不是错误，多个匹配仍然报错。带 `within` 命中的节点，之后的 capture 和写操作会用同一限定复核容器与叶子的原生身份，容器换名、叶子搬离子树或观察过期时报 `DRIVER.STALE_SNAPSHOT`。
 
 `wait` 由会话用 observe 与 find 反复实现，不依赖 provider，所以桌面与浏览器都有：给 `resource_id`、`locator` 和
 `condition`（`appears` 恰好一个匹配；`disappears` 没有匹配；`state` 恰好一个匹配且其 `states` 等于给出的
