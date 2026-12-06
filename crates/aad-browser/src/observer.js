@@ -37,7 +37,7 @@
     const event = {kind, ...target, tag:el.isContentEditable ? 'contenteditable' : target.tag, label:target.name, type:el.type || null,
       value, truncated: value != null && value.length > 500,
       url:location.href, document_id:documentId, sequence:++sequence,
-      at_ms:Date.now(), monotonic_ms:performance.now(), trusted, dom_event:domEvent};
+      at_ms:Date.now(), monotonic_ms:performance.now(), time_origin_ms:performance.timeOrigin, trusted, dom_event:domEvent};
     if (event.value != null) event.value = event.value.slice(0,500);
     if (binding && typeof globalThis[binding] === 'function') {
       globalThis[binding](JSON.stringify(event));
