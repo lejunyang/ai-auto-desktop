@@ -55,6 +55,7 @@ def measure(rows, text, target=TARGET, *, timing_outliers=0):
 
 
 def run(aad, helper, out, group):
+    plan_probe = os.environ.get("AAD_TYPING_PLAN_PROBE") or None
     with tempfile.TemporaryDirectory(prefix="aad-type-interval-") as scratch, ExitStack() as stack:
         root = Path(scratch)
         for key in ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
@@ -421,6 +422,19 @@ def run(aad, helper, out, group):
 
         # --- Timed (human-like) typing acceptance group ---
         TIMED_PLANNER = 2
+        assert group != "timed" or plan_probe, "--plan-probe is required for --group timed"
+        plan_cache = {}
+
+        def typing_plan(text, seed, speed, typo):
+            """Ask this build's plan_typing for the exact strokes to expect."""
+            key = (text, seed, float(speed), bool(typo))
+            if key not in plan_cache:
+                result = subprocess.run([plan_probe, text, str(seed), repr(float(speed)),
+                                         "1" if typo else "0"],
+                                        stdout=subprocess.PIPE, stderr=diagnostics, text=True, timeout=30)
+                assert result.returncode == 0, result.stderr
+                plan_cache[key] = json.loads(result.stdout)
+            return plan_cache[key]
 
         def timed_action(text, mode, *, speed=None, seed=None, typo=None):
             timing = {}
@@ -439,41 +453,70 @@ def run(aad, helper, out, group):
             return [row for row in rows if row["kind"] in {"key_down", "key_up"}
                     and row["key"] not in {"Shift_L", "Shift_R"} and row.get("target") == target]
 
-        def timed_measure(rows, target=TARGET):
+        def timed_measure(rows, plan, target=TARGET):
             keys = timed_keys(rows, target)
-            assert len(keys) % 2 == 0, keys
+            # A key press without its release (or a release without its press)
+            # must fail the sample rather than be silently dropped.
+            assert len(keys) % 2 == 0, ("unpaired key events", keys)
             down, up = keys[::2], keys[1::2]
             for press, release in zip(down, up):
                 assert press["kind"] == "key_down" and release["kind"] == "key_up", keys
                 assert press["keycode"] == release["keycode"] and press["key"] == release["key"], keys
+            planned = plan["strokes"]
+            assert len(down) == len(planned), ("event/plan stroke mismatch", len(down), len(planned), keys)
             holds = [release["x_time_ms"] - press["x_time_ms"] for press, release in zip(down, up)]
             gaps = [later["x_time_ms"] - earlier["x_time_ms"] for earlier, later in zip(down, down[1:])]
+            planned_holds = [stroke["hold_ms"] for stroke in planned]
+            planned_gaps = [planned[index + 1]["down_at_ms"] - planned[index]["down_at_ms"]
+                            for index in range(len(planned) - 1)]
+            # Each GTK hold tracks the planned hold. The helper waits after the
+            # confirmed down burst, so it can only overshoot by transport cost.
+            for actual, expected in zip(holds, planned_holds):
+                assert abs(actual - expected) <= 20, ("hold outside plan ±20 ms", holds, planned_holds)
+            # A delayed proof or client acknowledgement shifts the schedule
+            # forward; the next down never comes before the planned interval.
+            for actual, expected in zip(gaps, planned_gaps):
+                assert actual >= expected - 2, ("gap below plan", gaps, planned_gaps)
+            # A fixed rhythm repeats one interval; the human plan must vary.
+            if len(gaps) >= 2:
+                assert max(gaps) - min(gaps) >= 5, ("fixed rhythm", gaps)
             return keys, holds, gaps
 
-        def timed_receipt(backend, *, speed, strokes, requested, planned, applied, reason, seed=None):
+        def timed_receipt(backend, plan, *, requested, applied, reason, seed=None):
             timing = backend.get("input_timing")
             assert timing is not None, backend
+            strokes = len(plan["strokes"])
+            planned_holds = [stroke["hold_ms"] for stroke in plan["strokes"]]
+            planned = plan["typo_index"] is not None
             assert timing["schedule"] == "timed_typing_v1", timing
-            assert timing["planner_version"] == TIMED_PLANNER, timing
-            assert abs(timing["speed"] - speed) < 1e-9, timing
+            assert timing["planner_version"] == TIMED_PLANNER == plan["version"], (timing, plan)
             if seed is None:
                 assert isinstance(timing["seed"], int) and timing["seed"] >= 0, timing
             else:
                 assert timing["seed"] == seed, timing
-            assert timing["strokes"] == strokes and timing["delivered"] == strokes, timing
+            assert timing["strokes"] == strokes and timing["delivered"] == strokes, (timing, strokes)
+            assert timing["planned_ms"] == plan["duration_ms"], (timing, plan)
+            assert timing["planned_hold_ms"] == {"min": min(planned_holds), "max": max(planned_holds)}, timing
             assert timing["phase"] == "complete" and timing["held_released"] is True, timing
             correction = timing["typo_correction"]
             assert (correction["requested"], correction["planned"], correction["applied"],
                     correction["reason"]) == (requested, planned, applied, reason), timing
             assert correction["correction_pending"] is False, timing
-            assert timing["actual_ms"] is not None and timing["actual_ms"] >= timing["planned_ms"], timing
-            measured, planned_holds = timing["measured_hold_ms"], timing["planned_hold_ms"]
-            assert measured and planned_holds and measured["min"] <= measured["max"], timing
+            assert timing["actual_ms"] is not None and timing["actual_ms"] >= timing["planned_ms"] - 2, timing
+            measured = timing["measured_hold_ms"]
+            assert measured and measured["min"] <= measured["max"], timing
             # The helper holds each key for real, unlike the near-zero fixed taps.
             assert measured["min"] >= 40, timing
-            assert measured["min"] >= planned_holds["min"] - 25, timing
-            assert measured["max"] <= planned_holds["max"] + 80, timing
             return timing
+
+        def timed_event_receipt(timing, holds, gaps):
+            """The helper's measured bounds must agree with GTK's own events."""
+            measured, measured_gaps = timing["measured_hold_ms"], timing["measured_gap_ms"]
+            assert abs(measured["min"] - min(holds)) <= 25, (measured, holds)
+            assert abs(measured["max"] - max(holds)) <= 25, (measured, holds)
+            if gaps:
+                assert abs(measured_gaps["min"] - min(gaps)) <= 25, (measured_gaps, gaps)
+                assert abs(measured_gaps["max"] - max(gaps)) <= 25, (measured_gaps, gaps)
 
         def timed_readback(case):
             def after_reset(role):
@@ -525,49 +568,53 @@ def run(aad, helper, out, group):
             assert [row["value"] for row in owner if row["kind"] == "text"] == [
                 text[:index] for index in range(1, len(text) + 1)], owner
 
-        def timed_complete(case, text, mode, *, via="mcp", speed=None, seed=None, typo=None,
-                           strokes, requested, planned, applied, reason):
+        def timed_complete(case, text, mode, *, via="mcp", speed=None, seed=None, typo=None):
+            plan = typing_plan(text, seed, speed or 1.0, bool(typo))
             backend = timed_run(case, text, mode, via=via, speed=speed, seed=seed, typo=typo)
             actual, owner, sink = timed_readback(case)
             assert actual == {TARGET: text, SIBLING: ""}, (case, actual)
             assert not any(row["kind"].startswith("key_") or row["kind"] == "text" for row in sink), sink
             assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
-            keys, holds, gaps = timed_measure(owner)
-            assert len(keys) == 2 * strokes, (case, len(keys), strokes)
-            timing = timed_receipt(backend, speed=speed or 1.0, strokes=strokes, requested=requested,
-                                   planned=planned, applied=applied, reason=reason, seed=seed)
-            if not requested:
+            keys, holds, gaps = timed_measure(owner, plan)
+            planned = plan["typo_index"] is not None
+            reason = "disabled" if not typo else ("corrected" if planned else "not_planned")
+            timing = timed_receipt(backend, plan, requested=bool(typo), applied=bool(typo) and planned,
+                                   reason=reason, seed=seed)
+            timed_event_receipt(timing, holds, gaps)
+            if not typo:
                 timed_text_prefixes(owner, text)
-            emit(checks, "sample", case=case, via=via, holds_ms=holds, gaps_ms=gaps, timing=timing)
+            emit(checks, "sample", case=case, via=via, holds_ms=holds, gaps_ms=gaps,
+                 timing=timing, plan=plan)
             print(f"PASS {case}: {via} timed typing, hold {min(holds)}–{max(holds)} ms, "
                   f"gap {min(gaps)}–{max(gaps)} ms", flush=True)
-            return timing, holds, gaps
+            return timing, holds, gaps, plan
 
         def timed_typo_hit(case):
             text = SAMPLES[0]
-            timing, holds, gaps = timed_complete(
-                case, text, "keys", speed=1.0, seed=18, typo=True, strokes=17,
-                requested=True, planned=True, applied=True, reason="corrected")
-            owner = [row for row in rows("owner", case)]
+            timing, holds, gaps, plan = timed_complete(
+                case, text, "keys", speed=1.0, seed=18, typo=True)
+            typo = plan["typo_index"]
+            assert typo is not None, plan
+            owner = rows("owner", case)
             names = [row["key"] for row in timed_keys(owner)[::2]]
             assert "BackSpace" in names, names
             wrong = [row["value"] for row in owner if row["kind"] == "text"
-                     and len(row["value"]) == 6 and row["value"][:5] == text[:5]
-                     and row["value"][5] != text[5]]
+                     and len(row["value"]) == typo + 1 and row["value"][:typo] == text[:typo]
+                     and row["value"][typo] != text[typo]]
             assert wrong, (text, [row["value"] for row in owner if row["kind"] == "text"])
-            print(f"PASS {case}: seeded typo {wrong[0][5]!r} corrected back to {text[5]!r}", flush=True)
+            planned_wrong = plan["strokes"][typo]["ch"]
+            assert wrong[0][typo] == planned_wrong, (wrong, planned_wrong)
+            print(f"PASS {case}: seeded typo {wrong[0][typo]!r} corrected back to {text[typo]!r}", flush=True)
 
         def timed_typo_off(case):
             text = SAMPLES[0]
-            timed_complete(case, text, "keys", speed=1.0, seed=18, typo=False, strokes=len(text),
-                           requested=False, planned=False, applied=False, reason="disabled")
+            timing, holds, gaps, plan = timed_complete(case, text, "keys", speed=1.0, seed=18, typo=False)
+            assert plan["typo_index"] is None, plan
             names = [row["key"] for row in timed_keys(rows("owner", case))[::2]]
             assert "BackSpace" not in names, names
 
         def timed_speed(case, speed):
-            return timed_complete(case, SAMPLES[0], "keys", speed=speed, seed=42, typo=False,
-                                  strokes=len(SAMPLES[0]), requested=False, planned=False,
-                                  applied=False, reason="disabled")
+            return timed_complete(case, SAMPLES[0], "keys", speed=speed, seed=42, typo=False)
 
         def timed_speed_compare():
             slow = timed_speed("timed-speed-1", 1.0)
@@ -597,11 +644,13 @@ def run(aad, helper, out, group):
             timing = reply["data"]["backend_result"]["input_timing"]
             actual, owner, sink = timed_readback(case)
             assert actual == {TARGET: text, SIBLING: ""}, actual
-            keys, holds, gaps = timed_measure(owner)
-            assert len(keys) == 2 * len(text), keys
             seed = timing["seed"]
             assert timing["speed"] == 1.0 and isinstance(seed, int) and seed >= 0, timing
             assert timing["typo_correction"]["reason"] == "disabled", timing
+            plan = typing_plan(text, seed, 1.0, False)
+            keys, holds, gaps = timed_measure(owner, plan)
+            timed_event_receipt(timing, holds, gaps)
+            timed_text_prefixes(owner, text)
             prepare(f"{case}-replay")
             replay = mcp.tool("act", request_id=f"{case}-replay", target=observe(),
                               action=timed_action(text, "keys", speed=1.0, seed=seed, typo=False),
@@ -613,12 +662,16 @@ def run(aad, helper, out, group):
             print(f"PASS {case}: omitted options used speed 1 and seed {seed}", flush=True)
 
         def timed_correction_stop(case, *, mutation=None, focus_to=None):
-            text, typo_index = SAMPLES[0], 5
+            text = SAMPLES[0]
+            plan = typing_plan(text, 18, 1.0, True)
+            typo_index = plan["typo_index"]
+            assert typo_index is not None, plan
+            wrong = plan["strokes"][typo_index]["ch"]
             options = {}
             if mutation:
-                options["mutate"] = dict(mutation, key="i")
+                options["mutate"] = dict(mutation, key=wrong)
             if focus_to:
-                options.update(switch=focus_to, switch_when="up", switch_key="i")
+                options.update(switch=focus_to, switch_when="up", switch_key=wrong)
             prepare(case, **options)
             reply = mcp.tool("act", request_id=case, target=observe(),
                              action=timed_action(text, "keys", speed=1.0, seed=18, typo=True),
@@ -627,25 +680,26 @@ def run(aad, helper, out, group):
             assert reply["effect"] == "applied", reply
             timing = details["input_timing"]
             correction = timing["typo_correction"]
+            assert timing["delivered"] == typo_index + 1, timing
+            assert (correction["requested"], correction["planned"], correction["applied"]) == (
+                True, True, False), timing
+            assert correction["correction_pending"] is True, timing
             if focus_to:
                 # The same-window focus proof fails before the backspace ACK, so
                 # the stop is reported as a focus change rather than a proof byte.
                 assert error["code"] == "DRIVER.UNKNOWN_EFFECT", reply
                 assert details.get("cause") == "focused_element_changed", reply
-                assert (correction["requested"], correction["planned"], correction["applied"],
-                        correction["reason"]) == (True, True, False, "stopped"), timing
-                assert correction["correction_pending"] is True, timing
-                assert timing["delivered"] == typo_index + 1, timing
+                assert correction["reason"] == "stopped", timing
                 assert "correction_pending" not in details, reply
             else:
                 assert error["code"] == "DRIVER.CORRECTION_PROOF_FAILED", reply
-                assert (correction["requested"], correction["planned"], correction["applied"],
-                        correction["reason"]) == (True, True, False, "caret_proof_failed"), timing
-                assert correction["correction_pending"] is True, timing
-                assert timing["delivered"] == typo_index + 1, timing
+                # #2699: a successful re-read names which proof failed; the
+                # helper's generic caret_proof_failed must not hide it.
+                assert correction["reason"] == f"{mutation['kind']}_changed", timing
+                assert details.get("mutation_kind") == mutation["kind"], reply
                 assert details.get("correction_pending") is True, reply
             actual, owner, sink = timed_readback(case)
-            expected = text[:typo_index] + "i"
+            expected = text[:typo_index] + wrong
             if mutation and mutation["kind"] == "text":
                 expected += mutation.get("append", "!")
             assert actual[TARGET] == expected, (actual, expected)
@@ -655,6 +709,24 @@ def run(aad, helper, out, group):
             names = [row["key"] for row in timed_keys(owner)[::2]]
             assert "BackSpace" not in names, names
             print(f"PASS {case}: stopped before backspace, field kept {expected!r}", flush=True)
+
+        def timed_trigger_between(owner, sink, key):
+            """The focus switch must fire after the key press and before release."""
+            trigger = next((index for index, row in enumerate(owner) if row["kind"] == "focus_trigger"), None)
+            assert trigger is not None, ("missing focus trigger", owner)
+            down = next((index for index, row in enumerate(owner)
+                         if row["kind"] == "key_down" and row["key"] == key), None)
+            assert down is not None and down < trigger, ("trigger before the key press", owner)
+            up = next((index for index, row in enumerate(owner)
+                       if row["kind"] == "key_up" and row["key"] == key), None)
+            if up is None:
+                released = next((row for row in sink
+                                 if row["kind"] == "key_up" and row["key"] == key), None)
+                assert released is not None, ("missing key release", owner, sink)
+                assert owner[trigger]["monotonic_ns"] < released["monotonic_ns"], \
+                    ("trigger after the key release", owner, sink)
+            else:
+                assert trigger < up, ("trigger after the key release", owner)
 
         def timed_focus_hold(case, switch, *, when="down"):
             text = SAMPLES[0]
@@ -676,6 +748,7 @@ def run(aad, helper, out, group):
             assert 1 <= timing["delivered"] < timing["strokes"], timing
             assert timing["held_released"] is True, timing
             assert not x11.keys_down() and x11.keyboard_mapping() == original_keymap, case
+            timed_trigger_between(rows("owner", case), rows("sink", case), text[0])
             actual, _owner, sink = timed_readback(case)
             assert actual[SIBLING] == "" and actual[TARGET] == text[:timing["delivered"]], (actual, timing)
             assert not any(row["kind"] == "text" for row in sink), sink
@@ -727,6 +800,7 @@ def run(aad, helper, out, group):
 
         def timed_saved_moved(case):
             text = SAMPLES[0]
+            plan = typing_plan(text, 42, 1.0, False)
             prepare(case)
             spec = timed_action(text, "keys", speed=1.0, seed=42, typo=False)
             workflow_name = f"timed-{case}"
@@ -739,23 +813,86 @@ def run(aad, helper, out, group):
             backend = next(step for step in result["steps"] if step["id"] == "type")
             actual, owner, sink = timed_readback(case)
             assert actual == {TARGET: text, SIBLING: ""}, actual
-            keys, holds, gaps = timed_measure(owner)
-            assert len(keys) == 2 * len(text), keys
-            timed_receipt(backend, speed=1.0, seed=42, strokes=len(text), requested=False,
-                          planned=False, applied=False, reason="disabled")
+            keys, holds, gaps = timed_measure(owner, plan)
+            timing = timed_receipt(backend, plan, requested=False, applied=False,
+                                   reason="disabled", seed=42)
+            timed_event_receipt(timing, holds, gaps)
             timed_text_prefixes(owner, text)
             print(f"PASS {case}: saved workflow re-observed the moved window", flush=True)
 
+        def timed_surfaces():
+            help_text = subprocess.run([aad, "do", "type-text", "--help"], capture_output=True,
+                                       text=True, timeout=30).stdout
+            for flag in ("--interval-ms", "--human", "--speed", "--seed", "--typo-correction"):
+                assert flag in help_text, (flag, help_text)
+            listing = mcp.recv(mcp.send("tools/list", {}))
+            tools = {tool["name"]: tool for tool in listing["tools"]}
+            schema = json.dumps(tools["control_act"]["inputSchema"])
+            for name in ("interval_ms", "typo_correction", "speed", "seed"):
+                assert f'"{name}"' in schema, (name, schema)
+            emit(checks, "surfaces", help=help_text, act_schema=tools["control_act"]["inputSchema"])
+            print("PASS timed-surfaces: CLI help and MCP act schema expose both timing shapes", flush=True)
+
+        def timed_pairing_self_test(case):
+            """The pairing checks must reject bad event streams, not just accept good ones."""
+            plan = {"version": TIMED_PLANNER, "strokes": [
+                {"ch": "a", "down_at_ms": 0, "hold_ms": 100, "role": "text"},
+                {"ch": "b", "down_at_ms": 200, "hold_ms": 110, "role": "text"},
+                {"ch": "c", "down_at_ms": 430, "hold_ms": 120, "role": "text"},
+            ]}
+
+            def key(kind, name, t):
+                return {"kind": kind, "key": name, "keycode": 10, "x_time_ms": t, "target": TARGET}
+
+            def must_fail(what, test):
+                try:
+                    test()
+                except AssertionError:
+                    return
+                raise AssertionError(f"the pairing check accepted {what}")
+
+            good = [key("key_down", "a", 0), key("key_up", "a", 100),
+                    key("key_down", "b", 200), key("key_up", "b", 310),
+                    key("key_down", "c", 430), key("key_up", "c", 550)]
+            timed_measure(good, plan)
+            must_fail("a fixed rhythm", lambda: timed_measure(
+                [key("key_down", "a", 0), key("key_up", "a", 100),
+                 key("key_down", "b", 200), key("key_up", "b", 300),
+                 key("key_down", "c", 400), key("key_up", "c", 500)], plan))
+            must_fail("a hold outside the plan", lambda: timed_measure(
+                [key("key_down", "a", 0), key("key_up", "a", 150),
+                 key("key_down", "b", 200), key("key_up", "b", 310),
+                 key("key_down", "c", 430), key("key_up", "c", 550)], plan))
+            must_fail("a gap below the plan", lambda: timed_measure(
+                [key("key_down", "a", 0), key("key_up", "a", 100),
+                 key("key_down", "b", 100), key("key_up", "b", 210),
+                 key("key_down", "c", 430), key("key_up", "c", 550)], plan))
+            must_fail("a missing key release", lambda: timed_measure(good[:-1], plan))
+            must_fail("a receipt that disagrees with the events", lambda: timed_event_receipt(
+                {"measured_hold_ms": {"min": 50, "max": 130},
+                 "measured_gap_ms": {"min": 190, "max": 200}}, [100, 110, 120], [200, 200]))
+            trigger = [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5},
+                       key("key_up", "a", 100)]
+            timed_trigger_between(trigger, [], "a")
+            must_fail("a missing focus trigger", lambda: timed_trigger_between(
+                [key("key_down", "a", 0), key("key_up", "a", 100)], [], "a"))
+            must_fail("a trigger after the release", lambda: timed_trigger_between(
+                [key("key_down", "a", 0), key("key_up", "a", 100),
+                 {"kind": "focus_trigger", "monotonic_ns": 200}], [], "a"))
+            must_fail("a missing release around the trigger", lambda: timed_trigger_between(
+                [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5}], [], "a"))
+            print("PASS timed-pairing-self-test: fixed rhythm, hold/gap drift, missing trigger, "
+                  "trigger after release and missing release are rejected", flush=True)
+
         def timed_group():
+            check("timed-pairing-self-test", timed_pairing_self_test)
+            check("timed-surfaces", lambda _case: timed_surfaces())
             for via in ("cli", "control", "mcp", "steps", "saved", "recipe"):
                 check(f"timed-public-{via}", timed_complete, SAMPLES[0], "keys", via=via,
-                      speed=1.0, seed=42, typo=True, strokes=len(SAMPLES[0]),
-                      requested=True, planned=False, applied=False, reason="not_planned")
+                      speed=1.0, seed=42, typo=True)
             check("timed-typo-hit", timed_typo_hit)
             check("timed-typo-off", timed_typo_off)
-            check("timed-unicode", timed_complete, SAMPLES[1], "unicode", speed=1.0, seed=42,
-                  typo=False, strokes=len(SAMPLES[1]), requested=False, planned=False,
-                  applied=False, reason="disabled")
+            check("timed-unicode", timed_complete, SAMPLES[1], "unicode", speed=1.0, seed=42, typo=False)
             check("timed-defaults", timed_defaults)
             check("timed-speed", lambda _case: timed_speed_compare())
             check("timed-repeat", lambda _case: timed_repeat())
@@ -836,11 +973,18 @@ if __name__ == "__main__":
         parser.add_argument("helper", type=Path)
         parser.add_argument("output", type=Path)
         parser.add_argument("--group", choices=("default", "fixed", "timed"), required=True)
-        parser.add_argument("--compare-default", type=Path, metavar="BASELINE_CHECKS_NDJSON")
+        parser.add_argument("--plan-probe", type=Path,
+                            help="test-only typing_plan example built from this tree (required for --group timed)")
+        parser.add_argument("--compare-default", type=Path, metavar="BASELINE_CHECKS_NDJSON",
+                            help="compare default-group gaps with a saved default-group checks.ndjson")
         parser.add_argument("--lock", type=Path, default=Path("/tmp/aad-study-gui.lock"))
         parser.add_argument("--no-lock", action="store_true",
                             help="skip the shared GUI lock (never use while another GUI run is active)")
         args = parser.parse_args()
+        if args.group == "timed" and args.plan_probe is None:
+            parser.error("--plan-probe is required for --group timed")
+        if args.compare_default is not None and args.group != "default":
+            parser.error("--compare-default compares default-group gaps; use it with --group default")
         args.output.mkdir(parents=True)
         lock = None
         if args.group == "timed" and not args.no_lock:
@@ -876,11 +1020,14 @@ if __name__ == "__main__":
             "helper_describe": subprocess.run([str(args.helper.resolve(strict=True)), "describe"],
                                               capture_output=True, text=True).stdout.strip(),
             "caller_display": os.environ.get("DISPLAY", ""),
+            "plan_probe": str(args.plan_probe.resolve(strict=True)) if args.plan_probe else "",
         }
         (args.output / "environment.json").write_text(json.dumps(environment, indent=2, sort_keys=True))
         env = dict(os.environ, AAD_CALLER_DISPLAY=os.environ.get("DISPLAY", ""),
                    AAD_CALLER_BUS=os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
-                   AAD_CALLER_XAUTHORITY=os.environ.get("XAUTHORITY", ""))
+                   AAD_CALLER_XAUTHORITY=os.environ.get("XAUTHORITY", ""),
+                   AAD_TYPING_PLAN_PROBE=(str(args.plan_probe.resolve(strict=True))
+                                          if args.plan_probe else ""))
         command = ["xvfb-run", "-a", "-n", "170", "-s", "-screen 0 1024x768x24 -nolisten tcp",
                    "dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()), "private",
                    str(args.aad.resolve(strict=True)), str(args.helper.resolve(strict=True)),

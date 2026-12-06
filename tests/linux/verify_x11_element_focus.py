@@ -88,6 +88,7 @@ def fixture(role, state_file):
     entries = {}
     switched = set()
     mutated = set()
+    pending_switch = {}
     delayed = {}
     current_case = None
     trigger = state_file.with_suffix(".switch")
@@ -170,11 +171,13 @@ def fixture(role, state_file):
                 and phase == current.get("switch_when", "up")
                 and (current.get("switch_key") is None
                      or Gdk.keyval_name(ev.keyval) == current["switch_key"])):
-            # A switch on key-down must run after the entry inserts the
-            # character, so defer it to the next idle. Key-up switches keep
-            # their inline timing for the existing interruption cases.
             if phase == "down":
-                GLib.idle_add(lambda: perform_switch(current, tag) or False)
+                # GtkEntry inserts the character in its default key-press
+                # handler, after this signal returns. Record the switch and
+                # run it from the entry's `changed` signal so the target sees
+                # down -> inserted text -> trigger -> up, never trigger after
+                # the key release.
+                pending_switch[current["case"]] = (current, tag)
             else:
                 perform_switch(current, tag)
         return False
@@ -194,13 +197,21 @@ def fixture(role, state_file):
             Gdk.Display.get_default().sync()
             event("submitted_and_closed", value=value)
 
+    def changed(widget, tag):
+        current = event("text", target=tag, value=widget.get_text())
+        # Run a key-down switch only after the target inserted the character,
+        # while the matching key release is still queued.
+        pending = pending_switch.pop(current["case"], None)
+        if pending is not None:
+            perform_switch(*pending)
+
     for tag in (["Target entry", "Sibling entry"] if owner else ["Sink entry"]):
         entry = Gtk.Entry()
         entries[tag] = entry
         entry.get_accessible().set_name(tag)
         entry.connect("key-press-event", keyboard, tag, "down")
         entry.connect("key-release-event", keyboard, tag, "up")
-        entry.connect("changed", lambda widget, name: event("text", target=name, value=widget.get_text()), tag)
+        entry.connect("changed", changed, tag)
         entry.connect("focus-in-event", focus_event, tag, "focus_in")
         entry.connect("focus-out-event", focus_event, tag, "focus_out")
         box.pack_start(entry, False, False, 0)
