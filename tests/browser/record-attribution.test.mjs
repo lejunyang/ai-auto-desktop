@@ -1221,3 +1221,169 @@ test('more than 8192 completed requests evict inputs but every group head keeps 
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
+
+test('a page-load timer sharing a product key with a button stays a root candidate only', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // The interval is registered at page load, before any action. Its first fire
+  // is delayed until 400ms after arming so the button's unrelated POST always
+  // starts first; four fires then land inside the click's 2s window. The timer
+  // and the button share sku-42, so only the timer's own initiator and the
+  // root-candidate contract keep them apart.
+  const page=`<!doctype html><meta charset="UTF-8"><title>后台定时器共享键</title>
+<button id="save" type="button">保存</button><p id="status">idle</p>
+<script>
+  const SKU='sku-42';
+  window.__registeredAt=performance.now();
+  window.__log=[];
+  let n=0, armedAt=0;
+  const timer=setInterval(()=>{
+    if(!window.__armed) return;
+    if(armedAt===0) armedAt=performance.now();
+    const elapsed=performance.now()-armedAt;
+    const due=n===0?80:80+n*300;
+    if(elapsed<due) return;
+    n++;
+    window.__log.push({kind:'tick',n,at:performance.now()});
+    fetch('/api/tick?sku='+SKU).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='tick'+n;});
+    if(n>=4) clearInterval(timer);
+  },50);
+  document.getElementById('save').addEventListener('click',()=>{
+    window.__clickAt=performance.now();
+    fetch('/api/save',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({sku:SKU})}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
+  });
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url,at:Date.now()});
+    if(req.url.startsWith('/api/')){req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'timer-shared-key');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    // Reload under the active recorder so the page-load interval is registered
+    // while async stack capture is enabled; Chromium only exposes the timer
+    // parent for callbacks scheduled after that. A reload clears the session
+    // clock samples, so wait for the next periodic CDP sample before acting;
+    // the click and both requests then keep a mapped time.
+    const cdpRows=async()=>(await jsonl(join(out,'evidence','clocks.jsonl')).catch(()=>[])).filter(row=>row.source==='cdp').length;
+    const cdpBefore=await cdpRows();
+    await f.cdp.call('Page.reload',{});
+    await until('reloaded',()=>f.cdp.eval("document.readyState==='complete'"));
+    await until('fresh cdp clock',async()=>await cdpRows()>cdpBefore,20000);
+    await f.cdp.eval('window.__armed=true');
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('four ticks',()=>requests.filter(r=>r.url.includes('/api/tick')).length>=4,20000);
+    await until('save request',()=>requests.some(r=>r.url==='/api/save'),20000);
+    const pageLog=await f.cdp.eval('({registered:window.__registeredAt,click:window.__clickAt,log:window.__log})');
+    await delay(600);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+
+    // Independent server and page time: the timer was registered before the
+    // action, no tick reached the server before the button's POST, and the
+    // first tick fired after the click but inside its 2s window.
+    const saveIndex=requests.findIndex(r=>r.url==='/api/save');
+    const tickIndexes=requests.map((r,i)=>r.url.includes('/api/tick')?i:-1).filter(i=>i>=0);
+    assert.ok(saveIndex>=0,'the button POST must reach the server');
+    assert.ok(tickIndexes.length>=4,JSON.stringify(requests));
+    assert.ok(saveIndex<tickIndexes[0],`no timer sample may precede the action: ${JSON.stringify(requests)}`);
+    assert.ok(pageLog.registered<pageLog.click,'the interval must be registered before the action');
+    assert.ok(pageLog.log.length>=4,JSON.stringify(pageLog));
+    const firstGap=pageLog.log[0].at-pageLog.click;
+    assert.ok(firstGap>0&&firstGap<2000,`first tick must land in the click window: ${firstGap}`);
+
+    // The group projection: one folded timer group, unassigned, with the POST
+    // only as a root candidate, never as its step.
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const saveGroup=network.find(r=>String(r.request?.url||'').endsWith('/api/save'));
+    const tickGroup=network.find(r=>String(r.request?.url||'').includes('/api/tick'));
+    assert.ok(saveGroup&&tickGroup,JSON.stringify(network.map(r=>r.request?.url)));
+    assert.equal(saveGroup.attribution?.state,'assigned',JSON.stringify(saveGroup.attribution));
+    assert.ok(saveGroup.attribution?.step_id!=null,JSON.stringify(saveGroup.attribution));
+    assert.equal(tickGroup.count,4,JSON.stringify(tickGroup));
+    assert.equal(tickGroup.attribution?.state,'unassigned',JSON.stringify(tickGroup.attribution));
+    assert.equal(tickGroup.attribution?.step_id,null,JSON.stringify(tickGroup.attribution));
+    assert.ok((tickGroup.attribution?.reasons||[]).some(r=>r==='timer_initiator'||r==='background_or_timer'),JSON.stringify(tickGroup.attribution));
+    assert.deepEqual(tickGroup.attribution?.root_candidates,[saveGroup.id],JSON.stringify(tickGroup.attribution));
+    assert.ok((tickGroup.attribution?.reasons||[]).includes('polling_root_candidate'),JSON.stringify(tickGroup.attribution));
+
+    // The persisted clock evidence covers both requests. A start row carries
+    // no URL, so select rows by the request refs the groups name.
+    const starts=(await jsonl(join(out,'evidence','network-requests.jsonl'))).filter(r=>r.phase==='start');
+    const tickRefs=new Set(tickGroup.members||[tickGroup.id]);
+    const saveStart=starts.find(r=>r.ref===saveGroup.id);
+    const tickStarts=starts.filter(r=>tickRefs.has(r.ref));
+    assert.ok(saveStart,'the button POST start row must persist');
+    assert.equal(tickStarts.length,4,JSON.stringify(starts.map(r=>r.ref)));
+    for(const row of [saveStart,...tickStarts]){
+      assert.equal(row.clock_status,'mapped',JSON.stringify(row));
+      assert.ok(row.clock_sample_ref,JSON.stringify(row));
+      assert.ok(row.clock_version!==undefined&&row.clock_version!==null,JSON.stringify(row));
+    }
+
+    // Every request's highest final revision keeps the timer unassigned.
+    const journal=await jsonl(join(out,'evidence','attribution.jsonl'));
+    const finalByRef=new Map();
+    for(const row of journal){
+      const ref=row.request_ref;
+      if(!ref) continue;
+      const prev=finalByRef.get(ref);
+      if(!prev||(row.revision??0)>=(prev.revision??0)) finalByRef.set(ref,row);
+    }
+    const saveFinal=finalByRef.get(saveStart.ref);
+    assert.ok(saveFinal,'the button POST must have a final decision');
+    assert.equal(saveFinal.state,'assigned',JSON.stringify(saveFinal));
+    assert.ok(saveFinal.step_id!=null,JSON.stringify(saveFinal));
+    for(const row of tickStarts){
+      const decision=finalByRef.get(row.ref);
+      assert.ok(decision,`timer ${row.ref} must have a final decision`);
+      assert.equal(decision.final,true,JSON.stringify(decision));
+      assert.equal(decision.state,'unassigned',JSON.stringify(decision));
+      assert.equal(decision.step_id,null,JSON.stringify(decision));
+    }
+
+    // Walkthrough: the POST under its step, the timer only in the unassigned
+    // section.
+    const walkthrough=await readFile(join(out,'walkthrough.md'),'utf8');
+    const split=walkthrough.split('## 未归属与歧义请求');
+    assert.equal(split.length,2,'the walkthrough must have an unassigned section');
+    assert.ok(split[0].includes('/api/save'),split[0]);
+    assert.ok(!split[0].includes('/api/tick'),'the timer must not be listed under the action step');
+    assert.ok(split[1].includes('/api/tick'),split[1]);
+
+    // Steps and the saved workflow expose the POST as a wait candidate but
+    // never the timer.
+    const answer=await ok(['browser','record','steps','--out',out,'--save','timer-shared-key','--overwrite'],env,120000);
+    const candidates=answer.steps.flatMap(step=>step.request_wait_candidates||[]);
+    assert.ok(!candidates.some(c=>String(c.match?.url||'').includes('/api/tick')),JSON.stringify(candidates));
+    assert.ok(candidates.some(c=>String(c.match?.url||'').endsWith('/api/save')),JSON.stringify(candidates));
+    const workflowPath=answer.saved?.workflow_path;
+    assert.ok(workflowPath,JSON.stringify(answer.saved));
+    const workflow=JSON.parse(await readFile(workflowPath,'utf8'));
+    const annotations=JSON.stringify(workflow.metadata?.annotations?.request_wait_candidates||{});
+    assert.ok(!annotations.includes('/api/tick'),annotations);
+    assert.ok(annotations.includes('/api/save'),annotations);
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
