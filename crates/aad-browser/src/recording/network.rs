@@ -581,6 +581,99 @@ impl Groups {
     }
 }
 
+/// Let a timer-originated request inherit the step of a verified polling root.
+///
+/// The generic stack shortcut refuses timers because a timer callback's
+/// scheduling site does not identify which action started it. A shared business
+/// key with an already-assigned earlier request is a verifiable link, the same
+/// evidence `related_root` uses to name a polling root. Only a unique matching
+/// root is inherited; no match, several matches, or an unassigned root leaves
+/// the request unassigned so its evidence stays visible.
+///
+/// Returns the number of requests that inherited a step.
+pub(crate) fn link_polling_roots(records: &mut [Value]) -> usize {
+    struct Root {
+        id: String,
+        step: u64,
+        session: String,
+        started: u64,
+        method_get: bool,
+        keys: BusinessKeys,
+    }
+    // Index requests assigned by their own evidence, before any inheritance, so
+    // a later polling member cannot chain onto an earlier member instead of the
+    // real root.
+    let roots: Vec<Root> = records
+        .iter()
+        .filter(|record| record["attribution"]["state"] == "assigned")
+        .filter(|record| record["stack_source"] != "timer")
+        .filter_map(|record| {
+            Some(Root {
+                id: record["id"].as_str()?.to_string(),
+                step: record["step_id"].as_u64()?,
+                session: record["session"].as_str()?.to_string(),
+                started: record["started_ms"].as_u64()?,
+                method_get: record["request"]["method"]
+                    .as_str()
+                    .is_some_and(|method| method.eq_ignore_ascii_case("GET")),
+                keys: business_keys(record),
+            })
+        })
+        .collect();
+    let mut linked = 0;
+    for record in records.iter_mut() {
+        if record["attribution"]["state"] != "unassigned" || record["attribution"]["final"] != true
+        {
+            continue;
+        }
+        let timer = record["attribution"]["reasons"]
+            .as_array()
+            .is_some_and(|reasons| {
+                reasons
+                    .iter()
+                    .any(|reason| reason.as_str() == Some("timer_initiator"))
+            });
+        if !timer {
+            continue;
+        }
+        let Some(started) = record["started_ms"].as_u64() else {
+            continue;
+        };
+        let Some(session) = record["session"].as_str() else {
+            continue;
+        };
+        let keys = business_keys(record);
+        if keys.is_empty() {
+            continue;
+        }
+        let matching: Vec<&Root> = roots
+            .iter()
+            .filter(|root| {
+                root.session == session
+                    && !root.method_get
+                    && root.started <= started
+                    && started - root.started <= RELATED_WINDOW_MS
+                    && !root.keys.is_disjoint(&keys)
+            })
+            .collect();
+        let [root] = matching.as_slice() else {
+            continue;
+        };
+        let step = root.step;
+        let root_id = root.id.clone();
+        record["step_id"] = json!(step);
+        record["association"] = json!("assigned");
+        let attribution = &mut record["attribution"];
+        attribution["state"] = json!("assigned");
+        attribution["step_id"] = json!(step);
+        attribution["confidence"] = json!("medium");
+        attribution["reasons"] = json!(["polling_root", "timer_initiator"]);
+        attribution["root_request_ref"] = json!(root_id);
+        linked += 1;
+    }
+    linked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
