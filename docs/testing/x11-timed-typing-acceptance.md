@@ -85,6 +85,15 @@ target/debug/aad --version
 `aad-control` 的 `admission_tests::close_*` 两项因 2 s 忙等截止超时失败；单独运行与随后同一命令重跑均全通过，
 属既有测试在重负载下的调度敏感，与本次改动无关。
 
+字段变更回调的离线负例（不需要显示）：
+
+```powershell
+/usr/bin/python3 tests/linux/verify_x11_element_focus.py self-test
+```
+
+它验证 `mutated` 事件按 `mutation_kind` 记录 caret/选区，并验证原来的 `event("mutated", kind=...)`
+参数冲突仍然抛错；`timed-pairing-self-test` 在拟人组里也会调用同一个检查。
+
 ## 显示会话交接
 
 - 共享锁：`/tmp/aad-study-gui.lock`。**锁空闲不代表交接**，必须收到上级明确“滚轮验收结束、显示释放”的通知。
@@ -122,7 +131,7 @@ osdk 垫片，缺 GTK `gi`）。三组串行跑，先默认与固定间隔对照
 
 | 用例 | 验收点 |
 | --- | --- |
-| `timed-pairing-self-test` | 配对检查对固定节奏、持按/间隔偏离、缺 trigger、缺抬起、抬起后才 trigger 都判失败 |
+| `timed-pairing-self-test` | 配对检查对固定节奏、持按/间隔偏离、缺 trigger、缺抬起、抬起后才 trigger 都判失败；并离线验证 `mutated` 事件按 `mutation_kind` 记录、原来的 `event("mutated", kind=...)` 参数冲突仍然失败 |
 | `timed-surfaces` | CLI `--help` 与 MCP `control_act` schema 同时暴露固定与拟人两种形状 |
 | `timed-public-{cli,control,mcp,steps,saved,recipe}` | 六个公开入口一致：seed 42 未命中时 15 笔、`typo_correction.reason=not_planned`、最终全文正确 |
 | `timed-typo-hit` | seed 18 命中：出现计划里的错键、一次 `BackSpace`、补回正字，最终全文等于请求 |
@@ -130,19 +139,23 @@ osdk 垫片，缺 GTK `gi`）。三组串行跑，先默认与固定间隔对照
 | `timed-unicode` | 中文样本走 Unicode 通道，节奏与最终全文正确 |
 | `timed-defaults` | `input_timing:{}` 用 speed 1 和自动 seed；用回执 seed 重跑得到同一计划 |
 | `timed-speed` / `timed-repeat` | speed 1 与 2 的计划时长、持按、间隔方向正确；同 seed 计划逐字段一致 |
-| `timed-correction-{caret,selection,text}` | 错字后移动插入点/产生选区/改正文：退格前停发，字段保留错字，回执 `CORRECTION_PROOF_FAILED` 且 `mutation_kind` 指名是哪一项 |
+| `timed-correction-{caret,selection,text}` | 错字后移动插入点/产生选区/改正文：字段确实变更并写入一条 `mutated` 事件（`mutation_kind` 指名是哪一项、发生在错键抬起之后且其后不再派发按键），退格前停发，字段保留错字，回执 `CORRECTION_PROOF_FAILED` |
 | `timed-correction-sibling` | 错字后同窗切到相邻框：退格前停发，`UNKNOWN_EFFECT`+`focused_element_changed`，相邻框零新字符 |
 | `timed-focus-hold-{sink,sibling}` | 持按期间跨窗/同窗失焦：立即释放，已派发笔保留，键表恢复，trigger 在按下与抬起之间 |
 | `timed-cancel-hold` | 持按中取消：`DRIVER.CANCELLED`，释放已确认，字段为已派发前缀 |
 | `timed-budget` | 700 ms 短预算：首笔前 `DRIVER.TIMEOUT`，`dispatch_started=false`，零按键 |
 | `timed-saved-moved` | 保存后移动窗口，回放重新观察定位并成功 |
 
-每笔断言：GTK 实测持按落在本版本计划持按 ±20 ms；相邻按下不早于计划间隔（确认开销只会顺延）；
-间隔不是固定节奏；回执 `measured_hold_ms`/`measured_gap_ms` 与 GTK 事件一致（±25 ms）。
+每笔断言（GTK 原始事件）：非 Shift 键 down→up 成对；GTK 实测持按落在本版本计划持按 ±20 ms；
+相邻按下不早于计划间隔（确认开销只会顺延）；间隔不是固定节奏。
+回执断言（helper 汇总值）：`measured_hold_ms`/`measured_gap_ms` 与 GTK 事件一致（±25 ms），
+`measured_hold_ms.min >= 40`；两类证据分别来自 GTK 事件和 helper 回包，不能互相替代。
+任一用例通过后若 `diagnostics.log` 出现 `Traceback`，该用例判失败，夹具自身异常不算 PASS。
 
-真实事件断言：非 Shift 键按 down→up 成对；每笔实测持按非近零（`measured_hold_ms.min >= 40`），
-落在计划持按附近；`actual_ms >= planned_ms`；`held_released=true`；结束后 `XQueryKeymap` 无按住键、
-`XGetKeyboardMapping` 与动作前一致。相邻框和另一进程不得出现 `text` 事件。
+其余真实事件断言：`actual_ms >= planned_ms`；`held_released=true`；结束后 `XQueryKeymap` 无按住键、
+`XGetKeyboardMapping` 与动作前一致；相邻框和另一进程不得出现 `text` 事件。
+`measured_hold_ms.min >= 40` 是 helper 回包里的汇总值，不是 GTK 每笔事件的独立测量；
+GTK 逐笔持按与计划的对照由上面的 ±20 ms 断言负责。
 
 固定间隔组的 `fixed-120-characters`（120 字、间隔 50 ms、30 s）与默认超时用例继续作为
 “固定间隔 30 秒成功、默认对照”的回归；拟人组不改动它们。
