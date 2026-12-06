@@ -26,20 +26,25 @@ XRecord 进程记录按下、途中移动和释放的 X11 时间戳。
 
 | 检查 | 证明 |
 | --- | --- |
-| 默认直线拖放 ×5 | 旧路径不变，一次按下一次释放，目标一次放置，源行移出 |
-| `speed` 1 与 2、固定种子 42 各 ×5 | 同种子计划逐项复现；速度 2 的 `approach_ms`、`carry_ms` 中位数更短；每次一次放置 |
+| 默认直线拖放 ×5 | 旧路径不变，一次按下一次释放，12 段移动，目标一次放置，源行移出 |
+| 默认图标的显式曲线 ×5 | 原 T10 失败样本：12 个路径点全部走完，最后一个移动和释放落在目标中心，一次放置；热点不移动 |
+| 显式 path 源目标不同 | `CONTROL.INVALID_REQUEST`，零输入（XRecord 无按下/释放），零放置 |
+| `speed` 1 与 2、固定种子 42 各 ×5 | 同种子计划逐项复现，持按点序列也逐项相同；速度 2 的 `approach_ms`、`carry_ms` 中位数更短，X 服务器实测的接近/持按时长也更短；每次一次放置 |
 | 成功样本回执 | `input_timing` 与 `input_progress` 对得上：`total = approach_moves + carry_moves + 2`、`delivered=total`、`down_attempted`、`up_confirmed`、`released`、`cleanup_motion=false` |
-| 两端事件 | 按下点等于源中心，最后一个持按移动点和释放点等于目标中心；持按轨迹离开过直线再回正 |
-| 普通浮层遮挡（夹具 `obstructed`） | 停下，原地释放，`effect` 为 `unknown`/`not_applied`，`drops=placements=0`，源行仍在 |
+| 真实事件分阶段 | 按实际按下/释放切分 XRecord：接近移动数、持按移动数分别等于回执；X 服务器时间戳扣除复核耗时后与计划时长同量级；持按轨迹离开过直线再回正；释放之后零新增输入 |
+| 两端事件 | 按下点等于源中心，最后一个持按移动点和释放点等于目标中心 |
+| 普通浮层遮挡（夹具 `obstructed`） | 停下，原地释放（释放点等于最后一个持按点），`effect` 为 `unknown`/`not_applied`，`released=true`、`cleanup_motion=false`，`drops=placements=0`，源行仍在 |
 | 跨进程遮挡（同脚本另起 POPUP 盖住持按中段） | 同上；approach 与两端保持清晰，遮挡只落在持按曲线中段 |
+| 第二个可接收输入的 DND 窗口（同客户端） | 分别盖住途中和目标：不再把两个图标都当反馈，停下、原地释放、零放置，随后恢复拖放成功 |
 | 按下前取消 | 只发生接近移动，没有按下/释放，零放置 |
-| 按下后取消 | 有一次按下，释放点不在目标，零放置，回执 `released` |
+| 按下后取消 | 有一次按下，原地释放，释放点不在目标，零放置，回执 `released` |
 | 按键已被按住 | 零输入拒绝，`effect=not_applied`，零放置 |
 | 中断后恢复 | 紧接着一次正常拟人拖放成功，证明释放与清理到位 |
-| CLI `do drag --human` | 回执与事件和 control 一致 |
-| MCP `control_act` | 用 MCP 自己的观察目标；全树 schema 禁裸坐标；`input_timing.seed` 上限与 `speed` 下限符合契约 |
-| MCP `run_steps` / `save_workflow` / `run_workflow` | 内联步骤一次放置；保存后 `describe_workflow` 带回 `input_timing`；窗口移位后重新观察、按名称定位仍一次放置 |
+| CLI `do drag --human` | 源用 `--name` 行、目标用 `--to-name` 槽，回执与事件和 control 一致 |
+| MCP `control_act` | 用 MCP 自己的观察目标，源行与目标槽分开锚定；全树 schema 禁裸坐标；`input_timing.seed` 上限与 `speed` 下限符合契约 |
+| MCP `run_steps` / `save_workflow` / `run_workflow` | 内联步骤用行/槽两个定位器一次放置；保存后 `describe_workflow` 带回 `input_timing`；窗口移位后重新观察、按名称定位仍一次放置 |
 | CLI `aad run` 回放 | 保存的移位工作流经 `step_input_timing` 回读一次放置 |
+| 原生 `desktop.linux_atspi.drag@1` 工作流 | 一次快照后分别 find 源行和目标槽，把两个独立 target 交给 drag，回读 `outputs.drag.backend_result` 一次放置 |
 | 版本与哈希 | 记录 `git` 提交、`aad --version`、helper `describe`、GTK 版本与 aad/helper/脚本/夹具的 SHA-256 |
 
 每个用例前后从夹具主循环独立回读状态（`drops`、`placements`、`source` 剩余行数、
@@ -60,22 +65,34 @@ pwsh -NoProfile -File tests/linux/verify-x11-timed-drag-gui.ps1 -Output target/d
 输出保留 `checks.ndjson`、`samples.ndjson`（逐次回包与 XRecord 轨迹）、`public-replies.ndjson`、
 `environment.json`（版本与哈希）、`processes.log` 和 `summary.json`。
 
+## 原发现改前/改后对照
+
+原 `drag-evidence.zip` 的 `run.ps1` 是本发现的固定样本：`full` 跑 default、curve、curve_offset 各
+5 次，再加 1 次异端点拒绝；`diagnostic` 两种曲线各 1 次。改前用固定提交 `1733e58c`，改后用
+交付提交，各在工作区外解压一份、从对应源码目录运行 `run.ps1 -Build` 与 `run.ps1 diagnostic`。
+**默认图标热点保持原样**；`curve_offset` 只作辅助对照，不能代替 `curve`。
+
+期望：改前 default 5/5、curve 0/5（第三段提前释放，列表项仍在源列表）；改后 default 5/5、
+curve 5/5（12 段走完、恰好一次放置），distinct 仍以 `CONTROL_INVALID_REQUEST` 拒绝且零输入。
+逐次保留 control 回包、GTK 放置回执、XRecord 和 AT-SPI 回读，并记录两版二进制与 helper 哈希。
+
 ## 本轮状态
 
-离线部分已就绪：脚本通过 `py_compile`，`x11_pointer_events.c` 增加 X 服务器时间列后
-`-std=c11 -O2 -Wall -Wextra -Werror` 编译通过。headless 协议测试
-`verify-x11-timed-drag.ps1` 与 `verify-x11-helper-protocol.ps1` 在合并后仍通过。
+离线部分已就绪：脚本通过 `py_compile` 与无显示探针（探针用会失败的负例覆盖瞬时轨迹、删移动、
+次序错乱、异地释放、释放后移动和二次按下）。`verify-x11-timed-drag.ps1 -BuildOnly` 编译 C++
+测试并通过探针，`verify-x11-helper-protocol.ps1` 无显示通过，helper 构建通过。
 
 真实 GUI 矩阵等待拟人打字 GUI 实测（运行 `r0mxbe0u3698057ab69e`）清理并交回独占桌面后执行，
 本轮不启动 GUI。**下列结果尚未采集，不能当作已通过：**
 
 | 待验证项 | 期望 |
 | --- | --- |
-| 默认直线 ×5 | 5/5 一次放置 |
-| 拟人 `speed` 1/2、种子 42 各 ×5 | 10/10 一次放置，计划逐项复现，速度 2 更短 |
-| 普通浮层、跨进程遮挡 | 均停发、原地释放、零放置 |
+| 默认直线 ×5、默认图标显式曲线 ×5 | 5/5 与 5/5 各一次放置，曲线 12 段走完 |
+| 拟人 `speed` 1/2、种子 42 各 ×5 | 10/10 一次放置，计划与持按点序列逐项复现，速度 2 的实际时长更短 |
+| 普通浮层、跨进程遮挡、第二个可输入 DND 窗口 | 均停发、原地释放、零放置，随后恢复成功 |
 | 按下前后取消、按键已按住 | 零放置，释放与清理正确，随后正常拖放成功 |
 | CLI / control / MCP / 原生工作流 / 移位回放 | 各入口一次放置，回执字段一致 |
+| 原包 full / diagnostic 改前改后 | default 5/5、curve 改前 0/5 改后 5/5、distinct 拒绝 |
 
 ## 当前限制
 
