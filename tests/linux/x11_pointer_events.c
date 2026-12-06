@@ -12,9 +12,9 @@ static void receive(XPointer unused, XRecordInterceptData *record) {
         for (unsigned long i = 0; i + sizeof(xEvent) <= record->data_len * 4; i += sizeof(xEvent)) {
             const xEvent *event = (const xEvent *)(record->data + i);
             const int type = event->u.u.type & 0x7f;
-            printf("%d %d %d %u %u\n", type, event->u.keyButtonPointer.rootX,
+            printf("%d %d %d %u %u %u\n", type, event->u.keyButtonPointer.rootX,
                    event->u.keyButtonPointer.rootY, event->u.u.detail,
-                   event->u.keyButtonPointer.state);
+                   event->u.keyButtonPointer.state, event->u.keyButtonPointer.time);
             if (type == ButtonRelease && event->u.u.detail == 1) exit(0);
         }
     }
