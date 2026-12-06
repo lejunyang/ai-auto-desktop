@@ -41,8 +41,14 @@ type Result<T> = std::result::Result<T, AutomationError>;
 #[derive(Debug, Default)]
 pub struct Batch {
     pub steps: Vec<Step>,
-    /// Raw browser recording row kept for each normalized replay step.
+    /// Raw browser recording row kept for each normalized replay step. This is
+    /// the primary row; actions folded into the step are in
+    /// [`Batch::source_row_members`].
     pub source_rows: BTreeMap<String, u64>,
+    /// Every raw recording row a final step came from, including actions that
+    /// were folded into it (the click behind an edit, both clicks of a double
+    /// click, a deduplicated form submission).
+    pub source_row_members: BTreeMap<String, Vec<u64>>,
     /// Interactions that cannot become a replayable step, with the reason.
     pub skipped: Vec<Value>,
     /// Events the provider had to drop because nobody collected in time.
@@ -82,6 +88,30 @@ fn at(event: &Value) -> u64 {
     event["at_ms"].as_u64().unwrap_or(0)
 }
 
+/// Raw recording rows already folded into an event. A click can be merged into
+/// the edit or toggle it caused, so the final step must remember every row
+/// whose requests may belong to it.
+fn member_rows(event: &Value) -> Vec<u64> {
+    event["member_source_rows"]
+        .as_array()
+        .map(|rows| rows.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default()
+}
+
+fn push_member_row(event: &mut Value, row: u64) {
+    let mut rows = member_rows(event);
+    if !rows.contains(&row) {
+        rows.push(row);
+        event["member_source_rows"] = json!(rows);
+    }
+}
+
+fn append_member_rows(target: &mut Value, extra: &Value) {
+    for row in member_rows(extra) {
+        push_member_row(target, row);
+    }
+}
+
 /// Turn raw events, oldest first, into steps for `app`. `next` numbers the
 /// step ids and is advanced past every id used.
 pub fn from_events(app: &App, events: &[Value], next: &mut usize) -> Batch {
@@ -105,6 +135,11 @@ fn collect_events(
             last_node = event["node"].is_object().then(|| event["node"].clone());
             kept.push((event, 0));
             continue;
+        }
+        // Rows folded into this event by an earlier merge (or by the previous
+        // poll, for a deferred edit) stay attached; add this event's own row.
+        if let Some(row) = event["source_row"].as_u64() {
+            push_member_row(&mut event, row);
         }
         if kind == "key" && event["node"].is_null() {
             match &last_node {
@@ -133,6 +168,7 @@ fn collect_events(
             match (previous["kind"].as_str().unwrap_or_default(), kind.as_str()) {
                 // Typing raises an event per keystroke: keep the final text.
                 ("text", "text") if on_same && close <= CAUSE_MS => {
+                    append_member_rows(&mut event, previous);
                     *previous = event;
                     continue;
                 }
@@ -142,10 +178,12 @@ fn collect_events(
                         && *count == 1
                         && close <= DOUBLE_CLICK_MS =>
                 {
+                    append_member_rows(previous, &event);
                     *count = 2;
                     continue;
                 }
                 ("wheel", "wheel") if on_same && previous["direction"] == event["direction"] => {
+                    append_member_rows(previous, &event);
                     *count = (*count + 1).min(30);
                     continue;
                 }
@@ -157,7 +195,17 @@ fn collect_events(
                         && previous["button"] == "left"
                         && close <= CAUSE_MS =>
                 {
+                    // The folded click came first; keep rows in that order.
+                    let mut rows = member_rows(previous);
+                    for row in member_rows(&event) {
+                        if !rows.contains(&row) {
+                            rows.push(row);
+                        }
+                    }
                     kept.pop();
+                    if !rows.is_empty() {
+                        event["member_source_rows"] = json!(rows);
+                    }
                 }
                 _ => {}
             }
@@ -254,6 +302,10 @@ fn collect_events(
             Ok(()) => {
                 if let Some(row) = event["source_row"].as_u64() {
                     batch.source_rows.insert(step.id.clone(), row);
+                }
+                let rows = member_rows(&event);
+                if !rows.is_empty() {
+                    batch.source_row_members.insert(step.id.clone(), rows);
                 }
                 batch.steps.push(step);
             }
@@ -652,6 +704,26 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
             continue;
         }
         if kind == "submit" {
+            // The click or Enter that submitted the form is already a step.
+            // Keep the submit row attached to it, so requests recorded against
+            // the submission still become candidates for that step.
+            if let Some((_, events)) = runs.last_mut() {
+                if let Some(event) = events.last_mut() {
+                    let same_document = action["document_id"].as_str().is_some_and(|document| {
+                        event["node"]["capture_identity"][0].as_str() == Some(document)
+                    });
+                    if same_document
+                        && matches!(
+                            event["kind"].as_str(),
+                            Some("click" | "canvas_click" | "key")
+                        )
+                    {
+                        if let Some(row) = step["id"].as_u64() {
+                            push_member_row(event, row);
+                        }
+                    }
+                }
+            }
             continue;
         }
         let control = &action["control"];
@@ -725,6 +797,11 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
             }
         };
         event["source_row"] = step["id"].clone();
+        // Seed the member rows now so a later deduplicated submit row can
+        // attach to this action in chronological order.
+        if let Some(row) = step["id"].as_u64() {
+            push_member_row(&mut event, row);
+        }
         let app = App {
             provider: Some(BROWSER.into()),
             url: Some(page),
@@ -738,13 +815,25 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
     flush_runs(&mut runs, &mut batch, next);
     // Attach request-wait suggestions to the final replay steps, after action
     // merging, so a candidate follows the step a person will actually replay.
+    // A merged step reads the network of every row folded into it, not just its
+    // primary row.
     for step in &mut batch.steps {
-        let Some(row) = batch.source_rows.get(&step.id).copied() else {
+        let rows = batch
+            .source_row_members
+            .get(&step.id)
+            .cloned()
+            .or_else(|| {
+                batch
+                    .source_rows
+                    .get(&step.id)
+                    .copied()
+                    .map(|row| vec![row])
+            })
+            .unwrap_or_default();
+        if rows.is_empty() {
             continue;
-        };
-        if let Some(network) = row_network.get(&row) {
-            step.request_wait_candidates = request_wait_candidates(&step.id, row, network);
         }
+        step.request_wait_candidates = request_wait_candidates(&step.id, &rows, &row_network);
     }
     // A declaration still unbound when the recording ends blocks conversion.
     for (row, failure) in pending.drain(..) {
@@ -768,62 +857,82 @@ const WAIT_CANDIDATE_LIMIT: usize = 8;
 const WAIT_CANDIDATE_TIMEOUT_MS: u64 = 5_000;
 
 /// Structured suggestions for a request to wait for after `step_id`, derived
-/// from the requests the recording attributed to that action. They are advice
-/// only: replay keeps its current behaviour unless a person edits a workflow to
-/// consume one.
-fn request_wait_candidates(step_id: &str, row: u64, network: &[Value]) -> Vec<Value> {
-    let mut candidates = Vec::new();
-    for entry in network {
-        if candidates.len() >= WAIT_CANDIDATE_LIMIT {
-            break;
-        }
-        let Some(reference) = entry["ref"].as_str() else {
+/// from the requests the recording attributed to every action folded into that
+/// step. They are advice only: replay keeps its current behaviour unless a
+/// person edits a workflow to consume one.
+fn request_wait_candidates(
+    step_id: &str,
+    rows: &[u64],
+    row_network: &BTreeMap<u64, Vec<Value>>,
+) -> Vec<Value> {
+    let mut candidates: Vec<Value> = Vec::new();
+    // A request summarized by more than one source row stays one candidate;
+    // remember every row that contributed it.
+    let mut by_ref: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        let Some(network) = row_network.get(row) else {
             continue;
         };
-        if entry["attribution"]["state"] != "assigned"
-            || entry["attribution"]["confidence"] != "medium"
-        {
-            continue;
+        for entry in network {
+            let Some(reference) = entry["ref"].as_str() else {
+                continue;
+            };
+            if let Some(&index) = by_ref.get(reference) {
+                if let Some(list) = candidates[index]["source_rows"].as_array_mut() {
+                    let value = json!(row);
+                    if !list.contains(&value) {
+                        list.push(value);
+                    }
+                }
+                continue;
+            }
+            if entry["attribution"]["state"] != "assigned"
+                || entry["attribution"]["confidence"] != "medium"
+            {
+                continue;
+            }
+            if entry["lifecycle"] != "finished" {
+                continue;
+            }
+            if !matches!(entry["type"].as_str(), Some("XHR" | "Fetch")) {
+                continue;
+            }
+            let Some(method) = entry["method"].as_str().filter(|m| !m.is_empty()) else {
+                continue;
+            };
+            let Some(url) = entry["url"].as_str().filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            let mut blockers = Vec::new();
+            if matches!(entry["polling"].as_str(), Some("yes" | "suspected")) {
+                blockers.push(json!("polling_requires_page_checkpoint"));
+            }
+            let reasons = entry["attribution"]["reasons"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            by_ref.insert(reference.to_string(), candidates.len());
+            candidates.push(json!({
+                "schema": 1,
+                "id": format!("wait-{step_id}-{reference}"),
+                "source_rows": [row],
+                "request_refs": [reference],
+                "after_step_id": step_id,
+                "state": "candidate",
+                "confidence": "medium",
+                "reasons": reasons,
+                "match": {"method": method, "url": url, "url_mode": "exact"},
+                "completion": "loadingFinished",
+                "on_loading_failed": "fail",
+                "timeout_ms": WAIT_CANDIDATE_TIMEOUT_MS,
+                "scope": "new_requests_after_action",
+                "invalidated_by": ["navigation", "detach", "authorization_change"],
+                "business_completion": false,
+                "blockers": blockers,
+            }));
         }
-        if entry["lifecycle"] != "finished" {
-            continue;
-        }
-        if !matches!(entry["type"].as_str(), Some("XHR" | "Fetch")) {
-            continue;
-        }
-        let Some(method) = entry["method"].as_str().filter(|m| !m.is_empty()) else {
-            continue;
-        };
-        let Some(url) = entry["url"].as_str().filter(|u| !u.is_empty()) else {
-            continue;
-        };
-        let mut blockers = Vec::new();
-        if matches!(entry["polling"].as_str(), Some("yes" | "suspected")) {
-            blockers.push(json!("polling_requires_page_checkpoint"));
-        }
-        let reasons = entry["attribution"]["reasons"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        candidates.push(json!({
-            "schema": 1,
-            "id": format!("wait-{step_id}-{reference}"),
-            "source_rows": [row],
-            "request_refs": [reference],
-            "after_step_id": step_id,
-            "state": "candidate",
-            "confidence": "medium",
-            "reasons": reasons,
-            "match": {"method": method, "url": url, "url_mode": "exact"},
-            "completion": "loadingFinished",
-            "on_loading_failed": "fail",
-            "timeout_ms": WAIT_CANDIDATE_TIMEOUT_MS,
-            "scope": "new_requests_after_action",
-            "invalidated_by": ["navigation", "detach", "authorization_change"],
-            "business_completion": false,
-            "blockers": blockers,
-        }));
     }
+    candidates.truncate(WAIT_CANDIDATE_LIMIT);
     candidates
 }
 
@@ -834,6 +943,7 @@ fn flush_runs(runs: &mut Vec<(App, Vec<Value>)>, batch: &mut Batch, next: &mut u
         let part = from_events(&app, &events, next);
         batch.steps.extend(part.steps);
         batch.source_rows.extend(part.source_rows);
+        batch.source_row_members.extend(part.source_row_members);
         batch.skipped.extend(part.skipped);
     }
 }
@@ -1263,6 +1373,94 @@ mod tests {
         }});
         let batch = from_browser_steps(&row.to_string(), &mut 1).unwrap();
         assert!(batch.steps[0].request_wait_candidates.is_empty());
+    }
+
+    #[test]
+    fn a_click_folded_into_a_fill_keeps_its_wait_candidates() {
+        let network = [
+            json!({"ref":"req-1","method":"GET","url":"https://example.test/api/suggest","type":"Fetch",
+            "status":200,"count":1,"body_status":"ok","lifecycle":"finished","polling":"no",
+            "attribution":{"state":"assigned","confidence":"medium","reasons":["same_document","script_stack"]}}),
+        ];
+        let click = json!({"id":4,"kind":"action","network":network,"action":{
+            "kind":"click","control":{"role":"textbox","name":"Search"},
+            "url":"https://example.test/search","document_id":"main","node_id":"5","at_ms":4
+        }});
+        let input = json!({"id":7,"kind":"action","action":{
+            "kind":"input","value":"pizza","control":{"role":"textbox","name":"Search"},
+            "url":"https://example.test/search","document_id":"main","node_id":"5","at_ms":700
+        }});
+        let rows = [click.to_string(), input.to_string()].join("\n");
+        let batch = from_browser_steps(&rows, &mut 1).unwrap();
+        assert_eq!(batch.steps.len(), 1);
+        assert_eq!(batch.steps[0].action.as_ref().unwrap()["type"], "fill");
+        assert_eq!(batch.source_rows["rec1"], 7);
+        assert_eq!(batch.source_row_members["rec1"], vec![4, 7]);
+        let candidates = &batch.steps[0].request_wait_candidates;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["source_rows"], json!([4]));
+        assert_eq!(candidates[0]["request_refs"], json!(["req-1"]));
+        assert_eq!(
+            candidates[0]["match"]["url"],
+            "https://example.test/api/suggest"
+        );
+    }
+
+    #[test]
+    fn both_clicks_of_a_double_click_contribute_candidates() {
+        let entry = |reference: &str| {
+            json!({"ref":reference,"method":"POST","url":format!("https://example.test/api/{reference}"),
+                "type":"XHR","status":200,"count":1,"body_status":"ok","lifecycle":"finished","polling":"no",
+                "attribution":{"state":"assigned","confidence":"medium","reasons":["same_document"]}})
+        };
+        let click = |id: u64, at: u64, network: Value| {
+            json!({"id":id,"kind":"action","network":network,"action":{
+                "kind":"click","control":{"role":"button","name":"Open"},
+                "url":"https://example.test/items","document_id":"main","node_id":"5","at_ms":at
+            }})
+        };
+        let rows = [
+            click(4, 4, json!([entry("req-1")])).to_string(),
+            click(6, 200, json!([entry("req-2")])).to_string(),
+        ]
+        .join("\n");
+        let batch = from_browser_steps(&rows, &mut 1).unwrap();
+        assert_eq!(batch.steps.len(), 1);
+        assert_eq!(batch.steps[0].action.as_ref().unwrap()["count"], 2);
+        assert_eq!(batch.source_rows["rec1"], 4);
+        assert_eq!(batch.source_row_members["rec1"], vec![4, 6]);
+        let refs: Vec<_> = batch.steps[0]
+            .request_wait_candidates
+            .iter()
+            .map(|candidate| candidate["request_refs"][0].clone())
+            .collect();
+        assert_eq!(refs, vec![json!("req-1"), json!("req-2")]);
+    }
+
+    #[test]
+    fn a_deduplicated_submit_row_still_supplies_candidates() {
+        let network = [
+            json!({"ref":"req-9","method":"POST","url":"https://example.test/api/checkout","type":"XHR",
+            "status":201,"count":1,"body_status":"ok","lifecycle":"finished","polling":"no",
+            "attribution":{"state":"assigned","confidence":"medium","reasons":["same_document"]}}),
+        ];
+        let click = json!({"id":4,"kind":"action","action":{
+            "kind":"click","control":{"role":"button","name":"Place order"},
+            "url":"https://example.test/checkout","document_id":"main","node_id":"5","at_ms":4
+        }});
+        let submit = json!({"id":6,"kind":"action","network":network,"action":{
+            "kind":"submit","url":"https://example.test/checkout","document_id":"main","node_id":"9","at_ms":50
+        }});
+        let rows = [click.to_string(), submit.to_string()].join("\n");
+        let batch = from_browser_steps(&rows, &mut 1).unwrap();
+        assert_eq!(batch.steps.len(), 1);
+        assert_eq!(batch.steps[0].action.as_ref().unwrap()["type"], "click");
+        assert_eq!(batch.source_rows["rec1"], 4);
+        assert_eq!(batch.source_row_members["rec1"], vec![4, 6]);
+        let candidates = &batch.steps[0].request_wait_candidates;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["source_rows"], json!([6]));
+        assert_eq!(candidates[0]["request_refs"], json!(["req-9"]));
     }
 
     #[test]
