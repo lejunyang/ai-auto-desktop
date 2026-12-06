@@ -5,6 +5,10 @@
   const documentId = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
   const ids = new WeakMap();
   let nextId = 0, sequence = 0, dropped = 0, dirty = true;
+  // Press/activation/edit intents are evidence, not actions: they never add a
+  // step, but let a request seen between press and completion bind to the
+  // action that concludes it.
+  let pointerIntent, keyIntent, editIntent;
   const queue = [], listeners = [];
   const id = el => { if (!ids.has(el)) ids.set(el, ++nextId); return String(ids.get(el)); };
   /*AAD_NAMING*/
@@ -33,11 +37,22 @@
     if(container && labelOf(container)) target.control.within={role:roleOf(container),name:labelOf(container)};
     return target;
   };
-  const emit = (kind, el, value = null, trusted = false, domEvent = kind, target = describe(el)) => {
+  const emit = (kind, el, value = null, trusted = false, domEvent = kind, target = describe(el), extra = null) => {
     const event = {kind, ...target, tag:el.isContentEditable ? 'contenteditable' : target.tag, label:target.name, type:el.type || null,
       value, truncated: value != null && value.length > 500,
       url:location.href, document_id:documentId, sequence:++sequence,
       at_ms:Date.now(), monotonic_ms:performance.now(), time_origin_ms:performance.timeOrigin, trusted, dom_event:domEvent};
+    if (extra) Object.assign(event, extra);
+    // A completion event names the press/activation/edit it concludes, so the
+    // recorder can bind a request seen before the click without a second step.
+    if (!event.intent_kind && event.intent_sequence == null) {
+      const candidates = kind === 'click' ? [pointerIntent, keyIntent]
+        : kind === 'enter' ? [keyIntent]
+        : kind === 'file_activation' ? [pointerIntent, keyIntent]
+        : (kind === 'input' || kind === 'submit') ? [editIntent] : [];
+      const active = candidates.find(a => a && a.element === el);
+      if (active) event.intent_sequence = active.sequence;
+    }
     if (event.value != null) event.value = event.value.slice(0,500);
     if (binding && typeof globalThis[binding] === 'function') {
       globalThis[binding](JSON.stringify(event));
@@ -56,6 +71,25 @@
   };
   const listen = (name, handler) => { document.addEventListener(name, handler, true); listeners.push([name,handler]); };
   const targetOf = event => (event.composedPath?.()[0] || event.target);
+  // Resolve the element a press will act on, including a label's control, so an
+  // intent and its completion name the same node.
+  const intentTarget = event => {
+    const origin = targetOf(event);
+    const label = origin?.closest?.('label');
+    const field = (!origin?.closest?.('button,a,input,select,textarea') && label?.control) || null;
+    return field || origin?.closest?.('button,a,input,select,textarea,[role="button"],[role="tab"],[tabindex]') || origin;
+  };
+  const textEntry = el => el?.isContentEditable || el?.tagName === 'TEXTAREA' ||
+    (el?.tagName === 'INPUT' && !['button','submit','reset','checkbox','radio','file','image'].includes(String(el.type||'text').toLowerCase()));
+  const startIntent = (kind, el, domEvent) => ({
+    element: el, kind,
+    sequence: emit('intent', el, null, true, domEvent, describe(el), {intent_kind:kind, phase:'begin'})
+  });
+  const abortIntent = (intent, domEvent) => {
+    if (!intent) return;
+    emit('intent', intent.element, null, true, domEvent, describe(intent.element),
+      {intent_kind:intent.kind, phase:'aborted', intent_sequence:intent.sequence});
+  };
   const canvasObjects = /*AAD_CANVAS*/null;
   const isFile = el => el?.tagName === 'INPUT' && el.type === 'file';
   const fileTargets = new WeakMap();
@@ -78,22 +112,27 @@
     if (binding && origin?.tagName === 'CANVAS') {
       const evidence = canvasObjects?.click(origin, event, sequence + 1);
       emit('canvas_click', origin, null, event.isTrusted, 'click', {...describe(origin),canvas:evidence ?? null});
+      pointerIntent = null; keyIntent = null;
       return;
     }
     const el = origin?.closest?.('button,a,input,select,[role="button"],[role="tab"],[tabindex]') || origin;
     const label = origin?.closest?.('label');
     const field = isFile(origin) ? origin : (!origin?.closest?.('button,a,input,select,textarea') && label?.control);
+    // A keyboard click (detail 0) concludes a key activation, not a press.
+    const intent = event.isTrusted ? (event.detail === 0 ? keyIntent : pointerIntent) : null;
+    const intent_sequence = intent && intent.element === (field || el) ? intent.sequence : undefined;
     if (isFile(field)) {
       const target = describeFile(field);
       const trigger = activation?.event.eventPhase ? activation.sequence : null;
-      emit('file_activation', field, null, event.isTrusted, 'click', {...target,trigger_sequence:trigger});
+      emit('file_activation', field, null, event.isTrusted, 'click', {...target,trigger_sequence:trigger,...(intent_sequence != null ? {intent_sequence} : {})});
     } else if (el?.tagName) {
       const enter_sequence = event.isTrusted && event.detail === 0 && enter?.element === el ? enter.sequence : undefined;
       const download_link = el.tagName === 'A' && el.hasAttribute('download') && !!el.href &&
         event.button === 0 && !event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey;
       activation = {event, sequence:emit('click', el, null, event.isTrusted, 'click',
-        {...describe(el),enter_sequence,...(download_link ? {download_link:true} : {})})};
+        {...describe(el),enter_sequence,...(intent_sequence != null ? {intent_sequence} : {}),...(download_link ? {download_link:true} : {})})};
     }
+    pointerIntent = null; keyIntent = null;
   });
   listen('submit', event => { if (event.target?.tagName) emit('submit', event.target, null, event.isTrusted); });
   const onInput = event => {
@@ -120,8 +159,41 @@
       activation = {event, sequence:emit('enter', el, null, event.isTrusted)};
       if (event.isTrusted) enter = {element:el,sequence:activation.sequence};
     }
+    const newlineKey = el?.tagName === 'TEXTAREA' || el?.isContentEditable;
+    const activationKey = (event.key === 'Enter' && !newlineKey) ||
+      ((event.key === ' ' || event.key === 'Spacebar') && !textEntry(el));
+    if (event.isTrusted && !event.isComposing && !event.repeat && activationKey && el?.tagName && !isFile(el)) {
+      keyIntent = startIntent('activation', el, event.type);
+    }
   });
   listen('keyup', event => { if (event.key === 'Enter') enter = null; });
+  // Press intent starts before the action handler runs, so a request sent from
+  // pointerdown can still bind to the click that concludes it.
+  const beginPress = event => {
+    if (!event.isTrusted) return;
+    const el = intentTarget(event);
+    if (el?.tagName) pointerIntent = startIntent('pointer', el, event.type);
+  };
+  if (typeof PointerEvent === 'function') {
+    listen('pointerdown', beginPress);
+    listen('pointercancel', event => {
+      if (!event.isTrusted) return;
+      abortIntent(pointerIntent, event.type);
+      pointerIntent = null;
+    });
+  } else {
+    listen('mousedown', beginPress);
+  }
+  // Edit intent covers the first keystroke of an editing segment. Later input
+  // events reuse it, so the recorder still merges them into one step.
+  listen('beforeinput', event => {
+    if (!event.isTrusted) return;
+    const el = targetOf(event);
+    if (!el?.tagName || isFile(el)) return;
+    if (!['INPUT','TEXTAREA','SELECT'].includes(el.tagName) && !el.isContentEditable) return;
+    if (editIntent?.element !== el) editIntent = startIntent('edit', el, event.type);
+  });
+  listen('blur', event => { if (editIntent?.element === targetOf(event)) editIntent = null; });
   const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => { dirty = true; }) : null;
   if (binding) observer?.observe(document, {subtree:true,childList:true,attributes:true,characterData:true});
   const snapshot = () => {

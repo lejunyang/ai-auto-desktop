@@ -1,6 +1,6 @@
 //! Task-scoped, passive browser recording. Network redaction is opt-in.
-pub mod network;
 mod clock;
+pub mod network;
 mod storage;
 pub use storage::{checkpoint, control};
 
@@ -90,6 +90,11 @@ pub struct Recorder {
     ui_gaps: std::collections::HashSet<String>,
     ui_gap_overflow: bool,
     steps: Vec<Step>,
+    /// Press/activation/edit intents observed for this recording, keyed by
+    /// document and source sequence. They are evidence only, never steps.
+    intents: Vec<Value>,
+    intent_index: HashMap<String, usize>,
+    intent_count: u64,
     open_choosers: HashMap<(String, String), usize>,
     downloads: download::Downloads,
     pending: HashMap<String, Pending>,
@@ -131,6 +136,11 @@ fn now() -> u64 {
 }
 fn wire(page: &str, session: &str, request: &str) -> String {
     format!("{page}:{session}:{request}")
+}
+/// Intent identity is page + CDP session + document + source sequence, so a
+/// completion in one document cannot link an intent from another.
+fn intent_key(page: &str, session: &str, document: &str, sequence: u64) -> String {
+    format!("{page}:{session}:{document}:{sequence}")
 }
 fn session_arg(session: &str) -> Option<&str> {
     if session.is_empty() {
@@ -250,6 +260,9 @@ impl Recorder {
             ui_gaps: Default::default(),
             ui_gap_overflow: false,
             steps: Vec::new(),
+            intents: Vec::new(),
+            intent_index: HashMap::new(),
+            intent_count: 0,
             open_choosers: HashMap::new(),
             downloads: Default::default(),
             pending: HashMap::new(),
@@ -368,8 +381,12 @@ impl Recorder {
                     if let Some(context) = result["executionContextId"].as_i64() {
                         eval(client, session, context, &script)?;
                         if let Some(sample) = read_perf_clock(client, session, context) {
-                            self.clocks
-                                .add_perf(session, &sample.0, sample.1, sample.1.host_after_ms);
+                            self.clocks.add_perf(
+                                session,
+                                &sample.0,
+                                sample.1,
+                                sample.1.host_after_ms,
+                            );
                         }
                         page.contexts.insert(
                             (session.into(), context),
@@ -387,7 +404,8 @@ impl Recorder {
         }
         client.session_command(session_arg(session),"Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe","exclude":false},{"exclude":true}]}))?;
         if let Some(sample) = read_cdp_clock(client, session) {
-            self.clocks.add_cdp(&page_id, session, sample, sample.host_after_ms);
+            self.clocks
+                .add_cdp(&page_id, session, sample, sample.host_after_ms);
         }
         Ok(())
     }
@@ -413,12 +431,8 @@ impl Recorder {
     fn sample_clocks(&mut self) -> Result<()> {
         for index in 0..self.pages.len() {
             let page_id = self.pages[index].id.clone();
-            let sessions: Vec<String> = self.pages[index]
-                .sessions
-                .iter()
-                .take(4)
-                .cloned()
-                .collect();
+            let sessions: Vec<String> =
+                self.pages[index].sessions.iter().take(4).cloned().collect();
             for session in sessions {
                 if let Some(sample) = read_cdp_clock(&mut self.pages[index].client, &session) {
                     self.clocks
@@ -557,6 +571,97 @@ impl Recorder {
         )
     }
 
+    /// Persist a trusted press/activation/edit intent. Intents never create a
+    /// step; the completion that concludes one links to its step instead.
+    fn record_intent(
+        &mut self,
+        page: &str,
+        frame: &str,
+        session: &str,
+        action: &Value,
+    ) -> Result<()> {
+        if action["trusted"] != true {
+            return Ok(());
+        }
+        let document = action["document_id"].as_str().unwrap_or("").to_string();
+        let phase = action["phase"].as_str().unwrap_or("begin");
+        if phase == "begin" {
+            // Bound only the active (uncompleted) intents; completed evidence
+            // stays for export.
+            let active = self
+                .intents
+                .iter()
+                .filter(|i| i["step_id"].is_null() && i["phase"] == "begin")
+                .count();
+            if active >= 256 {
+                self.gap("intent_limit", json!({"page":page}))?;
+                return Ok(());
+            }
+            let sequence = action["sequence"].as_u64().unwrap_or(0);
+            self.intent_count += 1;
+            let record = json!({
+                "ref":format!("intent-{}",self.intent_count),
+                "page_id":page,"session":session,"frame_id":frame,
+                "document_id":document,"sequence":sequence,
+                "kind":action["intent_kind"],"phase":"begin","node_id":action["node_id"],
+                "at_ms":action["at_ms"],"monotonic_ms":action["monotonic_ms"],
+                "time_origin_ms":action["time_origin_ms"],"trusted":true,
+                "step_id":null,"completion_sequence":null
+            });
+            self.storage.append("evidence/intent.jsonl", &record)?;
+            self.intent_index.insert(
+                intent_key(page, session, &document, sequence),
+                self.intents.len(),
+            );
+            self.intents.push(record);
+        } else {
+            // An abort names the begin event's sequence, not its own.
+            let begin = action["intent_sequence"]
+                .as_u64()
+                .or_else(|| action["sequence"].as_u64())
+                .unwrap_or(0);
+            let key = intent_key(page, session, &document, begin);
+            let Some(&i) = self.intent_index.get(&key) else {
+                return Ok(());
+            };
+            if self.intents[i]["step_id"].is_null() {
+                self.intents[i]["phase"] = json!(phase);
+                let record =
+                    json!({"ref":self.intents[i]["ref"],"phase":phase,"at_ms":action["at_ms"]});
+                self.storage.append("evidence/intent.jsonl", &record)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Link a completion step to the intent it concludes. The first link wins;
+    /// a later conflicting completion is recorded but never moves the step.
+    fn link_intent(
+        &mut self,
+        page: &str,
+        session: &str,
+        document: &str,
+        sequence: u64,
+        step: usize,
+        completion: Option<u64>,
+    ) -> Result<()> {
+        let key = intent_key(page, session, document, sequence);
+        let Some(&i) = self.intent_index.get(&key) else {
+            return Ok(());
+        };
+        let record = if self.intents[i]["step_id"].is_null() {
+            self.intents[i]["step_id"] = json!(step);
+            self.intents[i]["completion_sequence"] = json!(completion);
+            json!({"ref":self.intents[i]["ref"],"phase":"link","step_id":step,"completion_sequence":completion})
+        } else if self.intents[i]["step_id"].as_u64() != Some(step as u64) {
+            json!({"ref":self.intents[i]["ref"],"phase":"link_conflict","step_id":step,"completion_sequence":completion})
+        } else {
+            return Ok(());
+        };
+        self.storage.append("evidence/intent.jsonl", &record)?;
+        Ok(())
+    }
+
     fn poll(&mut self, held: &mut Option<download::Held>) -> Result<()> {
         let mut closed = Vec::new();
         for index in 0..self.pages.len() {
@@ -637,8 +742,12 @@ impl Recorder {
                         if let Some(sample) =
                             read_perf_clock(&mut self.pages[index].client, session, id)
                         {
-                            self.clocks
-                                .add_perf(session, &sample.0, sample.1, sample.1.host_after_ms);
+                            self.clocks.add_perf(
+                                session,
+                                &sample.0,
+                                sample.1,
+                                sample.1.host_after_ms,
+                            );
                         }
                     }
                 }
@@ -728,6 +837,12 @@ impl Recorder {
                         recognition.resolve(&mut self.pages[index], session, context, &mut action);
                     }
                 }
+                // Press/activation/edit intents are evidence, not actions: keep
+                // them for attribution without adding a step or a screenshot.
+                if action["kind"] == "intent" {
+                    self.record_intent(&page_id, &frame, session, &action)?;
+                    return Ok(());
+                }
                 if self.downloads.waiting() {
                     self.downloads.invalidate(self.steps.len());
                 }
@@ -767,13 +882,22 @@ impl Recorder {
                         && s.action["node_id"] == action["node_id"]
                         && s.action["document_id"] == action["document_id"]
                 });
-                if contiguous {
+                let step_id = if contiguous {
                     let step = self.steps.last_mut().unwrap();
-                    step.action = action;
+                    step.action = action.clone();
                     // Checkpoints make the final value recoverable after interruption.
                     self.storage.append("evidence/actions.jsonl",&json!({"id":step.id,"action":step.action,"at_ms":now(),"kind":"edit_update"}))?;
+                    step.id
                 } else {
-                    self.new_step(&page_id, &frame, "action", action)?;
+                    self.new_step(&page_id, &frame, "action", action.clone())?
+                };
+                // A completion may name the press/activation/edit it concludes.
+                // Link that evidence to this step; a request seen before the
+                // completion can then bind to it instead of an older step.
+                if let Some(seq) = action["intent_sequence"].as_u64() {
+                    let document = action["document_id"].as_str().unwrap_or("").to_string();
+                    let completion = action["sequence"].as_u64();
+                    self.link_intent(&page_id, session, &document, seq, step_id, completion)?;
                 }
                 self.pages[index].pending_shot = true;
             }
@@ -1580,6 +1704,20 @@ impl Recorder {
                 network::redact(&mut request.record);
             }
             self.groups.add(request.record);
+        }
+        // An intent with no completion is an aborted or unobserved press; keep
+        // that outcome in the evidence journal instead of inventing an action.
+        let uncompleted: Vec<String> = self
+            .intents
+            .iter()
+            .filter(|i| i["step_id"].is_null() && i["phase"] == "begin")
+            .filter_map(|i| i["ref"].as_str().map(str::to_string))
+            .collect();
+        for reference in uncompleted {
+            self.storage.append(
+                "evidence/intent.jsonl",
+                &json!({"ref":reference,"phase":"uncompleted","at_ms":now()}),
+            )?;
         }
         let result = (|| -> Result<()> {
             self.flush_network()?;
