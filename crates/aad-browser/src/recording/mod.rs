@@ -1324,12 +1324,10 @@ impl Recorder {
                 Vec::new(),
             );
         }
-        // `self.stacks` is a cumulative statistic, not a parsing budget. Every
-        // request is parsed within the per-request depth/frame/query bounds
-        // below; the resident template cache and the storage byte budget are
-        // what bound memory, so a long run of background traffic cannot starve
-        // a later action's stack.
-        self.stacks += 1;
+        // Every request is parsed within the per-request depth/frame/query
+        // bounds below; the resident template cache and the storage byte budget
+        // are what bound memory, so a long run of background traffic cannot
+        // starve a later action's stack.
         let mut queries = Vec::new();
         let chain = resolve_parent_chain(initiator, ready, |parent_id| {
             let id = parent_id["id"].as_str().unwrap_or("");
@@ -2055,7 +2053,11 @@ impl Recorder {
                             }
                         }
                     }
+                    // Count every persisted initiator row, including a missing
+                    // or unsupported stack, so the manifest total matches the
+                    // evidence file the integrity check reads.
                     self.storage.append("evidence/initiator.jsonl", &stack)?;
+                    self.stacks += 1;
                 }
                 if let Some(root) = redirect_root {
                     record["redirect_root"] = root;
