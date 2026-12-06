@@ -112,7 +112,7 @@ fn action_schema() -> Value {
                 "type":"object", "additionalProperties":false,
                 "description":"Enable a timed physical single unmodified left click on an observed X11 button only. Omit to use the default dispatch.",
                 "properties":{
-                    "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
+                    "speed":{"type":"number","minimum":aad_control::ClickTiming::MIN_SPEED,"maximum":aad_control::ClickTiming::MAX_SPEED,"default":1,"description":"Scale generated movement and timing. An explicit hold_ms keeps its original duration."},
                     "seed":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Reproduce the timing plan for the same start, geometry and planner version. If omitted, the reply reports the generated seed."}
                 }
             }
@@ -158,7 +158,15 @@ fn action_schema() -> Value {
     page body and on scrollable containers, in any frame.", json!({
             "direction": {"enum": ["up", "down", "left", "right"]},
             "notches": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Wheel detents. Defaults to 3."},
-            "fraction": fraction_schema("Where inside the element to scroll")
+            "fraction": fraction_schema("Where inside the element to scroll"),
+            "input_timing": {
+                "type":"object", "additionalProperties":false,
+                "description":"Enable individually revalidated X11 wheel detents. Omit for the existing wheel path. Other providers reject before dispatch.",
+                "properties":{
+                    "speed":{"type":"number","minimum":aad_control::ClickTiming::MIN_SPEED,"maximum":aad_control::ClickTiming::MAX_SPEED,"default":1,"description":"Divide the seeded 25–45 ms detent intervals by this speed."},
+                    "seed":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Optional reproducible seed. The reply reports the actual seed and planner version."}
+                }
+            }
         }), &["direction"]),
         variant("hover", "Move onto the element and dwell, e.g. to raise a tooltip or a \
     menu.", json!({
@@ -1046,6 +1054,40 @@ mod tests {
         for kind in ["scroll", "hover"] {
             assert!(variant(kind)["properties"].get("modifiers").is_none());
         }
+    }
+
+    #[test]
+    fn timed_scroll_schema_and_typed_action_share_speed_seed_and_defaults() {
+        let schema = variant("scroll");
+        let timing = &schema["properties"]["input_timing"];
+        assert_eq!(timing["additionalProperties"], false);
+        assert_eq!(
+            timing["properties"]["speed"]["minimum"],
+            aad_control::ClickTiming::MIN_SPEED
+        );
+        assert_eq!(
+            timing["properties"]["speed"]["maximum"],
+            aad_control::ClickTiming::MAX_SPEED
+        );
+        assert_eq!(timing["properties"]["seed"]["maximum"], u32::MAX);
+        assert_eq!(schema["properties"]["notches"]["maximum"], 30);
+        for speed in [0.5, 1.0, 2.0] {
+            let action: aad_control::Action =
+                serde_json::from_value(json!({"type":"scroll","direction":"up",
+                "input_timing":{"speed":speed,"seed":u32::MAX}}))
+                .unwrap();
+            assert!(action.has_input_timing());
+        }
+        for seed in [json!(-1), json!(4294967296u64), json!(1.5)] {
+            assert!(serde_json::from_value::<aad_control::Action>(
+                json!({"type":"scroll","direction":"up","input_timing":{"seed":seed}})
+            )
+            .is_err());
+        }
+        assert!(serde_json::from_value::<aad_control::Action>(
+            json!({"type":"scroll","direction":"up","input_timing":{"point":{"x":0,"y":0}}})
+        )
+        .is_err());
     }
 
     #[test]
