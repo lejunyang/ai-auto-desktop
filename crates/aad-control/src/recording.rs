@@ -565,7 +565,7 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
                         }));
                     }
                     batch.source_rows.insert(step.id.clone(), source_row);
-                    batch.steps.push(step);
+                    batch.steps.push(*step);
                 }
                 Ok(CheckpointOutcome::Unbound {
                     source_row,
@@ -757,7 +757,7 @@ fn flush_runs(runs: &mut Vec<(App, Vec<Value>)>, batch: &mut Batch, next: &mut u
 }
 
 enum CheckpointOutcome {
-    Bound { source_row: u64, step: Step },
+    Bound { source_row: u64, step: Box<Step> },
     Unbound { source_row: u64, failure: Value },
 }
 
@@ -837,7 +837,10 @@ fn checkpoint_wait(step: &Value) -> std::result::Result<CheckpointOutcome, Strin
                     .filter(|note| !note.is_empty())
                     .map(str::to_string),
             };
-            Ok(CheckpointOutcome::Bound { source_row, step })
+            Ok(CheckpointOutcome::Bound {
+                source_row,
+                step: Box::new(step),
+            })
         }
         Some("unbound") => {
             let code = action["failure"]["code"]

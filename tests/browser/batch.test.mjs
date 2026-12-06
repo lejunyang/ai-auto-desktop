@@ -127,7 +127,8 @@ test('typed batches re-observe after a write and stop on a missing element',
     assert.ok(checked.read_fields.calls >= 2);
     assert.equal(checked.observe.calls,0);
     assert.equal(checked.act.calls,0);
-    assert.match(stopped.error.message,/billed/);
+    // The receipt names what the page had to show and the budget it missed.
+    assert.match(stopped.error.message,/^receipt 等待「Billed total」的值为 120\.00，1 秒内未满足$/);
     assert.equal(await page.cdp.eval('window.orders'),1);
     const invalid = await tool('run_steps',{steps:[submit,{...quote,expect:{typo:42}}]},true);
     assert.equal(invalid.code,'STEP.INVALID');
