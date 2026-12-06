@@ -1810,12 +1810,21 @@ impl AtspiProvider {
                     .as_ref()
                     .map(|(record, id)| (record, id.as_str()))
                     .unwrap_or((&now, id.as_str()));
+                // After the press the toolkit's feedback icon can cover the
+                // path; the X11 helper has proven top-level stacking for those
+                // segments, so AT-SPI only checks inside the bound window. The
+                // index-0 preflight keeps the whole-tree check.
+                let hit_window = if index >= 1 {
+                    expected_window.as_ref().map(|window| &window.native)
+                } else {
+                    None
+                };
                 for point in checked {
                     validator.validate_path_point(
                         visibility,
                         visibility_id,
                         *point,
-                        None,
+                        hit_window,
                         deadline,
                     )?;
                 }
