@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace(['-', '_'], "");
@@ -198,6 +198,110 @@ const POLL_DEVIATION_PERCENT: u64 = 50;
 const ENDPOINT_HISTORY: usize = 8;
 const RELATED_WINDOW_MS: u64 = 30_000;
 
+/// The result of linking a polling group to an earlier request. `related` is
+/// "none", "inferred" or "ambiguous"; `candidates` lists the qualifying roots
+/// when the evidence cannot pick one.
+struct RootLink {
+    root: Option<String>,
+    related: &'static str,
+    reason: Option<&'static str>,
+    candidates: Vec<String>,
+}
+impl RootLink {
+    fn none() -> Self {
+        Self {
+            root: None,
+            related: "none",
+            reason: None,
+            candidates: Vec::new(),
+        }
+    }
+    fn one(id: &str, reason: &'static str) -> Self {
+        Self {
+            root: Some(id.to_string()),
+            related: "inferred",
+            reason: Some(reason),
+            candidates: Vec::new(),
+        }
+    }
+    fn ambiguous(candidates: Vec<String>) -> Self {
+        Self {
+            root: None,
+            related: "ambiguous",
+            reason: Some("multiple_root_candidates"),
+            candidates,
+        }
+    }
+}
+
+/// An identity-like key whose value can tie a later request to an earlier one.
+/// Transport and session identifiers are excluded because they are shared by
+/// every request rather than by one business operation.
+fn identity_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['-', '_'], "");
+    if matches!(
+        key.as_str(),
+        "requestid" | "traceid" | "spanid" | "sessionid" | "pageid" | "frameid" | "connectionid"
+    ) {
+        return false;
+    }
+    key == "id" || key.ends_with("id") || key == "sku" || key.ends_with("no")
+}
+
+fn collect_scalar(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) if text.len() >= 3 => {
+            out.insert(text.clone());
+        }
+        Value::Number(number) => {
+            out.insert(number.to_string());
+        }
+        _ => {}
+    }
+}
+
+/// Collect identity values from captured JSON. Opaque strings are ignored: a
+/// matching value is only meaningful when both sides expose it as a field.
+fn collect_identity(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                collect_identity(&parsed, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                if identity_key(key) {
+                    collect_scalar(value, out);
+                }
+                collect_identity(value, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_identity(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn business_keys(record: &Value) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if let Some(url) = record["request"]["url"].as_str() {
+        if let Ok(url) = url::Url::parse(url) {
+            for (key, value) in url.query_pairs() {
+                if identity_key(&key) && value.len() >= 3 {
+                    keys.insert(value.into_owned());
+                }
+            }
+        }
+    }
+    collect_identity(&record["request"]["postData"], &mut keys);
+    collect_identity(&record["body"], &mut keys);
+    keys
+}
+
 #[derive(Default)]
 pub struct Groups {
     pub records: BTreeMap<String, Value>,
@@ -290,29 +394,63 @@ impl Groups {
         }
     }
 
-    /// An earlier non-GET request on the same owner step and session is the
-    /// only passive link we accept from a polling group to its trigger. It is
-    /// reported as inferred, never as an assignment.
-    fn related_root(&self, record: &Value) -> Option<String> {
-        let step = record["step_id"].as_u64()?;
-        let started = record["started_ms"].as_u64()?;
-        self.records.values().find_map(|other| {
-            if other["step_id"].as_u64() != Some(step) {
-                return None;
+    /// An earlier non-GET request on the same owner step and session is a
+    /// passive link from a polling group to its trigger. A single candidate is
+    /// inferred, never assigned. When several earlier requests qualify, order
+    /// alone cannot say which one started the polling; only a verifiable
+    /// business key shared with the polling request may pick one, otherwise the
+    /// link stays ambiguous with no root.
+    fn related_root(&self, record: &Value) -> RootLink {
+        let Some(step) = record["step_id"].as_u64() else {
+            return RootLink::none();
+        };
+        let Some(started) = record["started_ms"].as_u64() else {
+            return RootLink::none();
+        };
+        let candidates: Vec<&Value> = self
+            .records
+            .values()
+            .filter(|other| {
+                if other["step_id"].as_u64() != Some(step) {
+                    return false;
+                }
+                if other["session"] != record["session"] {
+                    return false;
+                }
+                let method = other["request"]["method"].as_str().unwrap_or("");
+                if method.eq_ignore_ascii_case("GET") {
+                    return false;
+                }
+                other["started_ms"]
+                    .as_u64()
+                    .is_some_and(|s| s <= started && started - s <= RELATED_WINDOW_MS)
+            })
+            .collect();
+        let ids: Vec<String> = candidates
+            .iter()
+            .filter_map(|other| other["id"].as_str().map(str::to_string))
+            .collect();
+        match candidates.as_slice() {
+            [] => RootLink::none(),
+            [only] => match only["id"].as_str() {
+                Some(id) => RootLink::one(id, "prior_non_get_same_step"),
+                None => RootLink::none(),
+            },
+            _ => {
+                let polling_keys = business_keys(record);
+                let matching: Vec<&&Value> = candidates
+                    .iter()
+                    .filter(|other| !business_keys(other).is_disjoint(&polling_keys))
+                    .collect();
+                match matching.as_slice() {
+                    [only] => match only["id"].as_str() {
+                        Some(id) => RootLink::one(id, "shared_business_key"),
+                        None => RootLink::ambiguous(ids),
+                    },
+                    _ => RootLink::ambiguous(ids),
+                }
             }
-            if other["session"] != record["session"] {
-                return None;
-            }
-            let method = other["request"]["method"].as_str().unwrap_or("");
-            if method.eq_ignore_ascii_case("GET") {
-                return None;
-            }
-            let other_started = other["started_ms"].as_u64()?;
-            if other_started > started || started - other_started > RELATED_WINDOW_MS {
-                return None;
-            }
-            other["id"].as_str().map(str::to_string)
-        })
+        }
     }
 
     /// Give every group of an endpoint the same endpoint-level polling shape.
@@ -345,12 +483,18 @@ impl Groups {
         let endpoint = Self::endpoint_key(&record);
         let mut polling = self.polling(&endpoint, &record);
         if polling["state"] != "no" {
-            if let Some(root) = self.related_root(&record) {
-                polling["root_request_ref"] = json!(root);
-                polling["related"] = json!("inferred");
-                polling["reasons"]
-                    .as_array_mut()
-                    .map(|reasons| reasons.push(json!("prior_non_get_same_step")));
+            let link = self.related_root(&record);
+            if link.root.is_some() || link.related == "ambiguous" {
+                polling["root_request_ref"] = json!(link.root);
+                polling["related"] = json!(link.related);
+                if let Some(reason) = link.reason {
+                    polling["reasons"]
+                        .as_array_mut()
+                        .map(|reasons| reasons.push(json!(reason)));
+                }
+                if !link.candidates.is_empty() {
+                    polling["root_candidates"] = json!(link.candidates);
+                }
             }
         }
         record["polling"] = polling.clone();
@@ -486,6 +630,91 @@ mod tests {
             "request":{"method":"GET","url":url},"response":{"status":200},
             "body":"waiting","started_ms":1_000+id*1_000,"finished_ms":1_010+id*1_000
         })
+    }
+
+    fn post_record(id: u64, url: &str, body: Value, started: u64) -> Value {
+        json!({
+            "id":format!("req-{id}"),"request_id":format!("r{id}"),
+            "page_id":"page","session":"","frame_id":"main","step_id":1,
+            "request":{"method":"POST","url":url},"response":{"status":200},
+            "body":body,"started_ms":started,"finished_ms":started+10
+        })
+    }
+
+    fn status_group(groups: &Groups) -> &Value {
+        groups
+            .records
+            .values()
+            .find(|record| {
+                record["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/status"))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn two_prior_posts_without_a_business_key_leave_the_root_ambiguous() {
+        let mut groups = Groups::new();
+        groups.add(post_record(
+            0,
+            "https://example.com/log",
+            json!("{\"action\":\"logged\"}"),
+            1_000,
+        ));
+        groups.add(post_record(
+            1,
+            "https://example.com/order",
+            json!("{}"),
+            1_100,
+        ));
+        for id in 2..5u64 {
+            groups.add(poll_record(id, "https://example.com/status", json!(1)));
+        }
+        let status = status_group(&groups);
+        assert_eq!(status["polling"]["state"], "yes");
+        assert_eq!(status["polling"]["related"], "ambiguous");
+        assert_eq!(status["polling"]["root_request_ref"], Value::Null);
+        assert_eq!(
+            status["polling"]["root_candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(status["polling"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("multiple_root_candidates")));
+    }
+
+    #[test]
+    fn a_shared_business_key_selects_the_matching_post() {
+        let mut groups = Groups::new();
+        groups.add(post_record(
+            0,
+            "https://example.com/log",
+            json!("{\"action\":\"logged\"}"),
+            1_000,
+        ));
+        groups.add(post_record(
+            1,
+            "https://example.com/order",
+            json!("{\"order_id\":\"ORD-1001\"}"),
+            1_100,
+        ));
+        for id in 2..5u64 {
+            let mut record = poll_record(id, "https://example.com/status", json!(1));
+            record["body"] = json!("{\"order_id\":\"ORD-1001\",\"status\":\"waiting\"}");
+            groups.add(record);
+        }
+        let status = status_group(&groups);
+        assert_eq!(status["polling"]["related"], "inferred");
+        assert_eq!(status["polling"]["root_request_ref"], "req-1");
+        assert!(status["polling"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("shared_business_key")));
     }
 
     #[test]
