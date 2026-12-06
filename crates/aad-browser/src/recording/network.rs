@@ -581,14 +581,30 @@ impl Groups {
     }
 }
 
+/// The identity of one endpoint for polling shape: requests are repeated only
+/// when the same page, session, frame, method and route repeat. Query values and
+/// bodies stay in each request's own evidence.
+fn sequence_key(record: &Value) -> Option<String> {
+    Some(format!(
+        "{}|{}|{}|{}|{}",
+        record["page_id"].as_str()?,
+        record["session"].as_str().unwrap_or(""),
+        record["frame_id"].as_str().unwrap_or(""),
+        record["request"]["method"].as_str()?,
+        route(record["request"]["url"].as_str().unwrap_or(""))
+    ))
+}
+
 /// Let a timer-originated request inherit the step of a verified polling root.
 ///
 /// The generic stack shortcut refuses timers because a timer callback's
 /// scheduling site does not identify which action started it. A shared business
-/// key with an already-assigned earlier request is a verifiable link, the same
-/// evidence `related_root` uses to name a polling root. Only a unique matching
-/// root is inherited; no match, several matches, or an unassigned root leaves
-/// the request unassigned so its evidence stays visible.
+/// key alone only proves the same object, not that this action started the
+/// timer: a background timer that fires once inside a click window shares a
+/// product key with an unrelated button but was never started by it. The
+/// request inherits a step only when its own endpoint is a repeated polling
+/// sequence that began after the assigned root. Otherwise the inferred roots
+/// stay auxiliary candidates and the request stays unassigned.
 ///
 /// Returns the number of requests that inherited a step.
 pub(crate) fn link_polling_roots(records: &mut [Value]) -> usize {
@@ -620,6 +636,15 @@ pub(crate) fn link_polling_roots(records: &mut [Value]) -> usize {
             })
         })
         .collect();
+    // The start time of every endpoint's repeated sequence, so a timer request
+    // can show that the polling it belongs to began after the action rather
+    // than being a background sequence that predates it.
+    let mut sequences: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for record in records.iter() {
+        if let (Some(key), Some(started)) = (sequence_key(record), record["started_ms"].as_u64()) {
+            sequences.entry(key).or_default().push(started);
+        }
+    }
     let mut linked = 0;
     for record in records.iter_mut() {
         if record["attribution"]["state"] != "unassigned" || record["attribution"]["final"] != true
@@ -656,9 +681,35 @@ pub(crate) fn link_polling_roots(records: &mut [Value]) -> usize {
                     && !root.keys.is_disjoint(&keys)
             })
             .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        // The endpoint must actually be polling: a single fire inside the click
+        // window is not a sequence, and a sequence that began before the root
+        // was already running independently of this action.
+        let polling_started_after_root = matching.iter().any(|root| {
+            sequence_key(record)
+                .and_then(|key| sequences.get(&key))
+                .filter(|times| times.len() >= POLL_MIN_SAMPLES)
+                .is_some_and(|times| {
+                    times
+                        .iter()
+                        .copied()
+                        .min()
+                        .is_some_and(|first| first >= root.started)
+                })
+        });
         let [root] = matching.as_slice() else {
+            // Several roots share the key, so the relation is ambiguous even
+            // when the endpoint is polling.
+            let ids: Vec<Value> = matching.iter().map(|root| json!(root.id)).collect();
+            mark_root_candidate(record, ids);
             continue;
         };
+        if !polling_started_after_root {
+            mark_root_candidate(record, vec![json!(root.id)]);
+            continue;
+        }
         let step = root.step;
         let root_id = root.id.clone();
         record["step_id"] = json!(step);
@@ -672,6 +723,22 @@ pub(crate) fn link_polling_roots(records: &mut [Value]) -> usize {
         linked += 1;
     }
     linked
+}
+
+/// Keep an inferred root visible as an auxiliary candidate without promoting
+/// it to an assignment. The request's own polling evidence was too weak to show
+/// that this action started it.
+fn mark_root_candidate(record: &mut Value, candidates: Vec<Value>) {
+    let attribution = &mut record["attribution"];
+    attribution["root_candidates"] = json!(candidates);
+    if let Some(reasons) = attribution["reasons"].as_array_mut() {
+        if !reasons
+            .iter()
+            .any(|reason| reason.as_str() == Some("polling_root_candidate"))
+        {
+            reasons.push(json!("polling_root_candidate"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -955,6 +1022,115 @@ mod tests {
         for record in groups.records.values() {
             assert_eq!(record["count"], 4);
             assert_eq!(record["polling"]["state"], "yes");
+        }
+    }
+
+    fn assigned_root(id: u64, method: &str, url: &str, started: u64, step: u64) -> Value {
+        json!({
+            "id":format!("req-{id}"),"request_id":format!("r{id}"),
+            "page_id":"page","session":"S","frame_id":"main",
+            "step_id":step,"stack_source":"script",
+            "request":{"method":method,"url":url},"response":{"status":200},
+            "started_ms":started,"finished_ms":started+10,
+            "attribution":{"state":"assigned","final":true,"step_id":step,
+                "confidence":"high","reasons":["stack_frame"]}
+        })
+    }
+
+    fn timer_record(id: u64, method: &str, url: &str, started: u64) -> Value {
+        json!({
+            "id":format!("req-{id}"),"request_id":format!("r{id}"),
+            "page_id":"page","session":"S","frame_id":"main",
+            "step_id":Value::Null,"stack_source":"timer",
+            "request":{"method":method,"url":url},"response":{"status":200},
+            "started_ms":started,"finished_ms":started+10,
+            "attribution":{"state":"unassigned","final":true,"step_id":Value::Null,
+                "confidence":"low","reasons":["timer_initiator"]}
+        })
+    }
+
+    #[test]
+    fn a_single_background_timer_sharing_a_sku_stays_unassigned() {
+        // A background product request fires once inside the click window; the
+        // unrelated button POST carries the same SKU. Sharing the object does
+        // not show that this action started the timer, so it must stay
+        // unassigned with the inferred root kept as an auxiliary candidate.
+        let mut records = vec![
+            assigned_root(0, "POST", "https://example.com/api/log?sku=SKU-9", 1_000, 4),
+            timer_record(
+                1,
+                "GET",
+                "https://example.com/api/background?sku=SKU-9",
+                1_500,
+            ),
+        ];
+        assert_eq!(link_polling_roots(&mut records), 0);
+        let timer = &records[1];
+        assert_eq!(timer["step_id"], Value::Null);
+        assert_eq!(timer["attribution"]["state"], "unassigned");
+        assert_eq!(timer["attribution"]["root_candidates"], json!(["req-0"]));
+        assert!(timer["attribution"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("polling_root_candidate")));
+    }
+
+    #[test]
+    fn a_single_background_timer_sharing_an_object_id_stays_unassigned() {
+        let mut records = vec![
+            assigned_root(0, "POST", "https://example.com/api/log?id=OBJ-9", 1_000, 4),
+            timer_record(
+                1,
+                "GET",
+                "https://example.com/api/background?id=OBJ-9",
+                1_500,
+            ),
+        ];
+        assert_eq!(link_polling_roots(&mut records), 0);
+        assert_eq!(records[1]["attribution"]["state"], "unassigned");
+        assert_eq!(
+            records[1]["attribution"]["root_candidates"],
+            json!(["req-0"])
+        );
+    }
+
+    #[test]
+    fn a_background_sequence_that_predates_the_action_stays_unassigned() {
+        // The endpoint already polls before the click; the sample that lands in
+        // the window belongs to the pre-existing sequence, not to the action.
+        let mut records = vec![
+            timer_record(0, "GET", "https://example.com/api/status?sku=SKU-9", 500),
+            timer_record(1, "GET", "https://example.com/api/status?sku=SKU-9", 1_000),
+            timer_record(2, "GET", "https://example.com/api/status?sku=SKU-9", 1_500),
+            assigned_root(3, "POST", "https://example.com/api/log?sku=SKU-9", 2_000, 4),
+            timer_record(4, "GET", "https://example.com/api/status?sku=SKU-9", 2_500),
+        ];
+        assert_eq!(link_polling_roots(&mut records), 0);
+        assert_eq!(records[4]["attribution"]["state"], "unassigned");
+        assert_eq!(
+            records[4]["attribution"]["root_candidates"],
+            json!(["req-3"])
+        );
+    }
+
+    #[test]
+    fn a_timer_joining_a_sequence_started_after_the_action_inherits_its_step() {
+        let mut records = vec![
+            assigned_root(0, "POST", "https://example.com/api/log?sku=SKU-9", 1_000, 4),
+            timer_record(1, "GET", "https://example.com/api/status?sku=SKU-9", 1_100),
+            timer_record(2, "GET", "https://example.com/api/status?sku=SKU-9", 1_200),
+            timer_record(3, "GET", "https://example.com/api/status?sku=SKU-9", 1_300),
+        ];
+        assert_eq!(link_polling_roots(&mut records), 3);
+        for record in &records[1..] {
+            assert_eq!(record["step_id"], 4);
+            assert_eq!(record["attribution"]["state"], "assigned");
+            assert_eq!(record["attribution"]["confidence"], "medium");
+            assert_eq!(record["attribution"]["root_request_ref"], "req-0");
+            assert_eq!(
+                record["attribution"]["reasons"],
+                json!(["polling_root", "timer_initiator"])
+            );
         }
     }
 }
