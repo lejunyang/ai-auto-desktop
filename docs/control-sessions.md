@@ -123,6 +123,61 @@ helper 支持 `text-confirmation-ack-v1` 时，最低预算取两种估算中较
 已写入的文字不会撤销；先重新观察及核对应用状态，再决定后续操作。
 持久化运行沿用写动作拒绝策略；只有调用者显式设置 `fallback_in_memory: true` 时才回退到内存回放。
 
+### X11 分步滚轮
+
+对已观察、可见且可用的滚动容器，`aad do scroll --human` 显式启用分步滚轮。
+`--speed` 默认为 1，范围 0.5–2；`--seed` 接受可选的 u32 种子。control NDJSON、
+MCP `control_act`、`run_steps` 和 `save_workflow` 使用同一动作对象：
+
+```json
+{"type":"scroll","direction":"down","notches":3,"fraction":{"fx":0.5,"fy":0.5},"input_timing":{"speed":1,"seed":42}}
+```
+
+保留四个方向、1–30 档（默认 3 档）及元素内 `fraction`。`input_timing` 对象存在即启用，
+省略时走原有滚轮入口。X11 helper 必须同时提供 `timed-scroll-v1`、窗口几何证明及合作取消能力。
+旧 helper 给出升级原因；Windows、macOS、Wayland、Chromium 与 Firefox 在派发前拒绝此显式模式。
+
+第一档不增加计划等待。规划器版本 1 用固定种子生成后续档间的 25–45 ms 延迟，再除以速度并取整。
+回包 `backend_result.input_timing` 给出实际种子、规划器版本、速度、档数、`intervals_ms` 和
+`planned_duration_ms`，以及固定为 3 的 `verification_group_notches`。种子省略时生成一次并回报。
+同版本、种子、速度和档数得到相同计划。
+分组复核每组 3 档：移动指针前，以及第 1、4、7…档前，做完整 AT-SPI 证明，
+复核容器身份、几何、输入状态、窗口及同窗遮挡与命中。尾组按剩余档数执行。
+组内其余档保留取消和截止检查，并由 helper 每档检查 X11 窗口绑定/PID、客户区落点、
+实际指针位置与按键掩码；每档仍有独立握手和原子派发守卫。
+每档从上一档确认释放后计时等待，复核耗时加入实际档间，后续档不会集中补发。窗口无需获得键盘焦点。
+
+有效时限取请求、步骤、工作流截止和动作开始后 7 秒的最早值，预留 250 ms 清理。
+取消、时间不足或每档 X11 检查失效时停止后续档，只清理本动作拥有的按钮。
+容器身份、几何、输入状态和同窗遮挡变化在下一次完整 AT-SPI 证明时拦截。
+同窗两列表在组内换位时，X11 轻量检查无法区分容器，最多可能向相邻列表误滚 2 档，
+并在下一组首档前停止。这是 N=3 分组复核已接受的风险。
+`backend_result.input.input_progress` 或失败时的 `details.input_progress` 使用 `unit: wheel_detent`：
+`delivered` 是已确认完整派发的档数，`attempted` 包含提交状态未确认的那一档，`total` 是请求档数。
+`pointer_moved` 区分移动后的零档；`released` 表示本动作释放是否确认。
+横向滚轮（X11 按钮 6/7）没有可用于证明释放状态的按钮掩码，`released` 恒为 `false`，
+即使释放事件已提交成功；上下滚轮（按钮 4/5）保留现有回执语义。
+`dispatch_ms` 记录从 helper 开始到各完整档派发确认的单调毫秒数，`check_ms` 单独记录各档复核耗时。
+这些时间描述派发；GTK 收到事件的时间与最终列表位置需独立回读。`effect: unknown` 时先观察实际效果，
+不自动补发剩余档。
+
+保存步骤只保留应用选择器、locator、比例和时序选项，回放从新观察重新定位。
+`run_steps`、`run_workflow` 在对应步骤返回时序和进度；`aad run` 使用 `step_input_timing`。
+原生工作流 `desktop.linux_atspi.pointer_gesture@1` 的 `with` 同样接受 `input_timing`，
+方向和档数仍放在 `scroll` 中。混合录制编译保留 `fraction` 与 `input_timing`，并在回放时先重新观察和查找。
+
+2026-12-05 的 N3-30-batched probe 使用原 GTK 双列表、私有 Xvfb/D-Bus，
+速度 2、种子 42 的 30 档请求完整派发 30/30 档，末档派发确认在 helper 开始后 4005 ms。
+逐档 `check_ms` 呈三档循环：组首 246–738 ms、组内其余档 1–2 ms；对照列表首行保持第 24 行。
+速度只缩放计划等待，组首完整证明及应用调度仍影响实收间隔。
+2026-12-05 的完整 N3 GTK 验收矩阵为 **75 项通过、0 失败**；probe 单独核对预算、派发和列表效果。
+此前 GTK 消费时序断言失败的样本作为历史记录保留。
+同一 provider 的锚定校验 worker 在动作期间保持独占，其他使用它的锚定输入会在派发前拒绝；
+helper 握手中的完整证明次数为 `1 + ceil(notches / 3)`（移动前一次，加每组首档一次），
+每次获取一次证明树，不含动作入口已有的观察与定位。D-Bus 属性读取量仍取决于树规模与定位器。
+完整矩阵结果、历史样本、复现命令和当前时序口径见 [GTK 滚轮验收](testing/x11-timed-scroll.md)。
+GUI 验证须持有 `/tmp/aad-study-gui.lock`，避开 `DISPLAY=:10`。
+
 Chromium/CDP 键盘：先聚焦被观察元素并确认焦点（含开放 shadow root 内的深层焦点）和文档焦点都在它上面，再发键。
 `type_text` 只在可编辑节点上提供，逐字符发送，每个字符前重新确认焦点，焦点移走即以 `CONTROL.FOCUS_LOST`
 （`details.typed` 为已发字符数）停止：`mode: unicode`（默认）每字符一次 `Input.insertText`（有 input 事件，

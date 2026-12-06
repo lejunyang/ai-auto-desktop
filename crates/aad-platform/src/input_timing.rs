@@ -1,8 +1,36 @@
-//! Deterministic movement and timing for a single physical click.
+//! Deterministic movement and timing for physical input.
 
 pub const CLICK_PLANNER_VERSION: u32 = 1;
 pub const MIN_CLICK_SPEED: f64 = 0.5;
 pub const MAX_CLICK_SPEED: f64 = 2.0;
+
+pub const SCROLL_PLANNER_VERSION: u32 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScrollPlan {
+    /// Delays after the previous detent, never a catch-up schedule.
+    pub intervals_ms: Vec<u32>,
+}
+
+impl ScrollPlan {
+    pub fn duration_ms(&self) -> u32 {
+        self.intervals_ms.iter().sum()
+    }
+}
+
+/// The first detent is immediate. Each subsequent delay draws 25..=45 ms
+/// from the same fixed LCG, then divides by speed and rounds to milliseconds.
+pub fn plan_scroll(notches: u8, seed: u32, speed: f64) -> Option<ScrollPlan> {
+    if !(1..=30).contains(&notches) || !(MIN_CLICK_SPEED..=MAX_CLICK_SPEED).contains(&speed) {
+        return None;
+    }
+    let mut rng = Rng(seed);
+    Some(ScrollPlan {
+        intervals_ms: (1..notches)
+            .map(|_| (f64::from(25 + rng.draw(21)) / speed).round() as u32)
+            .collect(),
+    })
+}
 
 type Point = (i32, i32);
 
@@ -296,6 +324,30 @@ pub fn plan_drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_seed_and_speed_preserve_detents_and_bound_intervals() {
+        let normal = plan_scroll(5, 42, 1.0).unwrap();
+        assert_eq!(normal.intervals_ms, [32, 33, 38, 44]);
+        assert_eq!(normal, plan_scroll(5, 42, 1.0).unwrap());
+        assert_ne!(normal, plan_scroll(5, 43, 1.0).unwrap());
+        assert_eq!(
+            plan_scroll(5, 42, 2.0).unwrap().intervals_ms,
+            [16, 17, 19, 22]
+        );
+        assert_eq!(plan_scroll(5, 42, 0.5).unwrap().duration_ms(), 294);
+        assert_eq!(plan_scroll(1, 0, 1.0).unwrap().duration_ms(), 0);
+        for seed in 0..256 {
+            let plan = plan_scroll(30, seed, 1.0).unwrap();
+            assert_eq!(plan.intervals_ms.len(), 29);
+            assert!(plan.intervals_ms.iter().all(|ms| (25..=45).contains(ms)));
+        }
+        for speed in [f64::NAN, f64::INFINITY, 0.49, 2.01] {
+            assert!(plan_scroll(3, 0, speed).is_none());
+        }
+        assert!(plan_scroll(0, 0, 1.0).is_none());
+        assert!(plan_scroll(31, 0, 1.0).is_none());
+    }
 
     fn geometry(distance: i32, width: i32) -> ClickGeometry {
         ClickGeometry {

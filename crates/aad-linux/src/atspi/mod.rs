@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 mod cross_resource;
 mod timed_click;
 mod timed_drag;
+mod timed_scroll;
 pub use cross_resource::{DragBetweenEndpoint, DragBetweenRequest};
 #[doc(hidden)]
 pub use timed_click::{TimedClickOptions, TimedClickRequest, TimedClickValidation};
 #[doc(hidden)]
 pub use timed_drag::{TimedDragOptions, TimedDragRequest, TimedDragValidation};
+pub use timed_scroll::TimedScrollRequest;
 
 pub const PROVIDER_NAME: &str = "desktop.linux_atspi";
 pub const PROVIDER_VERSION: &str = "0.1.0";
@@ -194,6 +196,12 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturePurpose {
+    Observation,
+    ScrollProof,
+}
+
 pub trait AtspiBackend: Send + Sync {
     #[doc(hidden)]
     fn observe_x11_windows(
@@ -288,6 +296,19 @@ pub trait AtspiBackend: Send + Sync {
             "DRIVER.ACTION_UNSUPPORTED",
             "scoped capture is unavailable",
         ))
+    }
+    /// A fresh complete tree for scroll identity, protection and hit proof.
+    /// Backends without a proof projection retain the ordinary full capture.
+    fn capture_scroll_proof(
+        &self,
+        application: &Map<String, Value>,
+        _root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        deadline: Instant,
+        _purpose: CapturePurpose,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        self.capture(application, max_depth, max_nodes, deadline)
     }
     fn focus(
         &self,
@@ -400,6 +421,14 @@ pub trait AtspiBackend: Send + Sync {
     #[doc(hidden)]
     fn timed_drag(&self, _request: TimedDragRequest<'_>) -> Result<Value, AutomationError> {
         Err(timed_drag::unsupported())
+    }
+
+    fn check_timed_scroll_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+        Err(timed_scroll::unsupported())
+    }
+
+    fn timed_scroll(&self, _request: TimedScrollRequest<'_>) -> Result<Value, AutomationError> {
+        Err(timed_scroll::unsupported())
     }
     fn pointer_click_in_window(
         &self,
@@ -1049,7 +1078,7 @@ impl AtspiProvider {
         deadline: Instant,
         pinned: Option<&WindowAnchor>,
     ) -> Result<Record, AutomationError> {
-        let mut raw = match scope.as_ref() {
+        let raw = match scope.as_ref() {
             Some(scope) => {
                 self.backend
                     .capture_scope(selector, &scope.root, max_depth, max_nodes, deadline)?
@@ -1058,6 +1087,20 @@ impl AtspiProvider {
                 .backend
                 .capture(selector, max_depth, max_nodes, deadline)?,
         };
+        self.record_capture(raw, selector, max_depth, max_nodes, scope, deadline, pinned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_capture(
+        &self,
+        mut raw: BackendSnapshot,
+        selector: &Map<String, Value>,
+        max_depth: u32,
+        max_nodes: usize,
+        scope: Option<Scope>,
+        deadline: Instant,
+        pinned: Option<&WindowAnchor>,
+    ) -> Result<Record, AutomationError> {
         if raw.nodes.len() > max_nodes {
             return Err(driver_error(
                 "DRIVER.ACTION_FAILED",
@@ -1517,18 +1560,20 @@ impl AtspiProvider {
         let modifiers = parse_modifiers(args.get("modifiers"))?;
         let hold_ms = parse_hold_ms(args.get("hold_ms"))?;
         if timing.is_some() {
-            if gesture
-                != Some(Gesture::Click {
+            match gesture {
+                Some(Gesture::Click {
                     button: 1,
                     count: 1,
-                })
-                || !modifiers.is_empty()
-            {
-                return Err(invalid(
-                    "input_timing requires a single unmodified left click",
-                ));
+                }) if modifiers.is_empty() => {
+                    self.backend.check_timed_click_support(deadline)?;
+                }
+                Some(Gesture::Wheel { .. }) => self.backend.check_timed_scroll_support(deadline)?,
+                _ => {
+                    return Err(invalid(
+                        "input_timing requires a single unmodified left click or scroll",
+                    ))
+                }
             }
-            self.backend.check_timed_click_support(deadline)?;
         }
         if drag_timing.is_some() {
             if !path.is_empty() {
@@ -1855,7 +1900,7 @@ impl AtspiProvider {
                     click(point)
                 }
                 "pointer_gesture" if let Some(timing) = timing => {
-                    self.dispatch_timed_click(timed_click::ObservedClick {
+                    let observed = timed_click::ObservedClick {
                         args,
                         fresh: &fresh,
                         id: &fresh_id,
@@ -1866,7 +1911,12 @@ impl AtspiProvider {
                         hold_ms,
                         timing,
                         deadline,
-                    })
+                    };
+                    if let Some(Gesture::Wheel { button, notches }) = gesture {
+                        self.dispatch_timed_scroll(observed, button, notches)
+                    } else {
+                        self.dispatch_timed_click(observed)
+                    }
                 }
                 "pointer_gesture"
                     if gtk_pointer && matches!(gesture, Some(Gesture::Click { .. })) =>
@@ -3789,7 +3839,7 @@ fn manifest_document() -> Value {
     actions["pointer_gesture"]["input_schema"]["properties"]["input_timing"] = json!({
         "type":"object","additionalProperties":false,"properties":{
             "seed":{"type":"integer","minimum":0,"maximum":u32::MAX},
-            "speed":{"type":"number","minimum":0.5,"maximum":2,"default":1}
+            "speed":{"type":"number","minimum":aad_platform::input_timing::MIN_CLICK_SPEED,"maximum":aad_platform::input_timing::MAX_CLICK_SPEED,"default":1}
         }
     });
     actions.insert("drag".into(), contract("分别重新验证起点与终点后执行拖拽。KDE/X11 使用 XTest helper；Wayland Qt Widgets 要求两个端点和直线路径均命中同一控件。", "non_idempotent", "modify", "high", &["desktop.observe", "desktop.input"], point_input(json!({"to": target_schema(), "to_locator": locator_schema(), "button": button, "fraction": fraction, "to_fraction": fraction}), &["to", "to_locator"]), write_output(), true, true));
@@ -3954,7 +4004,8 @@ pub(crate) use linux::gtk4_picker::Gtk4Picker;
 pub(crate) use linux::kde_picker::KdeDialog;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    check_x11_timed_click_support, check_x11_timed_drag_support, require_x11_keyboard_features,
+    check_x11_timed_click_support, check_x11_timed_drag_support, check_x11_timed_scroll_support,
+    require_x11_keyboard_features,
 };
 
 #[cfg(test)]
@@ -3990,6 +4041,11 @@ mod tests {
         secret_failure: bool,
         hit_chain: u8,
         path_supported: bool,
+        scroll_supported: bool,
+        scroll_failure: u8,
+        scroll_metadata: Option<(Option<String>, Option<String>)>,
+        scroll_metadata_changed: bool,
+        scroll_proof_purposes: Arc<Mutex<Vec<CapturePurpose>>>,
         path_changed_after: usize,
         path_window_visibility: u8,
         drag_windows: bool,
@@ -4018,7 +4074,7 @@ mod tests {
 
         fn node(&self, object_path: &str) -> BackendNode {
             let changed = self.changed && self.captures.load(Ordering::SeqCst) > 1;
-            BackendNode {
+            let mut node = BackendNode {
                 native: NativeRef {
                     bus_name: ":1.42".into(),
                     object_path: object_path.into(),
@@ -4046,8 +4102,11 @@ mod tests {
                     ("editable".into(), Some(self.secret_editable)),
                 ]),
                 bounds: Some(Bounds {
-                    x: if self.path_changed_after > 0
-                        && self.captures.load(Ordering::SeqCst) >= self.path_changed_after
+                    x: if (self.scroll_failure == 1
+                        && self.writes.load(Ordering::SeqCst) > 0
+                        && object_path == "/org/a11y/save")
+                        || (self.path_changed_after > 0
+                            && self.captures.load(Ordering::SeqCst) >= self.path_changed_after)
                     {
                         11
                     } else {
@@ -4091,7 +4150,33 @@ mod tests {
                     ("value_redacted".into(), json!(false)),
                     ("coordinate_space".into(), json!("screen")),
                 ]),
+            };
+            if object_path == "/org/a11y/save" {
+                if let Some((description, value)) = &self.scroll_metadata {
+                    node.description = description.clone();
+                    node.value = value.clone();
+                }
+                if self.scroll_metadata_changed && self.writes.load(Ordering::SeqCst) > 0 {
+                    node.description = Some("Changed description".into());
+                    node.value = Some("Changed value".into());
+                    node.actions.retain(|action| action != "invoke");
+                }
             }
+            if self.writes.load(Ordering::SeqCst) > 0 && object_path == "/org/a11y/save" {
+                match self.scroll_failure {
+                    4 => {
+                        node.states.insert("protected".into(), Some(true));
+                    }
+                    5 => {
+                        node.actions.retain(|action| action != "pointer_gesture");
+                    }
+                    6 => {
+                        node.states.insert("enabled".into(), Some(false));
+                    }
+                    _ => {}
+                }
+            }
+            node
         }
     }
 
@@ -4107,6 +4192,15 @@ mod tests {
                     X11WindowBinding {
                         client: 1,
                         proof: json!({"client_bounds": snapshot.nodes[1].bounds.unwrap().to_json()}),
+                    },
+                )]);
+            }
+            if self.scroll_supported {
+                return BTreeMap::from([(
+                    1,
+                    X11WindowBinding {
+                        client: 42,
+                        proof: json!({"client_bounds":snapshot.nodes[1].bounds.unwrap().to_json()}),
                     },
                 )]);
             }
@@ -4278,6 +4372,12 @@ mod tests {
             }
             target.parent_index = self.depth.checked_sub(1);
             nodes.push(target);
+            if self.scroll_failure == 2 && self.writes.load(Ordering::SeqCst) > 0 {
+                let mut overlay = self.node("/window/scroll-overlay");
+                overlay.parent_index = Some(1);
+                overlay.name = Some("Cover".into());
+                nodes.push(overlay);
+            }
             if self.alias {
                 nodes.push(self.node(path));
             }
@@ -4499,6 +4599,56 @@ mod tests {
             }
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"point": {"x": point.0, "y": point.1}, "gesture": format!("{gesture:?}")}))
+        }
+        fn capture_scroll_proof(
+            &self,
+            application: &Map<String, Value>,
+            root: &NativeRef,
+            max_depth: u32,
+            max_nodes: usize,
+            deadline: Instant,
+            purpose: CapturePurpose,
+        ) -> Result<BackendSnapshot, AutomationError> {
+            self.scroll_proof_purposes.lock().unwrap().push(purpose);
+            let mut snapshot =
+                self.capture_scope(application, root, max_depth, max_nodes, deadline)?;
+            if purpose == CapturePurpose::ScrollProof {
+                for node in &mut snapshot.nodes {
+                    node.description = None;
+                    node.value = None;
+                    node.actions.retain(|action| action != "invoke");
+                }
+            }
+            Ok(snapshot)
+        }
+        fn check_timed_scroll_support(&self, _deadline: Instant) -> Result<(), AutomationError> {
+            if self.scroll_supported {
+                Ok(())
+            } else {
+                Err(timed_scroll::unsupported())
+            }
+        }
+        fn timed_scroll(&self, request: TimedScrollRequest<'_>) -> Result<Value, AutomationError> {
+            (request.validate)(0)?;
+            for index in 0..request.notches {
+                (request.validate)(usize::from(index) + 1).map_err(|error| {
+                    error
+                        .with_effect(if index > 0 { "unknown" } else { "not_applied" })
+                        .with_detail(
+                            "input_progress",
+                            json!({"unit":"wheel_detent","delivered":index,
+                            "total":request.notches,"released":true}),
+                        )
+                })?;
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                if self.scroll_failure == 3 {
+                    self.cancellation.as_ref().unwrap().cancel();
+                }
+            }
+            Ok(
+                json!({"button":request.button,"point":request.point,"seed":request.timing.seed,
+                "input_progress":{"unit":"wheel_detent","delivered":request.notches,"total":request.notches,"released":true}}),
+            )
         }
         fn key_chord(
             &self,
@@ -6324,6 +6474,163 @@ mod tests {
             4,
             "nothing refused reached input"
         );
+    }
+
+    #[test]
+    fn timed_scroll_rechecks_group_starts_and_cancels_between_them() {
+        for failure in 0..=6 {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                scroll_failure: failure,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let token = CancellationToken::new();
+            let result = provider.invoke_cancellable(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":locator(),"scroll":{"direction":"left","notches":7},
+                    "fraction":{"fx":0.25,"fy":0.5},"input_timing":{"seed":42,"speed":2}}),
+                Some(Duration::from_secs(2)), &token,
+            );
+            if failure == 0 {
+                let result = result.unwrap();
+                assert_eq!(result["backend_result"]["button"], 6);
+                assert_eq!(result["backend_result"]["point"], json!([20, 30]));
+                assert_eq!(result["backend_result"]["seed"], 42);
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 7);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.effect, "unknown", "{error:?}");
+                let delivered = if failure == 3 { 1 } else { 3 };
+                assert_eq!(
+                    error.details["input_progress"]["delivered"], delivered,
+                    "{error:?}"
+                );
+                assert_eq!(error.details["input_progress"]["released"], true);
+                assert_eq!(backend.writes.load(Ordering::SeqCst), delivered);
+            }
+            // The action refreshes publicly once; phase reads stay private.
+            assert_eq!(provider.state.lock().unwrap().revision, 2);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_collects_only_before_moving_and_at_group_starts() {
+        for notches in [1usize, 2, 3, 4, 7, 30] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            provider.invoke(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":locator(),"scroll":{"direction":"down","notches":notches},
+                    "input_timing":{"seed":42,"speed":1}}),
+                Some(Duration::from_secs(2)),
+            ).unwrap();
+            assert_eq!(backend.writes.load(Ordering::SeqCst), notches);
+            // Public observe + initial action refresh + pre-motion proof + groups.
+            assert_eq!(
+                backend.captures.load(Ordering::SeqCst),
+                3 + notches.div_ceil(3)
+            );
+            assert_eq!(provider.state.lock().unwrap().revision, 2);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_metadata_locators_keep_full_reads_even_for_null() {
+        for condition in [
+            json!({"description":"Save the document"}),
+            json!({"description":null}),
+            json!({"value":"original"}),
+            json!({"value":null}),
+            json!({"actions":["invoke"]}),
+        ] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: 1,
+                scroll_supported: true,
+                scroll_metadata: Some((
+                    (condition.get("description") != Some(&Value::Null))
+                        .then(|| "Save the document".into()),
+                    (condition["value"] == "original").then(|| "original".into()),
+                )),
+                scroll_metadata_changed: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let mut selected = locator();
+            selected
+                .as_object_mut()
+                .unwrap()
+                .extend(condition.as_object().unwrap().clone());
+            let error = provider.invoke(
+                "desktop.linux_atspi.pointer_gesture@1",
+                json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                    "locator":selected,"scroll":{"direction":"down","notches":7},
+                    "input_timing":{"seed":42,"speed":1}}),
+                Some(Duration::from_secs(2)),
+            ).unwrap_err();
+            assert_eq!(
+                error.code, "DRIVER.STALE_SNAPSHOT",
+                "{condition}: {error:?}"
+            );
+            assert_eq!(error.details["input_progress"]["delivered"], 3);
+            let purposes = backend.scroll_proof_purposes.lock().unwrap();
+            assert_eq!(*purposes, vec![CapturePurpose::Observation; 3]);
+        }
+    }
+
+    #[test]
+    fn timed_scroll_scoped_proof_keeps_authorization_and_full_window_visibility() {
+        for mode in [1, 2, 3, 6, 7] {
+            let backend = Arc::new(FakeBackend {
+                depth: 2,
+                path_window_visibility: mode,
+                scroll_supported: true,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            let scoped = provider.invoke("desktop.linux_atspi.snapshot_scope@1", json!({
+                "target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n2"},
+                "locator":locator()
+            }), Some(Duration::from_secs(2))).unwrap();
+            let result = provider.invoke("desktop.linux_atspi.pointer_gesture@1", json!({
+                "target":{"snapshot_id":scoped["snapshot_id"],"revision":scoped["revision"],"node_id":"n2"},
+                "locator":locator(),"scroll":{"direction":"down","notches":3},
+                "input_timing":{"seed":42,"speed":1}
+            }), Some(Duration::from_secs(2)));
+            if matches!(mode, 1 | 6) {
+                result.unwrap();
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 3);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.code,
+                    match mode {
+                        2 => "DRIVER.POINT_NOT_PROVEN",
+                        3 => "DRIVER.SNAPSHOT_TRUNCATED",
+                        _ => "DRIVER.STALE_SNAPSHOT",
+                    },
+                    "mode {mode}: {error:?}"
+                );
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+            }
+            let current = provider.state.lock().unwrap().current.clone().unwrap();
+            assert!(current.scope.is_some());
+            assert_eq!(current.members.len(), 1);
+        }
     }
 
     #[test]

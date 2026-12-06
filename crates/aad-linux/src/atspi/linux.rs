@@ -1,7 +1,7 @@
 use super::{
     driver_error, remaining, AtspiBackend, AutomationError, BackendNode, BackendSnapshot, Bounds,
-    Gesture, Map, NativeRef, QtX11Window, Value, WindowAnchor, X11WindowBinding, MAX_FIELD_CHARS,
-    MAX_NODES,
+    CapturePurpose, Gesture, Map, NativeRef, QtX11Window, Value, WindowAnchor, X11WindowBinding,
+    MAX_FIELD_CHARS, MAX_NODES,
 };
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::action::ActionProxy;
@@ -34,10 +34,12 @@ pub(super) mod kde_picker;
 mod table;
 mod timed_click;
 mod timed_drag;
+mod timed_scroll;
 mod wayland_input;
 use focus_discovery::FocusDiscovery;
 pub use timed_click::check_x11_timed_click_support;
 pub use timed_drag::check_x11_timed_drag_support;
+pub use timed_scroll::check_x11_timed_scroll_support;
 mod window_focus;
 use window_focus::{
     append_window_args, append_window_proof_args, AnchoredKeyboard, GEOMETRY_FEATURE,
@@ -700,6 +702,7 @@ impl LinuxBackend {
         Ok(support.path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_node(
         &self,
         target: NativeRef,
@@ -707,21 +710,31 @@ impl LinuxBackend {
         application: &Map<String, Value>,
         input: Option<&InputSupport>,
         qt_windows: Option<&[QtX11Window]>,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<(BackendNode, usize), AutomationError> {
         remaining(deadline, false)?;
         let accessible = self.accessible(&target)?;
-        let native_role = zbus::block_on(accessible.get_role())
-            .map_err(|error| native_failure("Accessible.GetRole", &target, error))?;
-        let role_name = zbus::block_on(accessible.get_role_name()).unwrap_or_default();
+        // These independent identity/protection queries do not read node text.
+        // Pipeline them without caching before deciding whether names are safe.
+        let ((native_role, role_name), (reported, (states, attributes))) =
+            zbus::block_on(futures_lite::future::zip(
+                futures_lite::future::zip(accessible.get_role(), accessible.get_role_name()),
+                futures_lite::future::zip(
+                    accessible.get_interfaces(),
+                    futures_lite::future::zip(accessible.get_state(), accessible.get_attributes()),
+                ),
+            ));
+        let native_role =
+            native_role.map_err(|error| native_failure("Accessible.GetRole", &target, error))?;
+        let role_name = role_name.unwrap_or_default();
         let role = canonical_role(native_role, &role_name);
-        let reported = zbus::block_on(accessible.get_interfaces()).ok();
+        let reported = reported.ok();
         let can_query_actions = reported
             .as_ref()
             .is_none_or(|set| set.contains(Interface::Action));
         let interfaces = reported.unwrap_or_default();
-        let states = zbus::block_on(accessible.get_state()).ok();
-        let attributes = zbus::block_on(accessible.get_attributes());
+        let states = states.ok();
         let grid_object = matches!(
             native_role,
             atspi::Role::Table
@@ -736,15 +749,49 @@ impl LinuxBackend {
                     .as_ref()
                     .map_or(true, table::protected_attributes));
         let protected = redact_grid || matches!(role.as_str(), "password_text" | "password");
-        let name = (!redact_grid)
-            .then(|| zbus::block_on(accessible.name()).ok())
-            .flatten();
-        let description = (!redact_grid)
+        let (name, accessible_id, child_count) =
+            if purpose == CapturePurpose::ScrollProof && !redact_grid {
+                // Accessible properties share one uncached GetAll reply. Text is a
+                // different interface and is never requested by this projection.
+                // Protected grid names must not be included in a bulk reply.
+                let reply = zbus::block_on(self.connection.inner().call_method(
+                    Some(target.bus_name.as_str()),
+                    target.object_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "GetAll",
+                    &("org.a11y.atspi.Accessible",),
+                ))
+                .map_err(|error| native_failure("Accessible.GetAll", &target, error))?;
+                let mut properties: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
+                    reply
+                        .body()
+                        .deserialize()
+                        .map_err(|error| native_failure("Accessible.GetAll", &target, error))?;
+                (
+                    properties
+                        .remove("Name")
+                        .and_then(|value| String::try_from(value).ok()),
+                    properties
+                        .remove("AccessibleId")
+                        .and_then(|value| String::try_from(value).ok()),
+                    properties
+                        .remove("ChildCount")
+                        .and_then(|value| i32::try_from(value).ok())
+                        .unwrap_or(-1),
+                )
+            } else {
+                (
+                    (!redact_grid)
+                        .then(|| zbus::block_on(accessible.name()).ok())
+                        .flatten(),
+                    zbus::block_on(accessible.accessible_id()).ok(),
+                    zbus::block_on(accessible.child_count()).unwrap_or(-1),
+                )
+            };
+        let description = (!redact_grid && purpose == CapturePurpose::Observation)
             .then(|| zbus::block_on(accessible.description()).ok())
             .flatten();
         let attributes = attributes.unwrap_or_default();
-        let accessible_id = zbus::block_on(accessible.accessible_id()).ok();
-        let child_count = zbus::block_on(accessible.child_count()).unwrap_or(-1);
         let bounds = if interfaces.contains(Interface::Component) {
             self.component_proxy(&target)
                 .and_then(|proxy| {
@@ -761,7 +808,10 @@ impl LinuxBackend {
         } else {
             None
         };
-        let value = if protected || !interfaces.contains(Interface::Text) {
+        let value = if purpose == CapturePurpose::ScrollProof
+            || protected
+            || !interfaces.contains(Interface::Text)
+        {
             None
         } else {
             TextProxy::builder(self.connection.inner())
@@ -785,7 +835,7 @@ impl LinuxBackend {
                     zbus::block_on(proxy.get_text(0, count.clamp(0, MAX_FIELD_CHARS as i32))).ok()
                 })
         };
-        let action_metadata = if can_query_actions {
+        let action_metadata = if purpose == CapturePurpose::Observation && can_query_actions {
             self.canonical_actions(&target, deadline)
                 .unwrap_or_default()
         } else {
@@ -1189,7 +1239,15 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         let (root, info) = self.resolve_application(application, deadline)?;
-        self.capture_tree(root, info, Vec::new(), max_depth, max_nodes, deadline)
+        self.capture_tree(
+            root,
+            info,
+            Vec::new(),
+            max_depth,
+            max_nodes,
+            CapturePurpose::Observation,
+            deadline,
+        )
     }
 
     fn capture_scope(
@@ -1200,34 +1258,26 @@ impl AtspiBackend for LinuxBackend {
         max_nodes: usize,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
-        let (app, info) = self.resolve_application(application, deadline)?;
-        let mut current = root.clone();
-        let mut ancestors = Vec::new();
-        let mut visited = std::collections::BTreeSet::new();
-        while current != app {
-            remaining(deadline, false)?;
-            if current.bus_name != app.bus_name
-                || !visited.insert(current.object_path.clone())
-                || ancestors.len() >= super::MAX_DEPTH as usize
-            {
-                return Err(super::stale(
-                    "scope root is not proven to belong to its observed application",
-                ));
-            }
-            current = self.parent(&current, deadline)?.ok_or_else(|| {
-                super::stale("scope root is detached from its observed application")
-            })?;
-            ancestors.push(current.clone());
-        }
-        ancestors.reverse();
-        self.capture_tree(
-            root.clone(),
-            info,
-            ancestors,
+        self.capture_scope_with_purpose(
+            application,
+            root,
             max_depth,
             max_nodes,
+            CapturePurpose::Observation,
             deadline,
         )
+    }
+
+    fn capture_scroll_proof(
+        &self,
+        application: &Map<String, Value>,
+        root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        deadline: Instant,
+        purpose: CapturePurpose,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        self.capture_scope_with_purpose(application, root, max_depth, max_nodes, purpose, deadline)
     }
 
     fn focus(
@@ -1537,6 +1587,17 @@ impl AtspiBackend for LinuxBackend {
 
     fn timed_drag(&self, request: super::TimedDragRequest<'_>) -> Result<Value, AutomationError> {
         self.run_timed_drag(request)
+    }
+
+    fn check_timed_scroll_support(&self, deadline: Instant) -> Result<(), AutomationError> {
+        self.timed_scroll_helper(deadline).map(|_| ())
+    }
+
+    fn timed_scroll(
+        &self,
+        request: super::TimedScrollRequest<'_>,
+    ) -> Result<Value, AutomationError> {
+        self.run_timed_scroll(request)
     }
 
     fn pointer_gesture(
@@ -2079,6 +2140,47 @@ fn window_args(command: &str, process_id: u32, bounds: Bounds) -> Vec<String> {
 }
 
 impl LinuxBackend {
+    fn capture_scope_with_purpose(
+        &self,
+        application: &Map<String, Value>,
+        root: &NativeRef,
+        max_depth: u32,
+        max_nodes: usize,
+        purpose: CapturePurpose,
+        deadline: Instant,
+    ) -> Result<BackendSnapshot, AutomationError> {
+        let (app, info) = self.resolve_application(application, deadline)?;
+        let mut current = root.clone();
+        let mut ancestors = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        while current != app {
+            remaining(deadline, false)?;
+            if current.bus_name != app.bus_name
+                || !visited.insert(current.object_path.clone())
+                || ancestors.len() >= super::MAX_DEPTH as usize
+            {
+                return Err(super::stale(
+                    "scope root is not proven to belong to its observed application",
+                ));
+            }
+            current = self.parent(&current, deadline)?.ok_or_else(|| {
+                super::stale("scope root is detached from its observed application")
+            })?;
+            ancestors.push(current.clone());
+        }
+        ancestors.reverse();
+        self.capture_tree(
+            root.clone(),
+            info,
+            ancestors,
+            max_depth,
+            max_nodes,
+            purpose,
+            deadline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn capture_tree(
         &self,
         root: NativeRef,
@@ -2086,6 +2188,7 @@ impl LinuxBackend {
         ancestors: Vec<NativeRef>,
         max_depth: u32,
         max_nodes: usize,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         self.ensure_focus_discovery(&info, deadline);
@@ -2099,6 +2202,7 @@ impl LinuxBackend {
             max_nodes,
             input.as_ref(),
             qt_windows.as_deref(),
+            purpose,
             deadline,
         )?;
         snapshot.qt_x11_windows = qt_windows;
@@ -2108,6 +2212,7 @@ impl LinuxBackend {
             max_depth,
             max_nodes,
             input.as_ref(),
+            purpose,
             deadline,
         )?;
         self.normalize_coordinates(&mut snapshot, deadline)?;
@@ -2124,6 +2229,7 @@ impl LinuxBackend {
         max_nodes: usize,
         input: Option<&InputSupport>,
         qt_windows: Option<&[QtX11Window]>,
+        purpose: CapturePurpose,
         deadline: Instant,
     ) -> Result<BackendSnapshot, AutomationError> {
         let mut nodes = Vec::new();
@@ -2136,8 +2242,10 @@ impl LinuxBackend {
         for ancestor in ancestors {
             let parent = nodes.len().checked_sub(1);
             nodes.push(
-                self.read_node(ancestor, parent, &info, input, qt_windows, deadline)?
-                    .0,
+                self.read_node(
+                    ancestor, parent, &info, input, qt_windows, purpose, deadline,
+                )?
+                .0,
             );
         }
         let parent = nodes.len().checked_sub(1);
@@ -2155,8 +2263,15 @@ impl LinuxBackend {
                 );
                 break;
             }
-            let (node, child_count) =
-                self.read_node(target.clone(), parent, &info, input, qt_windows, deadline)?;
+            let (node, child_count) = self.read_node(
+                target.clone(),
+                parent,
+                &info,
+                input,
+                qt_windows,
+                purpose,
+                deadline,
+            )?;
             let current = nodes.len();
             nodes.push(node);
             match self.child_references(&target, deadline) {
@@ -2722,7 +2837,7 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
     let released = progress["released"].as_bool()?;
     if !matches!(
         unit,
-        "codepoint" | "key" | "chord" | "paste" | "button" | "pointer_event"
+        "codepoint" | "key" | "chord" | "paste" | "button" | "pointer_event" | "wheel_detent"
     ) || delivered > total
         || proven_window > u64::from(u32::MAX)
     {
@@ -2730,6 +2845,45 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
     }
     let mut result = json!({"unit": unit, "delivered": delivered, "total": total,
                 "proven_window": proven_window, "released": released});
+    if unit == "wheel_detent" {
+        let moved = progress["pointer_moved"].as_bool()?;
+        let attempted = progress["attempted"].as_u64()?;
+        let dispatched = progress["dispatch_ms"].as_array()?;
+        let checks = progress["check_ms"].as_array()?;
+        // Older helpers did not measure barriers. Preserve that unknown
+        // rather than manufacturing zero waits for their progress receipts.
+        let barriers = match progress.get("barrier_wait_ms") {
+            Some(value) => Some(value.as_array()?),
+            None => None,
+        };
+        if !(1..=30).contains(&total)
+            || attempted > total
+            || attempted < delivered
+            || attempted - delivered > 1
+            || (attempted > 0 && !moved)
+            || dispatched.len() as u64 != delivered
+            || barriers.is_some_and(|waits| waits.len() as u64 != delivered)
+            || checks.len() as u64 > total
+            || (checks.len() as u64) < attempted
+            || dispatched
+                .iter()
+                .chain(checks)
+                .chain(barriers.into_iter().flatten())
+                .any(|ms| ms.as_u64().is_none_or(|ms| ms > 7000))
+            || dispatched
+                .windows(2)
+                .any(|pair| pair[0].as_u64() > pair[1].as_u64())
+        {
+            return None;
+        }
+        result["pointer_moved"] = json!(moved);
+        result["attempted"] = json!(attempted);
+        result["dispatch_ms"] = json!(dispatched);
+        result["check_ms"] = json!(checks);
+        if let Some(barriers) = barriers {
+            result["barrier_wait_ms"] = json!(barriers);
+        }
+    }
     if unit == "pointer_event" {
         let moves = progress["moves"].as_u64()?;
         let press_check_ms = progress["press_check_ms"].as_u64()?;
@@ -3342,7 +3496,15 @@ impl LinuxBackend {
     fn describe(&self, target: &NativeRef, info: &Map<String, Value>) -> Option<Value> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let (node, _) = self
-            .read_node(target.clone(), None, info, None, None, deadline)
+            .read_node(
+                target.clone(),
+                None,
+                info,
+                None,
+                None,
+                CapturePurpose::Observation,
+                deadline,
+            )
             .ok()?;
         let protected = node.states.get("protected").copied().flatten() == Some(true);
         Some(json!({
@@ -4180,6 +4342,65 @@ mod capture_tests {
                 redacted.details,
                 Map::from_iter([("redacted".into(), json!(true))])
             );
+        }
+    }
+
+    #[test]
+    fn scroll_receipts_bound_partial_detents_and_dispatch_times() {
+        let progress = json!({"event":"input_progress","unit":"wheel_detent","total":3,
+            "delivered":1,"attempted":1,"proven_window":42,"released":true,"pointer_moved":true,
+            "dispatch_ms":[9],"check_ms":[8],"point":{"x":10,"y":20}});
+        let safe = parse_helper_progress(&progress).unwrap();
+        assert!(safe.get("point").is_none());
+        assert!(safe.get("barrier_wait_ms").is_none());
+        let mut measured = progress.clone();
+        measured["barrier_wait_ms"] = json!([120]);
+        assert_eq!(
+            parse_helper_progress(&measured).unwrap()["barrier_wait_ms"],
+            json!([120])
+        );
+        for (field, value) in [
+            ("total", json!(31)),
+            ("attempted", json!(3)),
+            ("pointer_moved", json!(false)),
+            ("dispatch_ms", json!([7001])),
+            ("check_ms", json!([])),
+            ("dispatch_ms", json!([1, 2])),
+            ("barrier_wait_ms", json!([])),
+            ("barrier_wait_ms", json!([7001])),
+        ] {
+            let mut bad = progress.clone();
+            bad[field] = value;
+            assert!(parse_helper_progress(&bad).is_none(), "{bad}");
+        }
+        for (moved, delivered, exit) in [(false, 0, 73), (true, 0, 70), (true, 1, 70)] {
+            let mut frame = progress.clone();
+            frame["pointer_moved"] = json!(moved);
+            frame["delivered"] = json!(delivered);
+            frame["attempted"] = json!(delivered);
+            frame["dispatch_ms"] = if delivered == 0 {
+                json!([])
+            } else {
+                json!([9])
+            };
+            let stdout = format!(
+                "{frame}\n{}\n",
+                json!({"ok":false,"code":"target_point_mismatch","dispatch_started":moved})
+            );
+            let error = parse_input_helper(
+                HelperOutput {
+                    status: ExitStatus::from_raw(exit << 8),
+                    stdout: stdout.into_bytes(),
+                    stderr: vec![],
+                },
+                "timed_scroll",
+                3,
+                42,
+            )
+            .unwrap_err();
+            assert_eq!(error.effect, if moved { "unknown" } else { "not_applied" });
+            assert_eq!(error.details["input_progress"]["delivered"], delivered);
+            assert_eq!(error.details["input_progress"]["pointer_moved"], moved);
         }
     }
 

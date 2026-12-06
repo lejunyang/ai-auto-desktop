@@ -423,6 +423,16 @@ struct TimedClickProgress {
     bool cleanup_motion = false;
 };
 
+struct TimedScrollProgress {
+    bool pointer_moved = false;
+    std::size_t attempted = 0;
+    bool release_confirmed = true;
+    std::vector<std::uint64_t> dispatch_ms;
+    std::vector<std::uint64_t> check_ms;
+    // One entry per delivered detent; zero when no group barrier was needed.
+    std::vector<std::uint64_t> barrier_wait_ms;
+};
+
 struct InputProgress {
     std::string_view unit;
     std::size_t total;
@@ -440,7 +450,8 @@ struct InputProgress {
         if (binding) proven_window = binding->id;
     }
 
-    void Emit(Display *display = nullptr, const TimedClickProgress *timed_click = nullptr) const {
+    void Emit(Display *display = nullptr, const TimedClickProgress *timed_click = nullptr,
+              const TimedScrollProgress *scroll = nullptr) const {
         bool released = true;
         if (attempted_keys.any()) {
             char keys[32]{};
@@ -457,6 +468,7 @@ struct InputProgress {
                                      &rx, &ry, &wx, &wy, &mask) &&
                        (mask & attempted_buttons) == 0 && released;
         }
+        if (scroll) released = released && scroll->release_confirmed;
         std::cout << "{\"event\":\"input_progress\",\"unit\":\"" << unit
                   << "\",\"delivered\":" << delivered << ",\"total\":" << total
                   << ",\"proven_window\":" << proven_window << ",\"released\":"
@@ -468,6 +480,25 @@ struct InputProgress {
                       << ",\"down_attempted\":" << (timed_click->down_attempted ? "true" : "false")
                       << ",\"up_confirmed\":" << (timed_click->up_confirmed ? "true" : "false")
                       << ",\"cleanup_motion\":" << (timed_click->cleanup_motion ? "true" : "false");
+        }
+        if (scroll) {
+            std::cout << ",\"pointer_moved\":" << (scroll->pointer_moved ? "true" : "false")
+                      << ",\"attempted\":" << scroll->attempted << ",\"dispatch_ms\":[";
+            for (std::size_t i = 0; i < scroll->dispatch_ms.size(); ++i) {
+                if (i) std::cout << ',';
+                std::cout << scroll->dispatch_ms[i];
+            }
+            std::cout << "],\"check_ms\":[";
+            for (std::size_t i = 0; i < scroll->check_ms.size(); ++i) {
+                if (i) std::cout << ',';
+                std::cout << scroll->check_ms[i];
+            }
+            std::cout << "],\"barrier_wait_ms\":[";
+            for (std::size_t i = 0; i < scroll->barrier_wait_ms.size(); ++i) {
+                if (i) std::cout << ',';
+                std::cout << scroll->barrier_wait_ms[i];
+            }
+            std::cout << ']';
         }
         std::cout << "}" << std::endl;
     }
@@ -3411,6 +3442,7 @@ int RunGlobalKey(int argc, char **argv) {
 #include "x11_drag_between.hpp"
 
 #include "x11_timed_click.hpp"
+#include "x11_timed_scroll.hpp"
 
 #include "x11_timed_drag.hpp"
 
@@ -3429,7 +3461,7 @@ int main(int argc, char **argv) {
             return kExitInvalid;
         }
         // This protocol handshake does not open a display or touch input state.
-        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1","timed-drag-v1"]})"
+        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1","timed-drag-v1","timed-scroll-v1"]})"
                   << std::endl;
         return 0;
     }
@@ -3440,16 +3472,17 @@ int main(int argc, char **argv) {
     std::string_view anchor_token;
     const bool timed_click = command == "timed-click" || command == "timed-click-origin";
     const bool timed_drag = command == "timed-drag";
+    const bool timed_scroll = command == "timed-scroll";
     if ((command != "window-info" && command != "window-action" &&
          !ExtractWindowBinding(&argc, &argv, &filtered, &binding, "--", &anchor_token)) ||
         (!anchor_token.empty() &&
-         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click && !timed_drag))) ||
+         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click && !timed_drag && !timed_scroll))) ||
         (binding.has_value() && command != "focus-info" && (binding->id == None || binding->request_proof))) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
     if (binding.has_value() && command != "focus-info" && command != "type-text" &&
-        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click && !timed_drag) {
+        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click && !timed_drag && !timed_scroll) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
@@ -3479,6 +3512,7 @@ int main(int argc, char **argv) {
     InputCancellation cancellation;
     if (timed_click) return TimedClickCommand(command, argc, argv, binding, anchor_token);
     if (timed_drag) return TimedDragCommand(argc, argv, binding, anchor_token);
+    if (timed_scroll) return TimedScrollCommand(argc, argv, binding, anchor_token);
     std::optional<std::uint64_t> expected_pid;
     std::optional<std::uint64_t> deadline_ns;
     std::optional<int> click_x;
