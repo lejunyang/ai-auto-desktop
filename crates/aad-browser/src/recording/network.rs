@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 pub fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace(['-', '_'], "");
@@ -188,12 +188,25 @@ pub fn fingerprint(record: &Value) -> String {
     format!("{:x}", Sha256::digest(semantic.to_string().as_bytes()))
 }
 
+/// A folded group keeps at most this many member references; the count keeps
+/// growing so a truncated list is still visible.
+pub const MAX_MEMBERS: usize = 128;
+const POLL_MIN_SAMPLES: usize = 3;
+const POLL_MIN_INTERVAL_MS: u64 = 100;
+const POLL_MAX_INTERVAL_MS: u64 = 30_000;
+const POLL_DEVIATION_PERCENT: u64 = 50;
+const ENDPOINT_HISTORY: usize = 8;
+const RELATED_WINDOW_MS: u64 = 30_000;
+
 #[derive(Default)]
 pub struct Groups {
     pub records: BTreeMap<String, Value>,
     last: BTreeMap<String, String>,
     sequence: u64,
     pub bytes: usize,
+    /// Recent request start times per endpoint identity, so a repeating
+    /// periodic shape is visible without folding different business states.
+    endpoint: BTreeMap<String, VecDeque<u64>>,
 }
 impl Groups {
     pub fn new() -> Self {
@@ -202,8 +215,100 @@ impl Groups {
             last: BTreeMap::new(),
             sequence: 0,
             bytes: 0,
+            endpoint: BTreeMap::new(),
         }
     }
+
+    /// The endpoint identity ignores query values and body so polling shape is
+    /// measured per resource; the original URL and body stay in the evidence.
+    fn endpoint_key(record: &Value) -> String {
+        json!([
+            record["page_id"],
+            record["session"],
+            record["frame_id"],
+            record["step_id"],
+            record["request"]["method"],
+            route(record["request"]["url"].as_str().unwrap_or(""))
+        ])
+        .to_string()
+    }
+
+    /// Classify the shape of repeated requests to one endpoint. This describes
+    /// polling form only; it never assigns the group to an action.
+    fn polling(&mut self, key: &str, record: &Value) -> Value {
+        if !self.endpoint.contains_key(key) && self.endpoint.len() >= 256 {
+            // Bound the endpoint index; the oldest key is not needed for a new
+            // classification and its records keep their own evidence.
+            if let Some(oldest) = self.endpoint.keys().next().cloned() {
+                self.endpoint.remove(&oldest);
+            }
+        }
+        if let Some(started) = record["started_ms"].as_u64() {
+            let history = self.endpoint.entry(key.to_string()).or_default();
+            history.push_back(started);
+            while history.len() > ENDPOINT_HISTORY {
+                history.pop_front();
+            }
+        }
+        let times: Vec<u64> = self
+            .endpoint
+            .get(key)
+            .map(|h| h.iter().copied().collect())
+            .unwrap_or_default();
+        let group_ref = record["id"].clone();
+        if times.len() < 2 {
+            return json!({"state":"no","reasons":["single_sample"],"group_ref":group_ref,"root_request_ref":null,"related":"none"});
+        }
+        let intervals: Vec<u64> = times
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .collect();
+        let mut sorted = intervals.clone();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        let in_range = intervals
+            .iter()
+            .all(|i| (POLL_MIN_INTERVAL_MS..=POLL_MAX_INTERVAL_MS).contains(i));
+        let regular = in_range
+            && median > 0
+            && intervals.iter().all(|i| {
+                let delta = i.abs_diff(median);
+                delta * 100 <= median * POLL_DEVIATION_PERCENT
+            });
+        if times.len() >= POLL_MIN_SAMPLES && regular {
+            json!({"state":"yes","reasons":["periodic_endpoint",format!("interval_ms:{median}")],"group_ref":group_ref,"root_request_ref":null,"related":"none"})
+        } else if times.len() >= POLL_MIN_SAMPLES {
+            json!({"state":"suspected","reasons":["irregular_interval"],"group_ref":group_ref,"root_request_ref":null,"related":"none"})
+        } else {
+            json!({"state":"suspected","reasons":["two_samples"],"group_ref":group_ref,"root_request_ref":null,"related":"none"})
+        }
+    }
+
+    /// An earlier non-GET request on the same owner step and session is the
+    /// only passive link we accept from a polling group to its trigger. It is
+    /// reported as inferred, never as an assignment.
+    fn related_root(&self, record: &Value) -> Option<String> {
+        let step = record["step_id"].as_u64()?;
+        let started = record["started_ms"].as_u64()?;
+        self.records.values().find_map(|other| {
+            if other["step_id"].as_u64() != Some(step) {
+                return None;
+            }
+            if other["session"] != record["session"] {
+                return None;
+            }
+            let method = other["request"]["method"].as_str().unwrap_or("");
+            if method.eq_ignore_ascii_case("GET") {
+                return None;
+            }
+            let other_started = other["started_ms"].as_u64()?;
+            if other_started > started || started - other_started > RELATED_WINDOW_MS {
+                return None;
+            }
+            other["id"].as_str().map(str::to_string)
+        })
+    }
+
     pub fn add(&mut self, mut record: Value) {
         let stream = json!([
             record["page_id"],
@@ -214,6 +319,18 @@ impl Groups {
             record["request"]["url"]
         ])
         .to_string();
+        let endpoint = Self::endpoint_key(&record);
+        let mut polling = self.polling(&endpoint, &record);
+        if polling["state"] != "no" {
+            if let Some(root) = self.related_root(&record) {
+                polling["root_request_ref"] = json!(root);
+                polling["related"] = json!("inferred");
+                polling["reasons"]
+                    .as_array_mut()
+                    .map(|reasons| reasons.push(json!("prior_non_get_same_step")));
+            }
+        }
+        record["polling"] = polling.clone();
         let previous_key = self.last.get(&stream).cloned();
         let repeated = previous_key
             .as_ref()
@@ -224,12 +341,30 @@ impl Groups {
                 .records
                 .get_mut(previous_key.as_ref().unwrap())
                 .unwrap();
-            previous["count"] = json!(previous["count"].as_u64().unwrap_or(1) + 1);
+            polling["group_ref"] = previous["id"].clone();
+            let count = previous["count"].as_u64().unwrap_or(1) + 1;
+            previous["count"] = json!(count);
+            previous["member_count"] = json!(count);
             previous["last_ms"] = record["finished_ms"].clone();
             previous["last_request_id"] = record["request_id"].clone();
+            previous["polling"] = polling;
+            let members = previous["members"].as_array_mut();
+            if let Some(members) = members {
+                if members.len() < MAX_MEMBERS {
+                    if let Some(id) = record["id"].as_str() {
+                        members.push(json!(id));
+                        self.bytes += id.len() + 4;
+                    }
+                } else {
+                    previous["members_truncated"] = json!(true);
+                }
+            }
         } else {
             record["count"] = json!(1);
+            record["member_count"] = json!(1);
             record["last_ms"] = record["finished_ms"].clone();
+            record["members"] = json!(record["id"].as_str().map(|id| vec![id]).unwrap_or_default());
+            record["members_truncated"] = json!(false);
             self.sequence += 1;
             let key = self.sequence.to_string();
             self.bytes += record.to_string().len();
@@ -313,5 +448,56 @@ mod tests {
             3,
             "a return to waiting is a new transition, not an earlier duplicate"
         );
+    }
+
+    fn poll_record(id: u64, url: &str, step: Value) -> Value {
+        json!({
+            "id":format!("req-{id}"),"request_id":format!("r{id}"),
+            "page_id":"page","session":"","frame_id":"main","step_id":step,
+            "request":{"method":"GET","url":url},"response":{"status":200},
+            "body":"waiting","started_ms":1_000+id*1_000,"finished_ms":1_010+id*1_000
+        })
+    }
+
+    #[test]
+    fn a_periodic_endpoint_folds_members_and_classifies_polling() {
+        let mut groups = Groups::new();
+        for id in 0..4u64 {
+            groups.add(poll_record(id, "https://example.com/status", Value::Null));
+        }
+        assert_eq!(groups.records.len(), 1, "identical periodic calls fold");
+        let record = groups.records.values().next().unwrap();
+        assert_eq!(record["count"], 4);
+        assert_eq!(record["members"].as_array().unwrap().len(), 4);
+        assert_eq!(record["polling"]["state"], "yes");
+        assert_eq!(record["polling"]["related"], "none");
+    }
+
+    #[test]
+    fn dynamic_query_keeps_evidence_but_still_detects_polling_shape() {
+        let mut groups = Groups::new();
+        for id in 0..4u64 {
+            let url = format!("https://example.com/status?t={id}");
+            groups.add(poll_record(id, &url, Value::Null));
+        }
+        assert_eq!(groups.records.len(), 4, "different URLs stay separate");
+        let latest = groups.records.values().last().unwrap();
+        assert_eq!(latest["polling"]["state"], "yes");
+    }
+
+    #[test]
+    fn different_owner_steps_never_share_an_endpoint() {
+        let mut groups = Groups::new();
+        for id in 0..4u64 {
+            groups.add(poll_record(id, "https://example.com/status", json!(1)));
+        }
+        for id in 4..8u64 {
+            groups.add(poll_record(id, "https://example.com/status", json!(2)));
+        }
+        assert_eq!(groups.records.len(), 2);
+        for record in groups.records.values() {
+            assert_eq!(record["count"], 4);
+            assert_eq!(record["polling"]["state"], "yes");
+        }
     }
 }
