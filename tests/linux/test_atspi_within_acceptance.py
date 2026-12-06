@@ -88,12 +88,19 @@ class CaptureFreshness(unittest.TestCase):
             write_png(png)
             payload = capture_payload(png)
 
+            recorded = []
+
             def wrote_nothing(label, arguments):
-                self.assertEqual(arguments[-1], "--out")
+                recorded.append(list(arguments))
                 return 0, payload
 
-            with self.assertRaises(AssertionError):
+            with self.assertRaisesRegex(
+                    AssertionError, "capture reported success but wrote no PNG"):
                 trial.cli_capture("probe", ["resource"], png, runner=wrote_nothing)
+
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0][-2], "--out")
+            self.assertEqual(recorded[0][-1], png)
 
     def test_capture_accepts_the_new_file_and_its_reply(self):
         with tempfile.TemporaryDirectory() as temp:
