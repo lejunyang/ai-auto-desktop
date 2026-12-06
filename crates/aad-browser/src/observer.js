@@ -5,6 +5,10 @@
   const documentId = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
   const ids = new WeakMap();
   let nextId = 0, sequence = 0, dropped = 0, dirty = true;
+  // Press/activation/edit intents are evidence, not actions: they never add a
+  // step, but let a request seen between press and completion bind to the
+  // action that concludes it.
+  let pointerIntent, keyIntent, editIntent;
   const queue = [], listeners = [];
   const id = el => { if (!ids.has(el)) ids.set(el, ++nextId); return String(ids.get(el)); };
   /*AAD_NAMING*/
@@ -33,11 +37,22 @@
     if(container && labelOf(container)) target.control.within={role:roleOf(container),name:labelOf(container)};
     return target;
   };
-  const emit = (kind, el, value = null, trusted = false, domEvent = kind, target = describe(el)) => {
+  const emit = (kind, el, value = null, trusted = false, domEvent = kind, target = describe(el), extra = null) => {
     const event = {kind, ...target, tag:el.isContentEditable ? 'contenteditable' : target.tag, label:target.name, type:el.type || null,
       value, truncated: value != null && value.length > 500,
       url:location.href, document_id:documentId, sequence:++sequence,
-      at_ms:Date.now(), monotonic_ms:performance.now(), trusted, dom_event:domEvent};
+      at_ms:Date.now(), monotonic_ms:performance.now(), time_origin_ms:performance.timeOrigin, trusted, dom_event:domEvent};
+    if (extra) Object.assign(event, extra);
+    // A completion event names the press/activation/edit it concludes, so the
+    // recorder can bind a request seen before the click without a second step.
+    if (!event.intent_kind && event.intent_sequence == null) {
+      const candidates = kind === 'click' ? [pointerIntent, keyIntent]
+        : kind === 'enter' ? [keyIntent]
+        : kind === 'file_activation' ? [pointerIntent, keyIntent]
+        : (kind === 'input' || kind === 'submit') ? [editIntent] : [];
+      const active = candidates.find(a => a && a.element === el);
+      if (active) event.intent_sequence = active.sequence;
+    }
     if (event.value != null) event.value = event.value.slice(0,500);
     if (binding && typeof globalThis[binding] === 'function') {
       globalThis[binding](JSON.stringify(event));
@@ -54,14 +69,36 @@
     dirty = true;
     return event.sequence;
   };
-  const listen = (name, handler) => { document.addEventListener(name, handler, true); listeners.push([name,handler]); };
+  // Keep the actual EventTarget with each handler. Most DOM events bubble to
+  // document, but `message` dispatches to Window only, so cleanup has to remove
+  // the listener from the target it was added to.
+  const listen = (target, name, handler) => { target.addEventListener(name, handler, true); listeners.push([target,name,handler]); };
   const targetOf = event => (event.composedPath?.()[0] || event.target);
+  // Resolve the element a press will act on, including a label's control, so an
+  // intent and its completion name the same node.
+  const intentTarget = event => {
+    const origin = targetOf(event);
+    const label = origin?.closest?.('label');
+    const field = (!origin?.closest?.('button,a,input,select,textarea') && label?.control) || null;
+    return field || origin?.closest?.('button,a,input,select,textarea,[role="button"],[role="tab"],[tabindex]') || origin;
+  };
+  const textEntry = el => el?.isContentEditable || el?.tagName === 'TEXTAREA' ||
+    (el?.tagName === 'INPUT' && !['button','submit','reset','checkbox','radio','file','image'].includes(String(el.type||'text').toLowerCase()));
+  const startIntent = (kind, el, domEvent) => ({
+    element: el, kind,
+    sequence: emit('intent', el, null, true, domEvent, describe(el), {intent_kind:kind, phase:'begin'})
+  });
+  const abortIntent = (intent, domEvent) => {
+    if (!intent) return;
+    emit('intent', intent.element, null, true, domEvent, describe(intent.element),
+      {intent_kind:intent.kind, phase:'aborted', intent_sequence:intent.sequence});
+  };
   const canvasObjects = /*AAD_CANVAS*/null;
   const isFile = el => el?.tagName === 'INPUT' && el.type === 'file';
   const fileTargets = new WeakMap();
   const usedFileTargets = new WeakSet();
   let activation, enter;
-  if (binding) listen(binding + '_save', event => {
+  if (binding) listen(document, binding + '_save', event => {
     const match = /^(start|selected|cancel|failed):([1-9][0-9]{0,14})$/.exec(event.detail);
     if (!match) return;
     globalThis[binding](JSON.stringify({kind:'save_picker',phase:match[1],call:match[2],
@@ -73,29 +110,34 @@
     if (!el.files?.length && !usedFileTargets.has(el)) fileTargets.set(el, describe(el));
     return {...(fileTargets.get(el) || {node_id:id(el),tag:'input',control:{},protected:true}),hidden};
   };
-  listen('click', event => {
+  listen(document, 'click', event => {
     const origin = targetOf(event);
     if (binding && origin?.tagName === 'CANVAS') {
       const evidence = canvasObjects?.click(origin, event, sequence + 1);
       emit('canvas_click', origin, null, event.isTrusted, 'click', {...describe(origin),canvas:evidence ?? null});
+      pointerIntent = null; keyIntent = null;
       return;
     }
     const el = origin?.closest?.('button,a,input,select,[role="button"],[role="tab"],[tabindex]') || origin;
     const label = origin?.closest?.('label');
     const field = isFile(origin) ? origin : (!origin?.closest?.('button,a,input,select,textarea') && label?.control);
+    // A keyboard click (detail 0) concludes a key activation, not a press.
+    const intent = event.isTrusted ? (event.detail === 0 ? keyIntent : pointerIntent) : null;
+    const intent_sequence = intent && intent.element === (field || el) ? intent.sequence : undefined;
     if (isFile(field)) {
       const target = describeFile(field);
       const trigger = activation?.event.eventPhase ? activation.sequence : null;
-      emit('file_activation', field, null, event.isTrusted, 'click', {...target,trigger_sequence:trigger});
+      emit('file_activation', field, null, event.isTrusted, 'click', {...target,trigger_sequence:trigger,...(intent_sequence != null ? {intent_sequence} : {})});
     } else if (el?.tagName) {
       const enter_sequence = event.isTrusted && event.detail === 0 && enter?.element === el ? enter.sequence : undefined;
       const download_link = el.tagName === 'A' && el.hasAttribute('download') && !!el.href &&
         event.button === 0 && !event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey;
       activation = {event, sequence:emit('click', el, null, event.isTrusted, 'click',
-        {...describe(el),enter_sequence,...(download_link ? {download_link:true} : {})})};
+        {...describe(el),enter_sequence,...(intent_sequence != null ? {intent_sequence} : {}),...(download_link ? {download_link:true} : {})})};
     }
+    pointerIntent = null; keyIntent = null;
   });
-  listen('submit', event => { if (event.target?.tagName) emit('submit', event.target, null, event.isTrusted); });
+  listen(document, 'submit', event => { if (event.target?.tagName) emit('submit', event.target, null, event.isTrusted); });
   const onInput = event => {
     const el = targetOf(event);
     if (!el?.tagName || (!['INPUT','TEXTAREA','SELECT'].includes(el.tagName) && !el.isContentEditable)) return;
@@ -110,18 +152,86 @@
     const value = protectedField(el) ? null : String(el.isContentEditable ? (el.innerText || el.textContent || '') : (el.value || ''));
     emit('input', el, value, event.isTrusted, event.type);
   };
-  listen('input', onInput); listen('change', onInput); listen('compositionend', onInput);
-  listen('cancel', event => { if (isFile(targetOf(event))) onInput(event); });
+  listen(document, 'input', onInput); listen(document, 'change', onInput); listen(document, 'compositionend', onInput);
+  listen(document, 'cancel', event => { if (isFile(targetOf(event))) onInput(event); });
   // Enter without a form submit still establishes an ordering boundary.
-  listen('keydown', event => {
+  listen(document, 'keydown', event => {
     const el = targetOf(event);
     enter = null;
+    const newlineKey = el?.tagName === 'TEXTAREA' || el?.isContentEditable;
+    const activationKey = (event.key === 'Enter' && !newlineKey) ||
+      ((event.key === ' ' || event.key === 'Spacebar') && !textEntry(el));
+    // Start the activation intent before the Enter completion so a request sent
+    // from the same keydown can bind to it. The Enter event names the intent
+    // explicitly instead of relying on a previous key's value.
+    if (event.isTrusted && !event.isComposing && !event.repeat && activationKey && el?.tagName && !isFile(el)) {
+      keyIntent = startIntent('activation', el, event.type);
+    }
     if (event.key === 'Enter' && !event.isComposing && el?.tagName && !isFile(el)) {
-      activation = {event, sequence:emit('enter', el, null, event.isTrusted)};
+      const intent_sequence = event.isTrusted && keyIntent?.element === el ? keyIntent.sequence : undefined;
+      activation = {event, sequence:emit('enter', el, null, event.isTrusted, 'enter', describe(el),
+        intent_sequence != null ? {intent_sequence} : null)};
       if (event.isTrusted) enter = {element:el,sequence:activation.sequence};
     }
   });
-  listen('keyup', event => { if (event.key === 'Enter') enter = null; });
+  listen(document, 'keyup', event => { if (event.key === 'Enter') enter = null; });
+  // Press intent starts before the action handler runs, so a request sent from
+  // pointerdown can still bind to the click that concludes it.
+  const beginPress = event => {
+    if (!event.isTrusted) return;
+    const el = intentTarget(event);
+    if (el?.tagName) pointerIntent = startIntent('pointer', el, event.type);
+  };
+  if (typeof PointerEvent === 'function') {
+    listen(document, 'pointerdown', beginPress);
+    listen(document, 'pointercancel', event => {
+      if (!event.isTrusted) return;
+      abortIntent(pointerIntent, event.type);
+      pointerIntent = null;
+    });
+  } else {
+    listen(document, 'mousedown', beginPress);
+  }
+  // Edit intent covers the first keystroke of an editing segment. Later input
+  // events reuse it, so the recorder still merges them into one step.
+  listen(document, 'beforeinput', event => {
+    if (!event.isTrusted) return;
+    const el = targetOf(event);
+    if (!el?.tagName || isFile(el)) return;
+    if (!['INPUT','TEXTAREA','SELECT'].includes(el.tagName) && !el.isContentEditable) return;
+    if (editIntent?.element !== el) editIntent = startIntent('edit', el, event.type);
+  });
+  listen(document, 'blur', event => { if (editIntent?.element === targetOf(event)) editIntent = null; });
+  // The receiving window and the sending window are different sides of a
+  // message. Report their relationship so the recorder can require a real
+  // cross-window delivery instead of treating any nearby message as support.
+  // A cross-origin source throws on property access; that itself proves the
+  // sender is a different window.
+  const windowRelation = source => {
+    if (source == null) return 'unavailable';
+    if (source === globalThis) return 'same_window';
+    try {
+      if (source.parent === globalThis) return 'child_window';
+      if (globalThis.parent === source) return 'parent_window';
+    } catch (_) { return 'cross_origin'; }
+    return 'other_window';
+  };
+  // Passive cross-frame message receipt: never read message data and never wrap
+  // postMessage. Only receive time and a verifiable source relationship are kept.
+  // `message` dispatches to Window only, so this listener lives on the window.
+  listen(globalThis, 'message', event => {
+    if (!event.isTrusted) return;
+    const el = document.body || document.documentElement;
+    if (!el) return;
+    const source_status = windowRelation(event.source);
+    // Same-origin senders may expose the recorder identity of the sending
+    // document. Cross-origin senders throw; leave it absent rather than guess.
+    let source_document_id;
+    try { source_document_id = event.source?.__aadCdp?.documentId; } catch (_) {}
+    emit('message', el, null, true, 'message',
+      {node_id:null,role:null,name:'',tag:null,control:{},protected:true,value:null},
+      {origin:event.origin, source_status, ...(source_document_id ? {source_document_id} : {})});
+  });
   const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => { dirty = true; }) : null;
   if (binding) observer?.observe(document, {subtree:true,childList:true,attributes:true,characterData:true});
   const snapshot = () => {
@@ -154,7 +264,7 @@
     canvasProof:canvasObjects?.proof,
     take:()=>queue.splice(0),
     takeReport:()=>{ const report={events:queue.splice(0),dropped}; dropped=0; return report; },
-    stop:()=>{ if (binding) document.dispatchEvent(new Event(binding + '_save_stop')); for (const [name,fn] of listeners) document.removeEventListener(name,fn,true); observer?.disconnect(); canvasObjects?.stop(); queue.length=0; delete globalThis.__aadCdp; }
+    stop:()=>{ if (binding) document.dispatchEvent(new Event(binding + '_save_stop')); for (const [target,name,fn] of listeners) target.removeEventListener(name,fn,true); observer?.disconnect(); canvasObjects?.stop(); queue.length=0; delete globalThis.__aadCdp; }
   };
   return true;
 })()

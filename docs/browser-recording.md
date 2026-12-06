@@ -188,6 +188,18 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 带 `--wait-name` 打下的已绑定检查点会按录制顺序变成一次只读等待：在两次动作之间读该元素的 `present`，期望为 `true`，预算用 `--within-ms`。等待只在两次操作之间生成一次，不会把两侧的相邻动作归并到一起。预算内元素没出现时该步骤以 `STEP.CHECK_FAILED` 失败，后续操作不执行。检查点损坏或仍生效的绑定失败会让整次转换失败并给出源行，`--save` 也不会覆盖已有录制或工作流；已被后续成功标记取代的失败声明列在 `skipped` 里。
 
+### 请求归属与“等待某个请求完成”的候选
+
+录制器按动作意图的时间窗和脚本 initiator（含异步父链）判断请求属于哪一步，结果写入 `evidence/attribution.jsonl`，请求详情写入 `evidence/network.jsonl`。只有证据支持时才标 `assigned`，本版最高为 `medium`；时间窗外的后台请求、跨 frame 但缺少可核查消息来源的请求、以及与多个动作无法区分的请求，分别标 `unassigned` / `ambiguous`，不会硬塞给最近一步。`walkthrough.md` 在每步下列出方法、完整地址、状态、生命周期和是否轮询；未归属和歧义请求单列，并保留 `req-*` 证据引用。旧录制没有这些证据，按 `legacy` 说明，原动作和显式检查点照旧。
+
+跨 frame 时以发起脚本所在的 frame 为准：录制器从 initiator 栈顶 `scriptId` 查到执行上下文，再映射到所属 frame；若该 frame 与某个动作所在 frame 一致、时间窗内只有这一个匹配动作，则标 `assigned` / `medium`，理由包含 `cross_frame`、`stack_context`、`within_window`。请求自身的 `frame_id` 仍是实际发出它的文档，不会被改写；iframe 点击经主文档发请求时，两者分别记录。栈缺失或映射不到 frame 时不跨 frame 归属，保留 `unassigned`。
+
+后台定时请求按动作前的周期样本识别：同一执行上下文里同一栈指纹在最早一次动作意图之前已出现、且至少出现两次的请求，视为动作前就在运行的背景模板，标 `unassigned` / `background_or_timer`。判定用的是动作前样本，不靠 URL 关键词，也不因请求恰好落在时间窗内就归给点击。
+
+每条请求、意图和消息在到达时保存换算后的时间区间。之后页面导航、上下文清除或会话断开会让实时时钟映射失效，但旧证据仍用它自己的区间参与判定，不会被新时钟重算成 `clock_missing`。
+
+`aad browser record steps` 会把归属为 `assigned`、置信度 `medium`、生命周期 `finished` 的 XHR/Fetch 请求，作为 `request_wait_candidates` 附在最终回放步骤上，每步最多 8 项。候选只是建议，写明匹配的方法和完整 URL、完成条件 `loadingFinished`、失败即失败、默认 5 秒超时，以及 `business_completion:false`。轮询类请求也会生成候选，但带 `polling_requires_page_checkpoint`，表示传输结束不等于业务就绪。`--save` 会把候选保留在 Recording 的步骤里，并写入 Workflow 的 `metadata.annotations.request_wait_candidates`。当前 `aad run` 不会自动等待：人/AI 按 `request_refs` 核对证据后显式改写工作流才会生效。HTTP 200 不代表业务完成，业务就绪仍用 `mark --wait-name`、`read` 和 `expect`。
+
 ### 画布上的对象移动后，仍点击同一个对象
 
 录制器只为主文档画布上的可信、无修饰键左键点击导出 `click_object`。有 `data-aad-scene` 的编辑器画布按点击时发布的对象框核对命中，保存唯一的稳定 `id`。即使两个对象同名、后来互换位置或改名，只要编辑器保持该 ID，回放仍能定位它。
@@ -336,6 +348,12 @@ node --test --test-concurrency=1 tests/browser/record-canvas-objects.test.mjs
 $env:AAD_TEST_CHROME = '/usr/bin/chromium'
 $env:OMEM_ARTIFACTS = '<dir>'
 xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' node tests/browser/record-checkpoint-trial.mjs --aad target/debug/aad
+# 动作→请求归属：冲突/过期页时钟需要默认关闭的测试钩子。先用 feature 构建，
+# 再设 AAD_TEST_CLOCK_HOOKS=1 运行；普通构建会跳过这两例，其余用例照常。
+osdk exec --tool rust -- cargo build --locked -p aad-cli --features aad-browser/lifecycle-test-hooks
+$env:AAD_TEST_CLI = '<repo>/target/debug/aad'
+$env:AAD_TEST_CLOCK_HOOKS = '1'
+xvfb-run -a --server-args='-screen 0 1280x800x24 -nolisten tcp' node --test --test-concurrency=1 tests/browser/record-attribution.test.mjs
 ```
 
 Windows 11 + Chrome 本机串行 7/7 通过（2026-11-07）。Windows 上 Node 无法向子进程发送 Ctrl+C，生命周期用例改用 `browser-record stop` 优雅停止。本机 Edge 以相同参数启动后在 CDP 就绪前即以退出码 0 退出（无相关组策略），原因未查，Edge 下的这组用例 **[待验证]**。
