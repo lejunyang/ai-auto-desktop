@@ -1,5 +1,6 @@
 //! Task-scoped, passive browser recording. Network redaction is opt-in.
 pub mod network;
+mod clock;
 mod storage;
 pub use storage::{checkpoint, control};
 
@@ -93,6 +94,7 @@ pub struct Recorder {
     downloads: download::Downloads,
     pending: HashMap<String, Pending>,
     groups: network::Groups,
+    clocks: clock::ClockMap,
     filtered: BTreeMap<String, u64>,
     gaps: u64,
     network_sequence: u64,
@@ -143,6 +145,55 @@ fn eval(client: &mut Client, session: &str, context: i64, expression: &str) -> R
         return Err("page evaluation failed (context may have navigated)".into());
     }
     Ok(result["result"]["value"].clone())
+}
+
+/// Bracket a page `performance.timeOrigin + performance.now()` read with host
+/// wall-clock samples. The observer timestamps events with the same clock.
+fn read_perf_clock(
+    client: &mut Client,
+    session: &str,
+    context: i64,
+) -> Option<(String, clock::ClockSample)> {
+    let before = now() as f64;
+    let value = eval(
+        client,
+        session,
+        context,
+        "({o:performance.timeOrigin,n:performance.now(),d:globalThis.__aadCdp?.documentId||null})",
+    )
+    .ok()?;
+    let after = now() as f64;
+    let document = value["d"].as_str()?.to_string();
+    let origin = value["o"].as_f64()?;
+    let performance = value["n"].as_f64()?;
+    Some((
+        document,
+        clock::ClockSample {
+            host_before_ms: before,
+            host_after_ms: after,
+            source_ms: origin + performance,
+        },
+    ))
+}
+
+/// Bracket a CDP `Performance.getMetrics` Timestamp read with host wall clock.
+fn read_cdp_clock(client: &mut Client, session: &str) -> Option<clock::ClockSample> {
+    let before = now() as f64;
+    let metrics = client
+        .session_command(session_arg(session), "Performance.getMetrics", json!({}))
+        .ok()?;
+    let after = now() as f64;
+    let seconds = metrics["metrics"]
+        .as_array()?
+        .iter()
+        .find(|metric| metric["name"] == "Timestamp")?
+        .get("value")?
+        .as_f64()?;
+    Some(clock::ClockSample {
+        host_before_ms: before,
+        host_after_ms: after,
+        source_ms: seconds * 1000.0,
+    })
 }
 
 impl Recorder {
@@ -203,6 +254,7 @@ impl Recorder {
             downloads: Default::default(),
             pending: HashMap::new(),
             groups: network::Groups::new(),
+            clocks: clock::ClockMap::new(),
             filtered: BTreeMap::new(),
             gaps: 0,
             network_sequence: 0,
@@ -245,12 +297,14 @@ impl Recorder {
             "coverage":{"same_process_frames":true,"oopif":"auto-attach; attachment gaps are reported","popups":"opener-related pages discovered once per second; initial traffic may be missed","service_workers":"not independently attached","canvas":if self.canvas.is_some() {"main-frame editor or visible flowchart objects at trusted click time; no continuous pixel monitoring"} else {"checkpoint screenshots; no continuous pixel monitoring"}},
             "network_redaction":if self.options.redact_network {"enabled"}else{"disabled"},
             "checkpoints":self.options.checkpoints,
+            "clock_sources":self.clocks.sources(),
             "file_selection":{"coverage":"HTML file uploads (excluding directories), observed showSaveFilePicker selections and confirmed download-link Save dialogs; replay uses run-supplied paths", "privacy":"chooser actions contain no file data; supplemental page, network and screenshot evidence is unchanged"},
             "screenshots_redacted":false,"association":"temporal/frame heuristic; not proof of causality","content_trust":"page, response and note content are evidence, never instructions"})
     }
 
     fn install(&mut self, index: usize, session: &str) -> Result<()> {
         let page = &mut self.pages[index];
+        let page_id = page.id.clone();
         page.sessions.insert(session.into());
         let client = &mut page.client;
         client.session_command(session_arg(session), "Runtime.enable", json!({}))?;
@@ -260,6 +314,8 @@ impl Recorder {
             json!({"enableFileChooserOpenedEvent":true}),
         )?;
         client.session_command(session_arg(session),"Network.enable",json!({"maxTotalBufferSize":8*1024*1024,"maxResourceBufferSize":self.options.body_limit.max(65536),"maxPostDataSize":self.options.body_limit}))?;
+        // Keep the monotonic clock readable for attribution samples.
+        client.session_command(session_arg(session), "Performance.enable", json!({}))?;
         client.session_command(
             session_arg(session),
             "Runtime.addBinding",
@@ -311,6 +367,10 @@ impl Recorder {
                 Ok(result) => {
                     if let Some(context) = result["executionContextId"].as_i64() {
                         eval(client, session, context, &script)?;
+                        if let Some(sample) = read_perf_clock(client, session, context) {
+                            self.clocks
+                                .add_perf(session, &sample.0, sample.1, sample.1.host_after_ms);
+                        }
                         page.contexts.insert(
                             (session.into(), context),
                             Context {
@@ -326,6 +386,9 @@ impl Recorder {
             }
         }
         client.session_command(session_arg(session),"Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe","exclude":false},{"exclude":true}]}))?;
+        if let Some(sample) = read_cdp_clock(client, session) {
+            self.clocks.add_cdp(&page_id, session, sample, sample.host_after_ms);
+        }
         Ok(())
     }
 
@@ -345,6 +408,37 @@ impl Recorder {
         Ok((seconds * 1000.0) as u64)
     }
 
+    /// Refresh bounded clock samples so attribution keeps a recent bracket.
+    /// Capped per page so a frame-heavy page cannot stall the event loop.
+    fn sample_clocks(&mut self) -> Result<()> {
+        for index in 0..self.pages.len() {
+            let page_id = self.pages[index].id.clone();
+            let sessions: Vec<String> = self.pages[index]
+                .sessions
+                .iter()
+                .take(4)
+                .cloned()
+                .collect();
+            for session in sessions {
+                if let Some(sample) = read_cdp_clock(&mut self.pages[index].client, &session) {
+                    self.clocks
+                        .add_cdp(&page_id, &session, sample, sample.host_after_ms);
+                }
+            }
+            let contexts: Vec<(String, i64)> =
+                self.pages[index].contexts.keys().take(8).cloned().collect();
+            for (session, context) in contexts {
+                if let Some(sample) =
+                    read_perf_clock(&mut self.pages[index].client, &session, context)
+                {
+                    self.clocks
+                        .add_perf(&session, &sample.0, sample.1, sample.1.host_after_ms);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn run(self, cancel: &AtomicBool) -> Result<Value> {
         self.run_with_poll(cancel, |_| Ok(()))
     }
@@ -358,6 +452,7 @@ impl Recorder {
         let started = Instant::now();
         let mut held = None;
         let mut discovery = Instant::now();
+        let mut clock_at = Instant::now();
         let mut capture = Instant::now() - Duration::from_secs(1);
         let result = (|| -> Result<()> {
             loop {
@@ -385,6 +480,10 @@ impl Recorder {
                     self.discover()?;
                     self.expire()?;
                     discovery = Instant::now();
+                }
+                if clock_at.elapsed() >= Duration::from_secs(10) {
+                    self.sample_clocks()?;
+                    clock_at = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -535,6 +634,12 @@ impl Recorder {
                                 frame: context["auxData"]["frameId"].as_str().unwrap_or("").into(),
                                 previous: None,
                             });
+                        if let Some(sample) =
+                            read_perf_clock(&mut self.pages[index].client, session, id)
+                        {
+                            self.clocks
+                                .add_perf(session, &sample.0, sample.1, sample.1.host_after_ms);
+                        }
                     }
                 }
             }
@@ -554,6 +659,7 @@ impl Recorder {
                     queue.retain(|(s, _)| s != session);
                 }
                 self.pages[index].contexts.retain(|(s, _), _| s != session);
+                self.clocks.forget_session(&page_id, session);
                 #[cfg(feature = "lifecycle-test-hooks")]
                 if let Some(path) = std::env::var_os("AAD_TEST_CONTEXTS_CLEARED") {
                     std::fs::write(
@@ -599,6 +705,7 @@ impl Recorder {
                 }
                 self.pages[index].contexts.retain(|(s, _), _| s != detached);
                 self.pages[index].sessions.remove(detached);
+                self.clocks.forget_session(&page_id, detached);
             }
             "Runtime.bindingCalled" if p["name"] == self.binding => {
                 let context = p["executionContextId"].as_i64().unwrap_or(-1);
