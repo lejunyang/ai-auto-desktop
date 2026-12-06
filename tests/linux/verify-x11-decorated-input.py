@@ -103,12 +103,14 @@ def control_client(control):
     return call
 
 
-def drag_fixture(icon, role="both", obstructed=False):
+def drag_fixture(icon, role="both", obstructed=False, second_dnd=None):
+    import cairo
     import gi
 
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
-    from gi.repository import Gdk, GLib, Gtk
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import Gdk, GdkX11, GLib, Gtk
 
     def make_window(title, name, size):
         window = Gtk.Window(title=title)
@@ -161,9 +163,10 @@ def drag_fixture(icon, role="both", obstructed=False):
     placements = 0
     drops = 0
     cover = None
+    second = None
 
     def begin(_item, context):
-        nonlocal cover
+        nonlocal cover, second
         if icon not in ("default", "curve-default") and not cross:
             hotspot = -35 if separate or icon == "curve" else 0
             Gtk.drag_set_icon_widget(context, Gtk.Label(label="Moving trial row"), hotspot, hotspot)
@@ -176,6 +179,45 @@ def drag_fixture(icon, role="both", obstructed=False):
             else:
                 cover.move(origin.x + 190, origin.y)
             cover.show()
+        if second_dnd:
+            # A second same-client, post-press, input-capable DND window. GTK
+            # only ignores its own drag window, so two of them must be refused
+            # rather than both skipped as feedback.
+            source_origin = item.get_window().get_origin()
+            slot_origin = slot.get_window().get_origin()
+            if second_dnd == "destination":
+                x, y = slot_origin.x - 20, slot_origin.y - 20
+            else:
+                x = (source_origin.x + slot_origin.x) // 2 - 40
+                y = (source_origin.y + slot_origin.y) // 2 - 40
+            second = Gtk.Window(type=Gtk.WindowType.POPUP)
+            second.set_decorated(False)
+            second.set_accept_focus(False)
+            second.set_focus_on_map(False)
+            second.set_skip_taskbar_hint(True)
+            second.set_default_size(80, 80)
+            second.move(x, y)
+            second.show_all()
+
+            def tag():
+                window_ = second.get_window()
+                if window_ is None:
+                    return True
+                window_.input_shape_combine_region(
+                    cairo.Region(cairo.RectangleInt(0, 0, 80, 80)), 0, 0)
+                subprocess.run(
+                    ["xprop", "-id", str(GdkX11.X11Window.get_xid(window_)),
+                     "-f", "_NET_WM_WINDOW_TYPE", "32a", "-set",
+                     "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DND"],
+                    check=True, timeout=5)
+                return False
+
+            # Tag it synchronously so the window is already an input-capable
+            # DND window before the helper checks the first held waypoint, and
+            # again once the map has settled in case GTK re-applies its own
+            # type hint during mapping.
+            tag()
+            GLib.idle_add(tag)
 
     def place():
         nonlocal placements
@@ -546,7 +588,8 @@ if __name__ == "__main__":
     if sys.argv[1] == "--fixture":
         fixture(sys.argv[2] == "decorated")
     elif sys.argv[1] == "--drag-fixture":
-        drag_fixture(sys.argv[2], sys.argv[3], sys.argv[4] == "1")
+        second = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None
+        drag_fixture(sys.argv[2], sys.argv[3], sys.argv[4] == "1", second)
     elif sys.argv[1] == "--window-fixture":
         window_fixture()
     elif sys.argv[1] == "--private":
