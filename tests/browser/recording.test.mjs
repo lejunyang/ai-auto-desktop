@@ -82,8 +82,11 @@ async function runCase(redacted) {
     const manifest=await json(join(out,'manifest.json'));assert.equal(manifest.status,'complete');assert.equal(manifest.network_redaction,redacted?'enabled':'disabled');
     const summary=await command(['browser-record','summary','--out',out]).done;
     assert.equal(summary.code,0);
+    // Gaps leave the request-attribution evidence consistent but incomplete,
+    // which the summary reports alongside needs_review.
+    const incomplete=manifest.gaps===0?{}:{evidence_integrity:{code:'RECORDING.EVIDENCE_INCONSISTENT',consistent:true,complete:false,problems:[]}};
     assert.deepEqual(JSON.parse(summary.stdout),{kind:'RecordingSummary',status:'complete',
-      steps:manifest.steps,gaps:manifest.gaps,needs_review:manifest.gaps!==0,filtered_requests:Object.values(manifest.filtered_requests).reduce((sum,count)=>sum+count,0)});
+      steps:manifest.steps,gaps:manifest.gaps,needs_review:manifest.gaps!==0,filtered_requests:Object.values(manifest.filtered_requests).reduce((sum,count)=>sum+count,0),...incomplete});
     for(const file of ['network.jsonl','network-extra.jsonl']){
       const text=await readFile(join(out,'evidence',file),'utf8');
       for(const secret of ['SYNTH_CODE','SYNTH_TICKET','SYNTH_RESPONSE','SYNTH_REFERER']){
