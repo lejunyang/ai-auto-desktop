@@ -50,6 +50,11 @@ pub struct Facts<'a> {
 /// be verified.
 pub struct MessageEvidence {
     pub sources: Vec<Option<String>>,
+    /// When the receipt was delivered, on the recorder timeline. A request that
+    /// follows a message is explained by that dispatch only when the message is
+    /// at least as recent as the most recent action; a message that predates the
+    /// user's click is nearby noise, not the trigger.
+    pub at_ms: f64,
 }
 
 /// One intent that could explain the request.
@@ -161,57 +166,66 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
     // candidate from that exact document can be the action that sent it. A
     // receipt whose sender is cross-origin has no verifiable identity, so it
     // must stay ambiguous instead of being handed to the nearest action.
+    //
+    // A receipt only explains a request when the message dispatch is the more
+    // recent cause. A message that predates the user's click (for example an
+    // iframe that only updated the UI before the user clicked a main button)
+    // must not pull the request to the sender; the click is the trigger, so let
+    // the action paths decide.
     if let Some(message) = facts.message.as_ref() {
-        let sender = match message.sources.as_slice() {
-            [Some(document)] => Some(document.as_str()),
-            _ => None,
-        };
-        let Some(sender) = sender else {
-            return build(
-                "ambiguous",
-                None,
-                "low",
-                vec!["message_source_unverified".to_string()],
-            );
-        };
-        let by_sender: Vec<&&Candidate> = matched
+        let newest_action = matched
             .iter()
-            .filter(|candidate| candidate.document_id.as_deref() == Some(sender))
-            .collect();
-        return match by_sender.as_slice() {
-            [only] => match only.step_id {
-                Some(step) if only.clock.is_mapped() => {
-                    let mut reasons = vec![
-                        "cross_frame".to_string(),
-                        "message_receipt".to_string(),
-                        "unique_intent".to_string(),
-                    ];
-                    if facts.gesture {
-                        reasons.push("user_gesture".to_string());
-                    }
-                    build("assigned", Some(step), "medium", reasons)
-                }
-                Some(_) => build("unassigned", None, "low", vec![clock_reason(&only.clock)]),
-                None => build(
-                    "unassigned",
+            .map(|candidate| candidate.lo_ms)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if message.at_ms + super::clock::PRECISION_FLOOR_MS >= newest_action {
+            let sender = match message.sources.as_slice() {
+                [Some(document)] => Some(document.as_str()),
+                _ => None,
+            };
+            let Some(sender) = sender else {
+                return build(
+                    "ambiguous",
                     None,
                     "low",
-                    vec!["intent_not_completed".to_string()],
+                    vec!["message_source_unverified".to_string()],
+                );
+            };
+            let by_sender: Vec<&&Candidate> = matched
+                .iter()
+                .filter(|candidate| candidate.document_id.as_deref() == Some(sender))
+                .collect();
+            return match by_sender.as_slice() {
+                [only] => match only.step_id {
+                    Some(step) if only.clock.is_mapped() => {
+                        let reasons = vec![
+                            "cross_frame".to_string(),
+                            "message_receipt".to_string(),
+                            "unique_intent".to_string(),
+                        ];
+                        build("assigned", Some(step), "medium", reasons)
+                    }
+                    Some(_) => build("unassigned", None, "low", vec![clock_reason(&only.clock)]),
+                    None => build(
+                        "unassigned",
+                        None,
+                        "low",
+                        vec!["intent_not_completed".to_string()],
+                    ),
+                },
+                [] => build(
+                    "ambiguous",
+                    None,
+                    "low",
+                    vec!["message_sender_not_an_action".to_string()],
                 ),
-            },
-            [] => build(
-                "ambiguous",
-                None,
-                "low",
-                vec!["message_sender_not_an_action".to_string()],
-            ),
-            _ => build(
-                "ambiguous",
-                None,
-                "low",
-                vec!["message_multiple_actions".to_string()],
-            ),
-        };
+                _ => build(
+                    "ambiguous",
+                    None,
+                    "low",
+                    vec!["message_multiple_actions".to_string()],
+                ),
+            };
+        }
     }
     // The recorder traced the top script frame to a different document than
     // the request frame. That is direct evidence of which action ran the code,
@@ -458,7 +472,7 @@ mod tests {
 
     #[test]
     fn cross_frame_needs_a_message_receipt() {
-        let f = facts("main", 1_000.0, 1_010.0);
+        let mut f = facts("main", 1_000.0, 1_010.0);
         let c = [candidate_in_document(
             "intent-1",
             "iframe",
@@ -469,9 +483,9 @@ mod tests {
         )];
         let a = decide(&f, &c);
         assert_eq!(a["state"], "ambiguous");
-        let mut f = facts("main", 1_000.0, 1_010.0);
         f.message = Some(MessageEvidence {
             sources: vec![Some("doc-a".into())],
+            at_ms: 960.0,
         });
         let a = decide(&f, &c);
         assert_eq!(a["state"], "assigned");
@@ -485,6 +499,7 @@ mod tests {
         let mut f = facts("main", 1_000.0, 1_010.0);
         f.message = Some(MessageEvidence {
             sources: vec![None],
+            at_ms: 960.0,
         });
         let c = [candidate_in_document(
             "intent-a",
@@ -510,6 +525,7 @@ mod tests {
         let mut f = facts("main", 1_000.0, 1_010.0);
         f.message = Some(MessageEvidence {
             sources: vec![Some("doc-b".into())],
+            at_ms: 960.0,
         });
         let c = [candidate_in_document(
             "intent-a",
@@ -536,6 +552,7 @@ mod tests {
         let mut f = facts("main", 1_000.0, 1_010.0);
         f.message = Some(MessageEvidence {
             sources: vec![Some("doc-b".into())],
+            at_ms: 960.0,
         });
         let c = [candidate_in_document(
             "intent-main",
@@ -548,6 +565,34 @@ mod tests {
         let a = decide(&f, &c);
         assert_eq!(a["state"], "ambiguous");
         assert_eq!(a["step_id"], Value::Null);
+    }
+
+    #[test]
+    fn a_message_older_than_the_click_does_not_steal_the_request() {
+        // An iframe B posts a message that only updates the UI, then the user
+        // clicks a main-document button whose handler fetches. The message
+        // predates the click, so it is not the trigger: the click is the more
+        // recent cause and must keep the request.
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message = Some(MessageEvidence {
+            sources: vec![Some("doc-b".into())],
+            at_ms: 800.0,
+        });
+        let c = [candidate_in_document(
+            "intent-main",
+            "main",
+            "doc-main",
+            900.0,
+            950.0,
+            Some(2),
+        )];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "assigned");
+        assert_eq!(a["step_id"], 2);
+        assert!(a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("user_gesture")));
     }
 
     #[test]
