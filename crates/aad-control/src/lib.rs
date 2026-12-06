@@ -170,9 +170,14 @@ pub trait Backend: Send + Sync {
         ))
     }
     /// Recent network requests of a resource, read-only; browsers only.
+    /// `allowed_frames` is the session's resolved grant for this page.
+    /// With `Some`, implementations must exclude requests without a verified
+    /// frame in the set before applying the limit. Ignoring this filter can
+    /// expose another frame's requests through a granted page resource.
     fn network(
         &self,
         _selector: &Value,
+        _allowed_frames: Option<&BTreeSet<String>>,
         _limit: usize,
         _bodies: bool,
         _timeout: Duration,
@@ -354,9 +359,23 @@ struct Observation {
     created: Instant,
 }
 
+/// A listed resource the server-owned allowlist resolved to. Kept apart from
+/// `State::resources` (what the backend can operate on right now) so a
+/// degraded listing, such as a page blocked by a JavaScript dialog that lists
+/// only its main frame, cannot narrow the network grant.
+#[derive(Clone, Debug)]
+struct ResourceGrant {
+    provider: String,
+    page_id: String,
+    frame_id: String,
+}
+
 #[derive(Default)]
 struct State {
     resources: BTreeMap<String, BackendResource>,
+    /// Resources the allowlist resolved to since this browser connection was
+    /// established. Refreshed by `targets`, but never narrowed by it.
+    granted_resources: BTreeMap<String, ResourceGrant>,
     observations: BTreeMap<String, Observation>,
     requests: BTreeSet<String>,
     cancelled_requests: BTreeSet<String>,
@@ -783,6 +802,9 @@ impl Session {
         state
             .resources
             .retain(|_, old| old.resource.provider != browser::PROVIDER);
+        state
+            .granted_resources
+            .retain(|_, grant| grant.provider.as_str() != browser::PROVIDER);
         Ok(())
     }
 
@@ -800,6 +822,9 @@ impl Session {
         state
             .resources
             .retain(|_, old| old.resource.provider != browser::PROVIDER);
+        state
+            .granted_resources
+            .retain(|_, grant| grant.provider.as_str() != browser::PROVIDER);
     }
 
     /// Point the browser provider at a browser this server launched on `port`:
@@ -940,12 +965,38 @@ impl Session {
         bodies: bool,
         timeout: Duration,
     ) -> Result<Value> {
+        let _gate = self.gate.lock().unwrap();
+        self.read_browser_network(resource_id, limit, bodies, timeout)
+    }
+
+    fn read_browser_network(
+        &self,
+        resource_id: &str,
+        limit: usize,
+        bodies: bool,
+        timeout: Duration,
+    ) -> Result<Value> {
         if limit == 0 || limit > 500 {
             return Err(error("CONTROL.INVALID_REQUEST", "limit must be in 1..500"));
         }
         let (backend, selector) = self.readable(resource_id)?;
-        let _gate = self.gate.lock().unwrap();
-        backend.network(&selector, limit, bodies, timeout)
+        let allowed_frames = self.policy.resources.as_ref().map(|_| {
+            // Use the allowlist resolved when targets last enumerated this
+            // page, not the currently operable resources: a dialog lists only
+            // the main frame but does not revoke the server's iframe grant.
+            let page_id = selector["page_id"].as_str().unwrap_or_default();
+            self.state
+                .lock()
+                .unwrap()
+                .granted_resources
+                .values()
+                .filter(|grant| {
+                    grant.provider.as_str() == backend.name() && grant.page_id == page_id
+                })
+                .map(|grant| grant.frame_id.clone())
+                .collect()
+        });
+        backend.network(&selector, allowed_frames.as_ref(), limit, bodies, timeout)
     }
     /// The CDP port the browser provider works with, if one is attached.
     pub fn browser_port(&self) -> Option<u16> {
@@ -1307,13 +1358,8 @@ impl Session {
         download_source: Option<&mut Option<browser::export::DownloadSource>>,
     ) -> Result<Value> {
         match operation {
-            Operation::BrowserNetwork { resource_id, limit } => {
-                if *limit == 0 || *limit > 500 {
-                    return Err(error("CONTROL.INVALID_REQUEST", "limit must be in 1..500"));
-                }
-                let (backend, selector) = self.readable(resource_id)?;
-                backend.network(&selector, *limit, false, context.remaining()?)
-            }
+            Operation::BrowserNetwork { resource_id, limit } =>
+                self.read_browser_network(resource_id, *limit, false, context.remaining()?),
             Operation::WatchQr { resource_id, locator, expired, confirmed, previous } =>
                 self.watch_qr(resource_id, locator, expired.as_deref(), confirmed.as_deref(), previous.as_deref(), context),
             Operation::Capabilities {} => Ok(self.with_grants(
@@ -1361,6 +1407,23 @@ impl Session {
                     .values()
                     .map(|item| item.resource.clone())
                     .collect::<Vec<_>>();
+                let grants: Vec<_> = if self.policy.resources.is_some() {
+                    resources
+                        .iter()
+                        .filter_map(|(id, item)| {
+                            Some((
+                                id.clone(),
+                                ResourceGrant {
+                                    provider: item.resource.provider.clone(),
+                                    page_id: item.selector["page_id"].as_str()?.to_owned(),
+                                    frame_id: item.selector["frame_id"].as_str()?.to_owned(),
+                                },
+                            ))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut state = self.state.lock().unwrap();
                 if let Some(provider) = provider {
                     state.resources.retain(|_, item| &item.resource.provider != provider);
@@ -1368,6 +1431,11 @@ impl Session {
                 } else {
                     state.resources = resources;
                 }
+                // A later listing may be degraded (a dialog lists only the
+                // main frame). Keep what the allowlist already resolved so
+                // network reads do not lose a granted frame's collected
+                // requests; document-level revocation still filters them.
+                state.granted_resources.extend(grants);
                 Ok(json!({"resources": public, "unavailable": unavailable}))
             }
             Operation::Observe {
@@ -2033,9 +2101,7 @@ impl Session {
                 json!({"scope_id":o.scope,"nodes":nodes,"omitted":o.nodes.len().saturating_sub(20),"truncated":o.raw["truncated"]})
             })
         };
-        let network = self.readable(resource).and_then(|(backend, selector)| {
-            backend.network(&selector, 20, false, Duration::from_millis(200))
-        });
+        let network = self.read_browser_network(resource, 20, false, Duration::from_millis(200));
         let network = match network {
             Ok(log) => {
                 json!({"summary":log["summary"],"since":log["since"],"dropped":log["dropped"],"omitted_by_limit":log["omitted_by_limit"]})

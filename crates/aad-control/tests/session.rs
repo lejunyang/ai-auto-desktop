@@ -1264,3 +1264,109 @@ fn eight_active_waits_are_cancelled_without_replay() {
     }
     assert_eq!(backend.acted.load(Ordering::SeqCst), 0);
 }
+
+/// A browser-shaped backend whose listing can degrade the way a page blocked
+/// by a JavaScript dialog does: only the main frame resource remains.
+struct GrantedBrowser {
+    degraded: std::sync::atomic::AtomicBool,
+    allowed: std::sync::Mutex<Option<Vec<String>>>,
+}
+impl Backend for GrantedBrowser {
+    fn name(&self) -> &str {
+        "browser"
+    }
+    fn capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn resources(&self, _: Duration) -> Result<Vec<BackendResource>> {
+        let listed = |id: &str, frame: &str, main: bool| BackendResource {
+            resource: Resource {
+                resource_id: id.into(),
+                provider: "browser".into(),
+                kind: "browser".into(),
+                name: id.into(),
+                capabilities: Vec::new(),
+                metadata: json!({"page_id":"P","frame_id":frame,"main_frame":main}),
+            },
+            selector: json!({"page_id":"P","frame_id":frame}),
+        };
+        let mut items = vec![listed("browser:page", "M", true)];
+        if !self.degraded.load(Ordering::SeqCst) {
+            items.push(listed("browser:frame", "F", false));
+        }
+        Ok(items)
+    }
+    fn observe(&self, _: &Value, _: usize, _: Duration) -> Result<Value> {
+        Ok(json!({"nodes": [], "truncated": false}))
+    }
+    fn act(&self, _: &Value, _: &Value, _: &Action, _: &Context) -> Result<Value> {
+        Ok(json!({}))
+    }
+    fn network(
+        &self,
+        _: &Value,
+        allowed_frames: Option<&std::collections::BTreeSet<String>>,
+        _: usize,
+        _: bool,
+        _: Duration,
+    ) -> Result<Value> {
+        *self.allowed.lock().unwrap() = allowed_frames.map(|set| set.iter().cloned().collect());
+        Ok(json!({"requests": [], "summary": {}}))
+    }
+}
+
+#[test]
+fn network_grants_survive_a_degraded_target_listing() {
+    let backend = Arc::new(GrantedBrowser {
+        degraded: std::sync::atomic::AtomicBool::new(false),
+        allowed: std::sync::Mutex::new(None),
+    });
+    let session = Session::new(
+        vec![backend.clone()],
+        Policy {
+            resources: Some(
+                ["browser:page".into(), "browser:frame".into()]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+    );
+    let listed = call(&session, Operation::Targets { provider: None });
+    assert_eq!(
+        listed.data.unwrap()["resources"].as_array().unwrap().len(),
+        2
+    );
+
+    // A dialog lists only the main frame; the operable set shrinks.
+    backend.degraded.store(true, Ordering::SeqCst);
+    let listed = call(&session, Operation::Targets { provider: None });
+    assert_eq!(
+        listed.data.unwrap()["resources"].as_array().unwrap().len(),
+        1
+    );
+
+    // The page's network read still scopes to every frame the allowlist resolved.
+    let response = call(
+        &session,
+        Operation::BrowserNetwork {
+            resource_id: "browser:page".into(),
+            limit: 50,
+        },
+    );
+    assert!(response.error.is_none(), "{response:?}");
+    assert_eq!(
+        *backend.allowed.lock().unwrap(),
+        Some(vec!["F".to_string(), "M".to_string()])
+    );
+
+    // The iframe resource itself is not operable while the dialog blocks.
+    let unknown = call(
+        &session,
+        Operation::BrowserNetwork {
+            resource_id: "browser:frame".into(),
+            limit: 50,
+        },
+    );
+    assert_eq!(unknown.error.unwrap()["code"], "CONTROL.TARGET_UNKNOWN");
+}

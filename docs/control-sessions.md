@@ -338,7 +338,13 @@ JavaScript 对话框（alert/confirm/prompt/beforeunload）：会话连接每个
 下载：浏览器级连接建立时（第一次 `targets` 或标签页动作）用 `Browser.setDownloadBehavior`（`allow`，`eventsEnabled`）
 把下载放进本会话专用的临时目录 `aad-downloads-<uuid>`，并只缓冲 `Browser.downloadWillBegin/downloadProgress` 事件。
 MCP `browser_storage`（只读）列出某个页面或 frame 资源的 cookie（name、domain、path、expires、session、http_only、secure、same_site、size）和其 origin 的 localStorage 键及值长度；cookie 值只在服务端以 `--allow-cookie-values` 启动时给出（`control_capabilities` 的 `cookie_values`），storage 值从不给出。
-MCP `browser_network`（只读）列出页面自本会话连接以来最近的请求（每页最多 500 条，`dropped` 计遗忘数）：method、url（去掉凭据、fragment 和敏感查询值）、类型、状态（pending/finished/failed/redirected）、HTTP 状态、MIME、耗时与大小；`include_bodies` 时完成的文本响应带最多 4096 字符正文，JSON 敏感字段打码。只看页面 session 的 Network，OOPIF 内部发出的请求不在其中（限制）。
+MCP `browser_network`（只读）使用 `control_targets` 返回的 `resource_id`。页面主资源汇总该页可读取的 frame，返回 `scope: "page"`。iframe 资源只返回该 frame，顶层带 `scope: "frame"` 和所选 `frame_id`。请求条目带自己的来源 `frame_id`，以及 `frame_state`（`live`、`detached`、`unknown`）。来源缺失时 `frame_id` 为 `null`，只进入页面汇总。已验证可读的 frame 分离后，其请求可留在页面缓存中。
+
+查询先按范围和授权过滤，再取最近 `limit` 条，按发生顺序返回。MCP 默认 50，范围 1–500。`summary.counts_over` 表示摘要统计返回的条目，`omitted_by_limit` 统计所选范围内超出条数限制的条目。`held`、`seen`、`evicted_requests`（也称 `dropped`）和 `dropped_events` 按页统计，缓存每页最多 500 条。文档授权或会话资源白名单过滤掉的缓存条目计入 `withheld_by_grant`。配置资源白名单后，使用 CDP 提供的来源 frame 或同一 CDP 会话中明确关联的请求核实归属。无法核实归属的条目也计入 `withheld_by_grant`。
+
+请求按采集时的文档及其嵌入关系核验，查询时再检查该 frame 的当前授权。frame 导航提交后，受影响子树的旧授权失效。对话框阻塞时使用页面范围和仍然有效的已核验授权，`frame_access_checked` 为 `false`。此时请求 iframe 范围会带 `frame_scope_unavailable`。
+
+请求 URL 移除凭据、fragment 和敏感查询值。`include_bodies` 默认关闭，开启后完成的文本响应可带最多 4096 字符正文，JSON 敏感字段打码。原请求会话结束后，仍在页面中的 frame 返回 `body_unavailable: "request session ended"`，已分离的 frame 返回 `"frame detached"`。浏览器从页面会话启用 Network 时开始采集，同进程 frame 使用所在会话。独立进程 iframe 在附着并验证文档授权后单独开启 Network，开启前的请求无法补采。回包的 `collection` 说明这些采集起点。
 
 MCP `browser_downloads`（只读，`--allow-input` 不需要）列出 `directory`、`tracking`（是否正在把下载放进该目录，否则原因在 `reason`）
 和每个下载的 `guid`、`url`、`suggested_filename`、`state`（in_progress/completed/canceled）、`received_bytes`、`total_bytes`、
@@ -857,7 +863,8 @@ PipeWire/libei 消费、窗口身份与命中证明仍待实现。结果缓存�
 {"request_id":"network-1","session_id":"响应中的会话ID","timeout_ms":3000,"operation":{"method":"browser_network","resource_id":"targets返回的资源ID","limit":50}}
 ```
 
-`browser_network` 也可通过既有 `control serve/connect` 读取。limit 必须在 1–500，
-返回脱敏请求、摘要、覆盖区间与分层丢失计数；此协议入口不读取响应正文。
-采集从该会话附加页面开始，无法追回启动 CLI 之前的事件。保持进程运行并重复读取以延续采集。
+`browser_network` 也可通过既有 `control serve/connect` 读取。显式传 `limit`，范围 1–500。
+主资源返回页面汇总，iframe 资源返回该 frame。回包带 `scope` 和请求来源 `frame_id`。
+`omitted_by_limit` 按范围统计，缓存和事件丢失计数按页统计。此协议入口仅返回请求元数据和摘要。
+保持进程运行以延续采集。独立进程 iframe 从验证授权并开启其 Network 域后开始采集。
 结束时发送 `close`；附加的用户浏览器不会被关闭。

@@ -344,7 +344,7 @@ aad mcp --allow-input --provider browser.firefox_bidi --browser-bidi-port 9223
 `browser_open` 带 `record` 时在打开网址之前就开始记录。这些是过程数据，据此写技能、筛接口由 Agent 自己做。
 `browser_downloads`（只读）列出浏览器下载到本会话专用目录的文件：网址、建议文件名、状态、字节数和保存路径。
 `browser_storage`（只读）列出一个页面/frame 资源的 cookie 名称与属性及 localStorage 键（cookie 值需服务端 `--allow-cookie-values`）；
-`browser_network`（只读）列出页面最近的请求（状态、MIME、耗时，可选带打码后的正文）。控制动作另有 `emulate`（desktop/tablet/mobile/reset 与配色）和 `clear_site_data`，
+`browser_network`（只读）按页面资源汇总可读取的 frame，按 iframe 资源查询该 frame。请求带来源 `frame_id`、状态、MIME 和耗时，MCP 可选读取打码后的文本正文。控制动作另有 `emulate`（desktop/tablet/mobile/reset 与配色）和 `clear_site_data`，
 `control_observe` 的 `view.mode` 另有 `text`（页面或区域的可见文字与表格）。
 
 一个例子：打开浏览器到登录页 → `control_capture` 二维码发给人扫 → 隔几秒比对 digest，变了就重发 →
