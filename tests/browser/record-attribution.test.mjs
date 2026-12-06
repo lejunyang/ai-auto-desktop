@@ -777,6 +777,97 @@ test('an iframe message just before the main intent does not take the main click
   }
 });
 
+test('a self-message to the main window does not take a nearby iframe message', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Iframe B is clicked and posts a message that only updates the UI. The user
+  // then clicks the main save button, whose handler posts a message to its own
+  // window; the fetch runs in that self-message handler. The request's own
+  // postMessage parent stack is the main document, so the earlier iframe
+  // receipt must not be treated as the trigger.
+  const b=`<!doctype html><meta charset="UTF-8"><button id="notify" type="button"
+    style="position:absolute;left:20px;top:20px;width:140px;height:44px">通知</button>
+<script>document.getElementById('notify').addEventListener('click',()=>{parent.postMessage({note:true},'*');});</script>`;
+  const main=`<!doctype html><meta charset="UTF-8"><title>自身消息归属</title>
+<button id="save" type="button">保存</button><p id="status">idle</p>
+<iframe id="b" src="/b" width="300" height="160"></iframe>
+<script>
+  window.addEventListener('message',event=>{
+    if(event.data&&event.data.task==='save'){
+      fetch('/api/from-self',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
+    }else{
+      document.getElementById('status').textContent='notified';
+    }
+  });
+  document.getElementById('save').addEventListener('click',()=>{window.postMessage({task:'save'},'*');});
+</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-self'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/b'?b:main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'self-message');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const points=await f.cdp.eval(`(()=>{const b=document.getElementById('save').getBoundingClientRect();const frame=document.getElementById('b');const fr=frame.getBoundingClientRect();const n=frame.contentDocument.getElementById('notify').getBoundingClientRect();return {save:{x:b.left+b.width/2,y:b.top+b.height/2},notify:{x:fr.left+n.left+n.width/2,y:fr.top+n.top+n.height/2}};})()`);
+    const press=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...p});
+    const release=p=>f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...p});
+    await press(points.notify);
+    await release(points.notify);
+    await until('message handled',()=>f.cdp.eval("document.getElementById('status').textContent==='notified'"));
+    // A clear gap keeps the iframe receipt nearby but older than the click.
+    await delay(250);
+    await press(points.save);
+    await release(points.save);
+    await until('main request',()=>requests.some(r=>r.url==='/api/from-self'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    const notifyStep=actions.find(s=>s.action?.label==='通知'||s.action?.name==='通知');
+    const saveStep=actions.find(s=>s.action?.label==='保存'||s.action?.name==='保存');
+    assert.ok(notifyStep&&saveStep,JSON.stringify(actions.map(s=>s.action)));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const group=network.find(r=>r.request?.url?.endsWith('/api/from-self'));
+    assert.ok(group,'the main-document request must be recorded');
+    const decision=await finalDecision(out,group.id);
+    assert.equal(decision.state,'assigned',JSON.stringify(decision));
+    assert.equal(decision.step_id,saveStep.id,JSON.stringify(decision));
+    assert.notEqual(decision.step_id,notifyStep.id);
+    assert.ok(!decision.reasons?.includes('message_receipt'),JSON.stringify(decision));
+    // The request's own initiator names a postMessage dispatch, but the sending
+    // frame is the main document itself, so the nearby iframe receipt is not
+    // the trigger.
+    const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
+    const initiator=stacks.find(s=>s.ref===group.stack_ref);
+    assert.ok(initiator,'the request must point at its own initiator');
+    assert.equal(initiator.message,true,'the self-post is still a message dispatch');
+    assert.equal(initiator.message_frame,group.frame_id,'the sending frame is the main document');
+    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
+    assert.ok(messages.some(m=>m.source_status==='child_window'&&m.source_document_id),JSON.stringify(messages));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('the first fire of a background timer is not attributed to a click', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});

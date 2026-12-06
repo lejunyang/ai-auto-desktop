@@ -42,6 +42,12 @@ pub struct Facts<'a> {
     /// be explained by a message receipt; a click handler that happens to run
     /// near a message is not message-triggered.
     pub message_dispatch: bool,
+    /// The frame that executed the top call frame of the request's own
+    /// `postMessage` parent stack, i.e. the window that actually posted the
+    /// message. `None` means the sending frame could not be verified, so a
+    /// nearby receipt cannot be tied to this dispatch. When this equals the
+    /// request frame the message was a self-post, not cross-window evidence.
+    pub message_sender_frame: Option<String>,
     /// Cross-frame message receipts that arrived just before this request.
     pub message: Option<MessageEvidence>,
     /// The request's own source time, mapping status and evidence version.
@@ -186,7 +192,14 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
     // message is not message-triggered and must let the action paths decide.
     // Residual user activation after a click does not turn a message-dispatched
     // request into a click request, so gesture alone is not a conflict.
-    if facts.message_dispatch {
+    //
+    // `postMessage` also describes a window posting to itself, so the parent
+    // name alone does not prove a cross-window sender. The frame that ran the
+    // postMessage call is the sending window: when it is the request's own
+    // frame this was a self-message and any nearby cross-window receipt is
+    // unrelated; when it cannot be resolved the receipt cannot be tied to this
+    // dispatch either.
+    if facts.message_dispatch && facts.message_sender_frame.as_deref() != Some(facts.frame_id) {
         if let Some(message) = facts.message.as_ref() {
             let with_message = |mut value: Value| {
                 value["message_ref"] = json!(message.reference);
@@ -205,9 +218,22 @@ pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
                     vec!["message_source_unverified".to_string()],
                 ));
             };
+            // The request's own postMessage parent stack must name the sending
+            // frame; without it the nearby receipt is not this dispatch.
+            let Some(sender_frame) = facts.message_sender_frame.as_deref() else {
+                return with_message(build(
+                    "ambiguous",
+                    None,
+                    "low",
+                    vec!["message_sender_unverified".to_string()],
+                ));
+            };
             let by_sender: Vec<&&Candidate> = matched
                 .iter()
-                .filter(|candidate| candidate.document_id.as_deref() == Some(sender))
+                .filter(|candidate| {
+                    candidate.frame_id == sender_frame
+                        && candidate.document_id.as_deref() == Some(sender)
+                })
                 .collect();
             return with_message(match by_sender.as_slice() {
                 [only] => match only.step_id {
@@ -401,6 +427,7 @@ mod tests {
             background: false,
             timer: false,
             message_dispatch: false,
+            message_sender_frame: None,
             message: None,
             clock: mapped_clock(lo, hi),
             evidence: vec!["stack-1".into()],
@@ -502,6 +529,7 @@ mod tests {
         // The request's own initiator is a message dispatch, so the receipt can
         // explain it.
         f.message_dispatch = true;
+        f.message_sender_frame = Some("iframe".into());
         f.gesture = false;
         f.message = Some(MessageEvidence {
             reference: "message-1".into(),
@@ -549,6 +577,7 @@ mod tests {
         // came from B. A shared time window must not hand the request to A.
         let mut f = facts("main", 1_000.0, 1_010.0);
         f.message_dispatch = true;
+        f.message_sender_frame = Some("iframe-b".into());
         f.gesture = false;
         f.message = Some(MessageEvidence {
             reference: "message-1".into(),
@@ -579,6 +608,7 @@ mod tests {
         // time-only same-frame shortcut must not win over the sender evidence.
         let mut f = facts("main", 1_000.0, 1_010.0);
         f.message_dispatch = true;
+        f.message_sender_frame = Some("iframe-b".into());
         f.gesture = false;
         f.message = Some(MessageEvidence {
             reference: "message-1".into(),
@@ -665,6 +695,7 @@ mod tests {
         // receipt it used.
         let mut f = facts("main", 1_006.0, 1_007.0);
         f.message_dispatch = true;
+        f.message_sender_frame = Some("iframe-b".into());
         f.gesture = false;
         f.message = Some(MessageEvidence {
             reference: "message-7".into(),
@@ -683,6 +714,61 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("message_receipt")));
+    }
+
+    #[test]
+    fn a_self_message_does_not_hand_the_request_to_a_nearby_iframe_action() {
+        // The main button posts a message to its own window and the fetch runs
+        // in that self-message handler. The request's own postMessage parent
+        // stack top frame is the main document, so the nearby receipt from
+        // iframe B cannot explain it; the main click keeps the request.
+        let mut f = facts("main", 1_006.0, 1_007.0);
+        f.stack_frame = Some("main".into());
+        f.message_dispatch = true;
+        f.message_sender_frame = Some("main".into());
+        f.message = Some(MessageEvidence {
+            reference: "message-b-ui-only".into(),
+            sources: vec![Some("doc-b".into())],
+            at_ms: 1_002.0,
+        });
+        let c = [
+            candidate_in_document("intent-b", "iframe-b", "doc-b", 900.0, 905.0, Some(2)),
+            candidate_in_document("intent-main", "main", "doc-main", 1_000.0, 1_005.0, Some(3)),
+        ];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "assigned");
+        assert_eq!(a["step_id"], 3);
+        assert!(!a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("message_receipt")));
+        assert_eq!(a["candidates_total"], 2, "both actions stay visible");
+    }
+
+    #[test]
+    fn a_message_dispatch_without_a_verified_sender_frame_is_ambiguous() {
+        // The request's own initiator names a postMessage parent, but the
+        // sending frame could not be resolved (e.g. an OOPIF sender). A nearby
+        // receipt from B must not be promoted to an assignment.
+        let mut f = facts("main", 1_006.0, 1_007.0);
+        f.message_dispatch = true;
+        f.message_sender_frame = None;
+        f.message = Some(MessageEvidence {
+            reference: "message-b".into(),
+            sources: vec![Some("doc-b".into())],
+            at_ms: 1_002.0,
+        });
+        let c = [
+            candidate_in_document("intent-b", "iframe-b", "doc-b", 900.0, 905.0, Some(2)),
+            candidate_in_document("intent-main", "main", "doc-main", 1_000.0, 1_005.0, Some(3)),
+        ];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        assert_eq!(a["step_id"], Value::Null);
+        assert!(a["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("message_sender_unverified")));
     }
 
     #[test]

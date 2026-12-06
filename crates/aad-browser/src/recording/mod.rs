@@ -255,7 +255,7 @@ fn revision_unavailable(reference: &str) -> Value {
 /// The per-request fields a start row persists so a request whose full decision
 /// input was evicted can still be projected from its own evidence rather than
 /// the display group head's.
-const START_EVIDENCE_KEYS: [&str; 19] = [
+const START_EVIDENCE_KEYS: [&str; 20] = [
     "started_ms",
     "source_timestamp",
     "clock_status",
@@ -273,6 +273,7 @@ const START_EVIDENCE_KEYS: [&str; 19] = [
     "stack_frame",
     "stack_source",
     "stack_message",
+    "stack_message_frame",
     "stack_fingerprint",
     "has_user_gesture",
 ];
@@ -425,6 +426,10 @@ struct ParentChain {
     parented: bool,
     timer: bool,
     message: bool,
+    /// The script that ran the top call frame of the `postMessage` parent
+    /// stack, i.e. the window that posted the message. `None` when no message
+    /// parent was seen or it carried no usable frame.
+    message_script: Option<String>,
 }
 
 /// Walk an initiator stack into bounded evidence. Inline parents expand
@@ -445,6 +450,7 @@ where
         parented: false,
         timer: false,
         message: false,
+        message_script: None,
     };
     let Some(mut current) = initiator
         .get("stack")
@@ -491,7 +497,20 @@ where
                 chain.timer = true;
             }
             if is_message_description(&parent["description"]) {
+                // The innermost `postMessage` parent is the message that
+                // dispatched this handler; its top frame names the window that
+                // sent it. Outer message parents describe earlier hops (e.g. a
+                // main window that asked an iframe to post back), so keep the
+                // first one and never let an outer hop overwrite the sender.
+                let first_message = !chain.message;
                 chain.message = true;
+                if first_message {
+                    chain.message_script = parent["callFrames"]
+                        .as_array()
+                        .and_then(|frames| frames.first())
+                        .and_then(|frame| frame["scriptId"].as_str())
+                        .map(str::to_string);
+                }
             }
             current = parent.clone();
             continue;
@@ -531,7 +550,15 @@ where
                     chain.timer = true;
                 }
                 if is_message_description(&trace["description"]) {
+                    let first_message = !chain.message;
                     chain.message = true;
+                    if first_message {
+                        chain.message_script = trace["callFrames"]
+                            .as_array()
+                            .and_then(|frames| frames.first())
+                            .and_then(|frame| frame["scriptId"].as_str())
+                            .map(str::to_string);
+                    }
                 }
                 current = trace.clone();
             }
@@ -629,7 +656,7 @@ const REQUEST_INPUT_LIMIT: usize = 8192;
 /// The record fields a later attribution revision reads. Keeping only these
 /// avoids retaining response bodies twice while still letting each request be
 /// re-decided from its own time, stack and intent links.
-const REQUEST_INPUT_KEYS: [&str; 22] = [
+const REQUEST_INPUT_KEYS: [&str; 23] = [
     "page_id",
     "session",
     "frame_id",
@@ -652,6 +679,7 @@ const REQUEST_INPUT_KEYS: [&str; 22] = [
     "stack_frame",
     "stack_source",
     "stack_message",
+    "stack_message_frame",
 ];
 
 fn attribution_input(record: &Value) -> Value {
@@ -1448,6 +1476,7 @@ impl Recorder {
                 "session":session,"debugger_ready":ready,
                 "initiator":initiator,"has_user_gesture":has_user_gesture,
                 "fingerprint":fingerprint,"async":false,"frame":stack_frame,
+                "message_frame":Value::Null,
                 "source":"unknown",
                 "segments":0,"frames":0,"resolved_parents":[],"unresolved_parent_ids":[],
                 "status":status
@@ -1492,12 +1521,28 @@ impl Recorder {
         } else {
             "sync"
         };
+        // Resolve the postMessage parent's top script to the frame that ran it,
+        // so a nearby receipt can be tied to the sending window. A sender in
+        // another target/session (OOPIF) is not resolvable from here and stays
+        // unverified, which keeps the decision conservative.
+        let message_frame = chain.message_script.as_deref().and_then(|script| {
+            let context = *self.script_contexts.get(&(
+                page.to_string(),
+                session.to_string(),
+                script.to_string(),
+            ))?;
+            self.pages[index]
+                .context_frames
+                .get(&(session.to_string(), context))
+                .cloned()
+        });
         (
             Some(json!({
                 "ref":format!("stack-{}",self.network_sequence),
                 "session":session,"debugger_ready":ready,
                 "initiator":initiator,"has_user_gesture":has_user_gesture,
                 "fingerprint":fingerprint,"async":chain.parented,"frame":stack_frame,
+                "message_frame":message_frame,
                 "source":source,
                 "message":chain.message,
                 "segments":chain.segments,"frames":chain.frames,
@@ -2161,6 +2206,7 @@ impl Recorder {
                     record["stack_frame"] = stack["frame"].clone();
                     record["stack_source"] = stack["source"].clone();
                     record["stack_message"] = stack["message"].clone();
+                    record["stack_message_frame"] = stack["message_frame"].clone();
                     let fingerprint = stack["fingerprint"].as_str().unwrap_or("").to_string();
                     record["stack_fingerprint"] = json!(fingerprint);
                     if !fingerprint.is_empty() {
@@ -2206,6 +2252,7 @@ impl Recorder {
                         "stack_frame":record.get("stack_frame").cloned().unwrap_or(Value::Null),
                         "stack_source":record.get("stack_source").cloned().unwrap_or(Value::Null),
                         "stack_message":record.get("stack_message").cloned().unwrap_or(Value::Null),
+                        "stack_message_frame":record.get("stack_message_frame").cloned().unwrap_or(Value::Null),
                         "stack_fingerprint":record.get("stack_fingerprint").cloned().unwrap_or(Value::Null),
                         "has_user_gesture":record.get("has_user_gesture").cloned().unwrap_or(Value::Null)}),
                 )?;
@@ -2557,6 +2604,7 @@ impl Recorder {
             background,
             timer: record["stack_source"] == "timer",
             message_dispatch: record["stack_message"] == true,
+            message_sender_frame: record["stack_message_frame"].as_str().map(str::to_string),
             message: self.nearby_message(&page, &frame, lo_ms, hi_ms),
             clock: request_clock(record),
             evidence,
@@ -5059,6 +5107,49 @@ mod checkpoint_export_tests {
         assert!(chain.parented);
         assert!(chain.timer);
         assert_eq!(chain.resolved.len(), 1);
+    }
+
+    #[test]
+    fn a_message_parent_names_the_sending_script() {
+        // An inline message parent and a queried one both keep the top call
+        // frame's scriptId, so the recorder can resolve the window that posted
+        // and tell a self-message from a cross-window message.
+        let initiator = json!({"stack": {
+            "callFrames": [frame("handler")],
+            "parent": {"description": "postMessage", "callFrames": [frame("inline-sender")]}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| {
+            unreachable!("an inline parent needs no lookup")
+        });
+        assert!(chain.message);
+        assert_eq!(chain.message_script.as_deref(), Some("inline-sender"));
+
+        let initiator = json!({"stack": {
+            "callFrames": [frame("handler")],
+            "parentId": {"id": "p1", "debuggerId": "dbg"}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| {
+            Ok(json!({"stackTrace": {
+                "description": "postMessage",
+                "callFrames": [frame("queried-sender")]
+            }}))
+        });
+        assert!(chain.message);
+        assert_eq!(chain.message_script.as_deref(), Some("queried-sender"));
+
+        // Two message hops: the innermost parent is the message that dispatched
+        // this handler, so its sender wins. The outer hop (e.g. the main window
+        // asking an iframe to post back) must not overwrite it.
+        let initiator = json!({"stack": {
+            "callFrames": [frame("handler")],
+            "parent": {"description": "postMessage", "callFrames": [frame("inner-sender")],
+                "parent": {"description": "postMessage", "callFrames": [frame("outer-sender")]}}
+        }});
+        let chain = resolve_parent_chain(&initiator, true, |_| {
+            unreachable!("inline parents need no lookup")
+        });
+        assert!(chain.message);
+        assert_eq!(chain.message_script.as_deref(), Some("inner-sender"));
     }
 
     #[test]
