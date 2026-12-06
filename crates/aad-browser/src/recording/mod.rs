@@ -193,6 +193,13 @@ fn wire(page: &str, session: &str, request: &str) -> String {
 fn intent_key(page: &str, session: &str, document: &str, sequence: u64) -> String {
     format!("{page}:{session}:{document}:{sequence}")
 }
+/// The actual stack trace from a `Debugger.getStackTrace` response. The
+/// protocol wraps it in a `stackTrace` field, so reading the response itself
+/// would lose the call frames and the next parent id.
+fn parent_trace(response: &Value) -> Option<&Value> {
+    response.get("stackTrace").filter(|trace| trace.is_object())
+}
+
 /// A stable identity for a call site, used to spot a repeating background
 /// stack without inspecting URLs or response content.
 fn stack_fingerprint(initiator: &Value) -> String {
@@ -1043,9 +1050,18 @@ impl Recorder {
                 json!({"stackTraceId":{"id":id,"debuggerId":debugger_id}}),
             ) {
                 Ok(next) => {
+                    // `Debugger.getStackTrace` wraps the stack trace in a
+                    // `stackTrace` field. Reading the wrapper as if it were the
+                    // trace loses its call frames and any further parent id, so
+                    // resolve the actual trace before continuing the chain.
+                    let Some(trace) = parent_trace(&next) else {
+                        status = "expired";
+                        unresolved.push(parent_id);
+                        break;
+                    };
                     resolved.push(parent_id);
                     parented = true;
-                    current = next;
+                    current = trace.clone();
                 }
                 Err(_) => {
                     status = "expired";
@@ -3947,5 +3963,22 @@ mod checkpoint_export_tests {
         assert!(text.contains("## 未归属与歧义请求"), "{text}");
         assert!(text.contains("https://shop.test/ping"), "{text}");
         assert!(text.contains("no_action_in_window"), "{text}");
+    }
+
+    #[test]
+    fn a_resolved_parent_stack_is_read_from_its_stack_trace_field() {
+        // `Debugger.getStackTrace` answers `{stackTrace: {...}}`; the chain must
+        // continue from the inner trace so its call frames and next parent id
+        // are visible.
+        let response = json!({"stackTrace": {
+            "callFrames": [{"scriptId": "7", "lineNumber": 3}],
+            "parentId": {"id": "outer", "debuggerId": "dbg"}
+        }});
+        let trace = parent_trace(&response).expect("inner trace");
+        assert_eq!(trace["callFrames"].as_array().unwrap().len(), 1);
+        assert_eq!(trace["parentId"]["id"], "outer");
+        // A bare response without the wrapper is not a stack trace.
+        assert!(parent_trace(&json!({"callFrames": []})).is_none());
+        assert!(parent_trace(&json!({"stackTrace": null})).is_none());
     }
 }
