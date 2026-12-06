@@ -768,21 +768,40 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lock_naming_a_running_browser_or_another_host_is_kept() {
-        use std::os::unix::process::CommandExt;
         let host = System::host_name().unwrap();
-        // A running process whose executable is named like a browser.
-        let bin = std::env::temp_dir().join(format!("aad-fake-{}", uuid::Uuid::new_v4()));
+        // A running process whose executable is named like a browser: this
+        // test binary, linked as `chrome`, running the sleeping helper below.
+        let exe = std::env::current_exe().unwrap();
+        let bin = exe
+            .parent()
+            .unwrap()
+            .join(format!("aad-fake-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&bin).unwrap();
-        std::fs::copy("/bin/sleep", bin.join("chrome")).unwrap();
-        // argv[0] stays "sleep": a multi-call coreutils binary picks its
-        // applet from it, and would exit at once as "chrome".
-        let mut browser = std::process::Command::new(bin.join("chrome"))
-            .arg0("sleep")
-            .arg("30")
+        let chrome = bin.join("chrome");
+        if std::fs::hard_link(&exe, &chrome).is_err() {
+            std::fs::copy(&exe, &chrome).unwrap();
+        }
+        let mut browser = std::process::Command::new(&chrome)
+            .args([
+                "--ignored",
+                "--exact",
+                "launch::occupancy::tests::fake_browser_sleeps",
+            ])
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(browser.try_wait().unwrap().is_none(), "fake browser exited");
+        // Until exec completes the child is still this binary under its own name.
+        let proc_exe = PathBuf::from(format!("/proc/{}/exe", browser.id()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_link(&proc_exe)
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name.to_owned()))
+            .is_none_or(|name| name != "chrome")
+        {
+            assert!(browser.try_wait().unwrap().is_none(), "fake browser exited");
+            assert!(Instant::now() < deadline, "fake browser did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let cases = [
             (format!("{host}-{}", browser.id()), "running chrome browser"),
             (
@@ -799,6 +818,14 @@ mod tests {
         browser.kill().unwrap();
         browser.wait().unwrap();
         std::fs::remove_dir_all(bin).unwrap();
+    }
+
+    /// Run only as the fake browser above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "helper process for a_lock_naming_a_running_browser_or_another_host_is_kept"]
+    fn fake_browser_sleeps() {
+        std::thread::sleep(Duration::from_secs(30));
     }
 
     #[cfg(target_os = "linux")]
