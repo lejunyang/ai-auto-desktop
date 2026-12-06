@@ -1,0 +1,252 @@
+//! Decide which recorded action, if any, a request belongs to.
+//!
+//! The decision is evidence-based and deliberately conservative: a request is
+//! only assigned to a step when a same-document intent and a script initiator
+//! agree inside a bounded time window. Time proximity alone yields a candidate,
+//! never an assignment, and unresolved cross-frame or clock cases stay visible.
+
+use serde_json::{json, Value};
+
+/// Requests this soon after an intent may belong to it without async evidence.
+pub const SHORT_WINDOW_MS: f64 = 250.0;
+/// Requests after an intent may belong to it when an async parent chain exists.
+pub const ASYNC_WINDOW_MS: f64 = 2_000.0;
+/// How many candidate actions an attribution reports before truncating.
+pub const MAX_CANDIDATES: usize = 8;
+/// The attribution policy this recording was decided under.
+pub const POLICY_VERSION: &str = "action-window-1";
+
+/// One request's facts, already mapped onto the recorder timeline.
+pub struct Facts<'a> {
+    pub request_ref: &'a str,
+    pub frame_id: &'a str,
+    pub lo_ms: f64,
+    pub hi_ms: f64,
+    /// The initiator is a script and a stack was captured.
+    pub script: bool,
+    /// The captured stack resolved at least one async parent.
+    pub async_chain: bool,
+    pub gesture: bool,
+    /// The same stack fingerprint already repeated in this recording.
+    pub background: bool,
+    /// A cross-frame message receipt arrived just before this request.
+    pub message: bool,
+    pub evidence: Vec<String>,
+}
+
+/// One intent that could explain the request.
+pub struct Candidate {
+    pub intent_ref: String,
+    pub step_id: Option<u64>,
+    pub frame_id: String,
+    pub lo_ms: f64,
+    pub hi_ms: f64,
+}
+
+impl Candidate {
+    fn same_frame(&self, facts: &Facts) -> bool {
+        self.frame_id == facts.frame_id
+    }
+}
+
+/// Build the attribution value for one request.
+pub fn decide(facts: &Facts, candidates: &[Candidate]) -> Value {
+    let window = if facts.async_chain {
+        ASYNC_WINDOW_MS
+    } else {
+        SHORT_WINDOW_MS
+    };
+    let mut matched: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| facts.hi_ms >= c.lo_ms && facts.lo_ms <= c.hi_ms + window)
+        .collect();
+    // Same-frame candidates are the strongest; report them first.
+    matched.sort_by_key(|c| !c.same_frame(facts));
+    let total = matched.len();
+    matched.truncate(MAX_CANDIDATES);
+    let candidates_json: Vec<Value> = matched
+        .iter()
+        .map(|c| {
+            json!({
+                "intent_ref": c.intent_ref,
+                "step_id": c.step_id,
+                "reasons": if c.same_frame(facts) { vec!["same_frame"] } else { vec!["cross_frame"] }
+            })
+        })
+        .collect();
+    let build = |state: &str, step: Option<u64>, confidence: &str, reasons: Vec<&str>| {
+        json!({
+            "schema":1,
+            "request_ref":facts.request_ref,
+            "state":state,
+            "step_id":step,
+            "confidence":confidence,
+            "reasons":reasons,
+            "candidates":candidates_json,
+            "candidates_total":total,
+            "candidates_truncated":total > MAX_CANDIDATES,
+            "evidence_refs":facts.evidence,
+            "policy_version":POLICY_VERSION,
+            "revision":1,
+            "final":false
+        })
+    };
+    if matched.is_empty() {
+        let reason = if facts.background {
+            "background_or_timer"
+        } else {
+            "no_action_in_window"
+        };
+        return build("unassigned", None, "none", vec![reason]);
+    }
+    let same: Vec<&&Candidate> = matched.iter().filter(|c| c.same_frame(facts)).collect();
+    if !same.is_empty() {
+        if same.len() > 1 {
+            return build("ambiguous", None, "low", vec!["multiple_actions_in_window"]);
+        }
+        let chosen = same[0];
+        let Some(step) = chosen.step_id else {
+            return build("unassigned", None, "low", vec!["intent_not_completed"]);
+        };
+        if facts.script && !facts.background {
+            let mut reasons = vec!["same_frame", "script_stack", "within_window"];
+            if facts.gesture {
+                reasons.push("user_gesture");
+            }
+            return build("assigned", Some(step), "medium", reasons);
+        }
+        return build("unassigned", None, "low", vec!["time_only_no_stack"]);
+    }
+    // Cross-frame needs a verifiable message receipt and a unique intent.
+    if facts.message && matched.len() == 1 {
+        if let Some(step) = matched[0].step_id {
+            return build(
+                "assigned",
+                Some(step),
+                "medium",
+                vec!["cross_frame", "message_receipt", "unique_intent"],
+            );
+        }
+    }
+    build(
+        "ambiguous",
+        None,
+        "low",
+        vec!["cross_frame_evidence_missing"],
+    )
+}
+
+/// An attribution that inherits from the request that triggered this one
+/// (preflight, redirect) without raising its confidence.
+pub fn inherit(root: &Value, facts: &Facts) -> Value {
+    let step = root["step_id"].as_u64();
+    json!({
+        "schema":1,
+        "request_ref":facts.request_ref,
+        "state":if step.is_some() {"assigned"} else {"unassigned"},
+        "step_id":step,
+        "confidence":if step.is_some() {"medium"} else {"none"},
+        "reasons":["initiator_request"],
+        "candidates":[],
+        "candidates_total":0,
+        "candidates_truncated":false,
+        "evidence_refs":facts.evidence,
+        "root_request_ref":root["request_ref"],
+        "policy_version":POLICY_VERSION,
+        "revision":1,
+        "final":false
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts<'a>(frame: &'a str, lo: f64, hi: f64) -> Facts<'a> {
+        Facts {
+            request_ref: "req-1",
+            frame_id: frame,
+            lo_ms: lo,
+            hi_ms: hi,
+            script: true,
+            async_chain: false,
+            gesture: true,
+            background: false,
+            message: false,
+            evidence: vec!["stack-1".into()],
+        }
+    }
+    fn candidate(intent: &str, frame: &str, lo: f64, hi: f64, step: Option<u64>) -> Candidate {
+        Candidate {
+            intent_ref: intent.into(),
+            step_id: step,
+            frame_id: frame.into(),
+            lo_ms: lo,
+            hi_ms: hi,
+        }
+    }
+
+    #[test]
+    fn a_unique_same_frame_script_request_is_assigned_medium() {
+        let f = facts("frame-a", 1_000.0, 1_010.0);
+        let c = [candidate("intent-1", "frame-a", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "assigned");
+        assert_eq!(a["step_id"], 2);
+        assert_eq!(a["confidence"], "medium");
+    }
+
+    #[test]
+    fn time_proximity_without_a_script_stack_is_only_a_candidate() {
+        let mut f = facts("frame-a", 1_000.0, 1_010.0);
+        f.script = false;
+        let c = [candidate("intent-1", "frame-a", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["confidence"], "low");
+        assert_eq!(a["candidates"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn two_actions_in_the_window_are_ambiguous() {
+        let f = facts("frame-a", 1_000.0, 1_010.0);
+        let c = [
+            candidate("intent-1", "frame-a", 900.0, 950.0, Some(2)),
+            candidate("intent-2", "frame-a", 980.0, 990.0, Some(3)),
+        ];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        assert_eq!(a["step_id"], Value::Null);
+    }
+
+    #[test]
+    fn a_request_outside_the_window_is_unassigned() {
+        let f = facts("frame-a", 5_000.0, 5_010.0);
+        let c = [candidate("intent-1", "frame-a", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["reasons"][0], "no_action_in_window");
+    }
+
+    #[test]
+    fn cross_frame_needs_a_message_receipt() {
+        let f = facts("main", 1_000.0, 1_010.0);
+        let c = [candidate("intent-1", "iframe", 900.0, 950.0, Some(2))];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "ambiguous");
+        let mut f = facts("main", 1_000.0, 1_010.0);
+        f.message = true;
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "assigned");
+        assert_eq!(a["step_id"], 2);
+    }
+
+    #[test]
+    fn an_uncompleted_intent_never_assigns() {
+        let f = facts("frame-a", 1_000.0, 1_010.0);
+        let c = [candidate("intent-1", "frame-a", 900.0, 950.0, None)];
+        let a = decide(&f, &c);
+        assert_eq!(a["state"], "unassigned");
+        assert_eq!(a["reasons"][0], "intent_not_completed");
+    }
+}

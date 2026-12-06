@@ -1,4 +1,5 @@
 //! Task-scoped, passive browser recording. Network redaction is opt-in.
+mod attribution;
 mod clock;
 pub mod network;
 mod storage;
@@ -103,6 +104,11 @@ pub struct Recorder {
     script_contexts: HashMap<(String, String, String), i64>,
     stacks: u64,
     messages: u64,
+    /// Stack fingerprints seen so far, so a repeating background call site is
+    /// visible without filtering by URL.
+    stack_counts: HashMap<String, usize>,
+    /// Message receipts kept in memory for cross-frame attribution.
+    message_receipts: Vec<Value>,
     open_choosers: HashMap<(String, String), usize>,
     downloads: download::Downloads,
     pending: HashMap<String, Pending>,
@@ -149,6 +155,40 @@ fn wire(page: &str, session: &str, request: &str) -> String {
 /// completion in one document cannot link an intent from another.
 fn intent_key(page: &str, session: &str, document: &str, sequence: u64) -> String {
     format!("{page}:{session}:{document}:{sequence}")
+}
+/// A stable identity for a call site, used to spot a repeating background
+/// stack without inspecting URLs or response content.
+fn stack_fingerprint(initiator: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(frames) = initiator["stack"]["callFrames"].as_array() {
+        for frame in frames.iter().take(16) {
+            frame["scriptId"].as_str().unwrap_or("").hash(&mut hasher);
+            frame["lineNumber"].as_i64().unwrap_or(0).hash(&mut hasher);
+            frame["columnNumber"]
+                .as_i64()
+                .unwrap_or(0)
+                .hash(&mut hasher);
+        }
+    }
+    initiator["url"].as_str().unwrap_or("").hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
+/// Serialize candidate intents for an attribution, bounded by the policy cap.
+fn candidate_json(candidates: &[attribution::Candidate]) -> (Vec<Value>, usize) {
+    let total = candidates.len();
+    let list = candidates
+        .iter()
+        .take(attribution::MAX_CANDIDATES)
+        .map(|candidate| {
+            json!({
+                "intent_ref":candidate.intent_ref,
+                "step_id":candidate.step_id,
+                "frame_id":candidate.frame_id
+            })
+        })
+        .collect();
+    (list, total)
 }
 fn session_arg(session: &str) -> Option<&str> {
     if session.is_empty() {
@@ -276,6 +316,8 @@ impl Recorder {
             script_contexts: HashMap::new(),
             stacks: 0,
             messages: 0,
+            stack_counts: HashMap::new(),
+            message_receipts: Vec::new(),
             open_choosers: HashMap::new(),
             downloads: Default::default(),
             pending: HashMap::new(),
@@ -721,6 +763,9 @@ impl Recorder {
             "time_origin_ms":action["time_origin_ms"]
         });
         self.storage.append("evidence/messages.jsonl", &record)?;
+        if self.message_receipts.len() < 256 {
+            self.message_receipts.push(record);
+        }
         Ok(())
     }
 
@@ -738,11 +783,13 @@ impl Recorder {
         let ready = self
             .debugger_ready
             .contains(&(page.to_string(), session.to_string()));
+        let fingerprint = stack_fingerprint(initiator);
         let base = |status: &str| {
             json!({
                 "ref":format!("stack-{}",self.network_sequence),
                 "session":session,"debugger_ready":ready,
                 "initiator":initiator,"has_user_gesture":has_user_gesture,
+                "fingerprint":fingerprint,"async":false,
                 "segments":0,"frames":0,"resolved_parents":[],"unresolved_parent_ids":[],
                 "status":status
             })
@@ -820,6 +867,7 @@ impl Recorder {
             "ref":format!("stack-{}",self.network_sequence),
             "session":session,"debugger_ready":ready,
             "initiator":initiator,"has_user_gesture":has_user_gesture,
+            "fingerprint":fingerprint,"async":!resolved.is_empty(),
             "segments":segments,"frames":frames,
             "resolved_parents":resolved,"unresolved_parent_ids":unresolved,
             "status":status
@@ -1387,9 +1435,12 @@ impl Recorder {
         let key = wire(&page, session, request);
         match method {
             "Network.requestWillBeSent" => {
+                let mut redirect_root = None;
                 if let Some(mut old) = self.pending.remove(&key) {
                     old.record["response"] = p["redirectResponse"].clone();
                     old.record["body_status"] = json!("redirect");
+                    self.attribute(&mut old.record);
+                    redirect_root = Some(old.record["attribution"].clone());
                     self.complete(old.record)?;
                 }
                 if self.pending.len() >= 1024 {
@@ -1397,7 +1448,6 @@ impl Recorder {
                 }
                 self.network_sequence += 1;
                 let frame = p["frameId"].as_str().unwrap_or("");
-                let step = self.step_for(&page, frame);
                 let mut req = p["request"].clone();
                 if let Some(body) = req["postData"].as_str() {
                     let (body, truncated) = network::truncate(body, self.options.body_limit);
@@ -1405,7 +1455,9 @@ impl Recorder {
                     req["postData"] = json!(body);
                     req["postDataTruncated"] = json!(truncated);
                 }
-                let mut record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":step,"association":"temporal/frame; inferred","request":req,"initiator":p["initiator"],"has_user_gesture":p["hasUserGesture"],"started_ms":now(),"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
+                // Attribution is decided from evidence, not from the nearest
+                // UI step; leave it unassigned until the decision is made.
+                let mut record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":null,"association":"pending","request":req,"initiator":p["initiator"],"has_user_gesture":p["hasUserGesture"],"started_ms":now(),"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
                 // Keep bounded stack evidence beside the request; attribution
                 // reads it later instead of guessing from the nearest step.
                 if let Some(stack) =
@@ -1413,7 +1465,18 @@ impl Recorder {
                 {
                     record["stack_ref"] = stack["ref"].clone();
                     record["stack_status"] = stack["status"].clone();
+                    record["stack_async"] = stack["async"].clone();
+                    let fingerprint = stack["fingerprint"].as_str().unwrap_or("").to_string();
+                    record["stack_fingerprint"] = json!(fingerprint);
+                    if !fingerprint.is_empty() {
+                        let count = self.stack_counts.entry(fingerprint).or_insert(0);
+                        *count += 1;
+                        record["background_stack"] = json!(*count >= 3);
+                    }
                     self.storage.append("evidence/initiator.jsonl", &stack)?;
+                }
+                if let Some(root) = redirect_root {
+                    record["redirect_root"] = root;
                 }
                 self.pending.insert(
                     key,
@@ -1550,8 +1613,157 @@ impl Recorder {
         Ok(())
     }
 
+    /// Map an intent's source clock onto the recorder timeline. Intents carry
+    /// the page `performance.timeOrigin + performance.now()` value, so they
+    /// share the performance clock; a missing mapping falls back to the
+    /// observer's wall-clock stamp as a zero-width point.
+    fn intent_interval(&self, intent: &Value, host_now: f64) -> (f64, f64) {
+        let session = intent["session"].as_str().unwrap_or("");
+        let document = intent["document_id"].as_str().unwrap_or("");
+        if let Some(origin) = intent["time_origin_ms"].as_f64() {
+            let clock_ms = origin + intent["monotonic_ms"].as_f64().unwrap_or(0.0);
+            if let Ok(mapped) = self.clocks.map_perf(session, document, clock_ms, host_now) {
+                return (mapped.lo_ms, mapped.hi_ms);
+            }
+        }
+        let at = intent["at_ms"].as_f64().unwrap_or(host_now);
+        (at, at)
+    }
+
+    /// Every intent on this page that could explain a request, with its mapped
+    /// begin interval and the step it was linked to (if any).
+    fn intent_candidates(&self, page: &str, host_now: f64) -> Vec<attribution::Candidate> {
+        self.intents
+            .iter()
+            .filter(|intent| intent["page_id"].as_str() == Some(page))
+            .map(|intent| {
+                let (lo_ms, hi_ms) = self.intent_interval(intent, host_now);
+                attribution::Candidate {
+                    intent_ref: intent["ref"].as_str().unwrap_or("").to_string(),
+                    step_id: intent["step_id"].as_u64(),
+                    frame_id: intent["frame_id"].as_str().unwrap_or("").to_string(),
+                    lo_ms,
+                    hi_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether a cross-frame message receipt arrived just before this request,
+    /// which is the only passive support we accept for a cross-frame action.
+    fn nearby_message(
+        &self,
+        page: &str,
+        frame: &str,
+        lo_ms: f64,
+        hi_ms: f64,
+        host_now: f64,
+    ) -> bool {
+        self.message_receipts.iter().any(|message| {
+            if message["page_id"].as_str() != Some(page) {
+                return false;
+            }
+            if message["frame_id"].as_str() == Some(frame) {
+                return false;
+            }
+            let session = message["session"].as_str().unwrap_or("");
+            let document = message["document_id"].as_str().unwrap_or("");
+            let clock_ms = message["time_origin_ms"]
+                .as_f64()
+                .map(|origin| origin + message["monotonic_ms"].as_f64().unwrap_or(0.0))
+                .or_else(|| message["at_ms"].as_f64());
+            let Some(clock_ms) = clock_ms else {
+                return false;
+            };
+            let (mlo, mhi) = self
+                .clocks
+                .map_perf(session, document, clock_ms, host_now)
+                .map(|mapped| (mapped.lo_ms, mapped.hi_ms))
+                .unwrap_or((clock_ms, clock_ms));
+            mhi >= lo_ms - attribution::ASYNC_WINDOW_MS && mlo <= hi_ms
+        })
+    }
+
+    /// Decide which intent, if any, a request belongs to. The request is only
+    /// assigned when a same-document intent and a script initiator agree inside
+    /// a bounded, clock-mapped window; anything weaker stays visible.
+    fn attribute(&self, record: &mut Value) {
+        let page = record["page_id"].as_str().unwrap_or("");
+        let session = record["session"].as_str().unwrap_or("");
+        let frame = record["frame_id"].as_str().unwrap_or("");
+        let request_ref = record["id"].as_str().unwrap_or("");
+        let evidence: Vec<String> = record["stack_ref"]
+            .as_str()
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let host_now = now() as f64;
+        let request_time = record["source_timestamp"]
+            .as_f64()
+            .map(|seconds| self.clocks.map_cdp(page, session, seconds, host_now));
+        let (lo_ms, hi_ms) = match request_time {
+            Some(Ok(mapped)) => (mapped.lo_ms, mapped.hi_ms),
+            other => {
+                let status = match other {
+                    Some(Err(status)) => status,
+                    _ => clock::ClockStatus::Missing,
+                };
+                let candidates = self.intent_candidates(page, host_now);
+                let (list, total) = candidate_json(&candidates);
+                record["attribution"] = json!({
+                    "schema":1,"request_ref":request_ref,"state":"unassigned",
+                    "step_id":null,"confidence":"none",
+                    "reasons":[format!("clock_{}", status.as_str())],
+                    "candidates":list,"candidates_total":total,
+                    "candidates_truncated":total > attribution::MAX_CANDIDATES,
+                    "evidence_refs":evidence,
+                    "policy_version":attribution::POLICY_VERSION,
+                    "revision":1,"final":false
+                });
+                record["association"] = json!("unassigned");
+                return;
+            }
+        };
+        let facts = attribution::Facts {
+            request_ref,
+            frame_id: frame,
+            lo_ms,
+            hi_ms,
+            script: record["stack_status"] == "complete",
+            async_chain: record["stack_async"] == true,
+            gesture: record["has_user_gesture"] == true,
+            background: record["background_stack"] == true,
+            message: self.nearby_message(page, frame, lo_ms, hi_ms, host_now),
+            evidence,
+        };
+        let candidates = self.intent_candidates(page, host_now);
+        let decided = match record.get("redirect_root").filter(|root| !root.is_null()) {
+            Some(root) => attribution::inherit(root, &facts),
+            None => attribution::decide(&facts, &candidates),
+        };
+        record["step_id"] = decided["step_id"].clone();
+        record["association"] = decided["state"].clone();
+        record["attribution"] = decided;
+    }
+
+    /// Re-decide every buffered request against the final intent evidence at
+    /// stop. Records already flushed mid-recording keep their completion-time
+    /// decision; buffered records become the authoritative final revision.
+    fn finalize_attributions(&mut self) {
+        let mut records = std::mem::take(&mut self.groups.records);
+        for record in records.values_mut() {
+            self.attribute(record);
+            if let Some(attribution) = record.get_mut("attribution") {
+                attribution["revision"] = json!(2);
+                attribution["final"] = json!(true);
+            }
+        }
+        self.groups.records = records;
+    }
+
     fn complete(&mut self, mut record: Value) -> Result<()> {
         record["finished_ms"] = json!(now());
+        self.attribute(&mut record);
         if self.options.redact_network {
             network::redact(&mut record);
         }
@@ -1576,7 +1788,12 @@ impl Recorder {
         });
         for record in records {
             self.storage.append("evidence/network.jsonl", &record)?;
-            let step = record["step_id"].as_u64().unwrap_or(0) as usize;
+            // Only an assigned request contributes to a step summary; an
+            // unassigned or ambiguous request keeps its evidence without being
+            // forced onto step 0 or the nearest action.
+            let Some(step) = record["step_id"].as_u64().map(|id| id as usize) else {
+                continue;
+            };
             if let Some(step) = self.steps.get_mut(step) {
                 if step.network.len() < 60 {
                     step.network.push(json!({"ref":record["id"],"method":record["request"]["method"],"route":network::route(record["request"]["url"].as_str().unwrap_or("")),"status":record["response"]["status"],"count":record["count"],"body_status":record["body_status"],"result":network::business_summary(&record["body"])}));
@@ -1925,6 +2142,9 @@ impl Recorder {
                 &json!({"ref":reference,"phase":"uncompleted","at_ms":now()}),
             )?;
         }
+        // Re-decide buffered requests against the final intent evidence so the
+        // stop-time export is the authoritative attribution revision.
+        self.finalize_attributions();
         let result = (|| -> Result<()> {
             self.flush_network()?;
             for step in &self.steps {
