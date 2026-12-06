@@ -721,8 +721,10 @@ def phase_cases(out, fixture):
         def launch(mode):
             truth = out / f"cases-{mode}-truth.json"
             truth.write_text("")
+            press_log = out / f"cases-{mode}-presses.jsonl"
+            press_log.unlink(missing_ok=True)
             process = subprocess.Popen(
-                [str(fixture), str(out), mode],
+                [str(fixture), str(out), mode, str(press_log)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=open(out / f"cases-{mode}.stderr", "wb"),
                 text=True, encoding="utf-8")
@@ -731,7 +733,7 @@ def phase_cases(out, fixture):
                 raise RuntimeError(f"{mode} fixture produced no truth line")
             before = json.loads(line)
             assert before["phase"] == "before", before
-            return process, truth
+            return process, press_log
 
         def mutate(process, mode):
             process.stdin.write("go\n")
@@ -745,7 +747,8 @@ def phase_cases(out, fixture):
 
         def start_control():
             process = subprocess.Popen(
-                [str(AAD), "control", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [str(AAD), "control", "serve", "--allow-input"], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
                 stderr=open(out / "cases-control.stderr", "ab"), text=True, encoding="utf-8")
             log = "cases-control-transcript.jsonl"
             client = Control(process, log)
@@ -765,11 +768,12 @@ def phase_cases(out, fixture):
                     process.kill()
                     process.wait()
 
-        # ---- stale cases: observe, find within, mutate, capture must refuse
+        # ---- stale cases: observe, find within, mutate, capture and a write
+        # must both refuse and the app must receive no press.
         for mode, expected_change in [("rename", "container renamed"),
                                       ("move", "leaf moved out"),
                                       ("replace", "container replaced")]:
-            process, _ = launch(mode)
+            process, press_log = launch(mode)
             control, client = start_control()
             try:
                 app = list_fixture(process.pid)
@@ -786,10 +790,18 @@ def phase_cases(out, fixture):
                 assert "error" in stale, stale
                 assert stale["error"]["code"] == "DRIVER.STALE_SNAPSHOT", stale
                 assert stale["effect"] == "not_applied", stale
+                acted = client.tool("act", target=target, action={"type": "invoke"})
+                assert "error" in acted, acted
+                assert acted["error"]["code"] == "DRIVER.STALE_SNAPSHOT", acted
+                assert acted["effect"] == "not_applied", acted
+                presses = read_presses(press_log)
+                assert presses == [], presses
                 summary["cases"][mode] = {
                     "expected": expected_change,
                     "truth_after": after,
                     "capture_error": stale["error"],
+                    "act_error": acted["error"],
+                    "presses": presses,
                 }
             finally:
                 stop(control)

@@ -13,6 +13,7 @@
 #include <QAccessible>
 #include <QApplication>
 #include <QColor>
+#include <QFile>
 #include <QGroupBox>
 #include <QIcon>
 #include <QJsonArray>
@@ -52,6 +53,9 @@ int main(int argc, char **argv) {
     if (app.arguments().size() < 3) return 2;
     const QString folder = app.arguments().at(1);
     const QString mode = app.arguments().at(2);
+    // Optional fourth argument: a JSONL file recording which button an
+    // accessibility invoke reached.  A refused write must leave it empty.
+    const QString pressLog = app.arguments().size() > 3 ? app.arguments().at(3) : QString();
 
     QWidget window;
     window.setWindowTitle(QStringLiteral("AAD Within Cases Trial"));
@@ -63,7 +67,7 @@ int main(int argc, char **argv) {
         {QStringLiteral("库存面板"), kStock},
     }};
 
-    const auto fill_button = [](Panel &panel, QGroupBox *group, int x, int y, int w, int h) {
+    const auto fill_button = [pressLog](Panel &panel, QGroupBox *group, int x, int y, int w, int h) {
         panel.group = group;
         panel.button = new QPushButton(QStringLiteral("详情"), group);
         panel.button->setAccessibleName(QStringLiteral("详情"));
@@ -73,6 +77,15 @@ int main(int argc, char **argv) {
         panel.button->setIcon(QIcon(swatch));
         panel.button->setIconSize(swatch.size());
         panel.button->show();
+        QObject::connect(panel.button, &QPushButton::clicked, panel.button,
+                         [pressLog, name = panel.name] {
+                             if (pressLog.isEmpty()) return;
+                             QFile log(pressLog);
+                             if (!log.open(QIODevice::Append | QIODevice::Text)) return;
+                             const QJsonObject entry{{"panel", name}};
+                             log.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+                             log.write("\n");
+                         });
     };
 
     const auto make_panel = [&](Panel &panel, int x, int y) {
