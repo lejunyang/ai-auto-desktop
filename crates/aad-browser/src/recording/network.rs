@@ -533,9 +533,9 @@ impl Groups {
                 polling["root_request_ref"] = json!(link.root);
                 polling["related"] = json!(link.related);
                 if let Some(reason) = link.reason {
-                    polling["reasons"]
-                        .as_array_mut()
-                        .map(|reasons| reasons.push(json!(reason)));
+                    if let Some(reasons) = polling["reasons"].as_array_mut() {
+                        reasons.push(json!(reason));
+                    }
                 }
                 if !link.candidates.is_empty() {
                     polling["root_candidates"] = json!(link.candidates);
