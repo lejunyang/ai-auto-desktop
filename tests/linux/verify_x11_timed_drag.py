@@ -500,6 +500,21 @@ def assert_success_events(trace, source, destination, receipt, progress):
     expected_carry = receipt["hold_ms"] + receipt["carry_ms"] + receipt["release_settle_ms"]
     assert carry_span >= expected_carry // 2, ("carry too short", carry_span, expected_carry)
     assert carry_span <= expected_carry + 1500, ("carry too long", carry_span, expected_carry)
+    # Movement must be spread over its phase, not dispatched in one instant and
+    # padded with a wait. Measure the first-to-last move of each phase against
+    # the planned movement time; hold and settle are already counted above.
+    if len(approach) >= 2:
+        motion = elapsed_ms(approach[0][5], approach[-1][5])
+        assert motion >= receipt["approach_ms"] // 3, \
+            ("approach motion sent in one instant", motion, receipt["approach_ms"])
+        assert motion <= receipt["approach_ms"] + 1500, \
+            ("approach motion too slow", motion, receipt["approach_ms"])
+    if len(carry) >= 2:
+        motion = elapsed_ms(carry[0][5], carry[-1][5])
+        assert motion >= receipt["carry_ms"] // 3, \
+            ("carry motion sent in one instant", motion, receipt["carry_ms"])
+        assert motion <= receipt["carry_ms"] + 1500, \
+            ("carry motion too slow", motion, receipt["carry_ms"])
     assert receipt["approach_moves"] + receipt["carry_moves"] + 2 == progress["total"], receipt
     assert progress["delivered"] == progress["total"], progress
     assert progress["moves"] == receipt["approach_moves"] + receipt["carry_moves"], progress
@@ -564,16 +579,23 @@ def backend_of(data):
 
 
 def trace_spans(trace):
-    """Approach and held spans measured from the X server timestamps."""
+    """Approach and held *motion* spans from the X server timestamps.
+
+    These measure the first-to-last move of each phase, so a fast plan that
+    still waits before the press cannot look slower than it moved.
+    """
     downs, _ = phases(trace)
-    down_index, down = downs[0]
+    down_index, _ = downs[0]
     approach = [event for index, event in enumerate(trace)
                 if index < down_index and event[0] == 6]
     ups = [event for index, event in enumerate(trace)
            if index > down_index and event[0] == 5 and event[3] == 1]
-    _, up = ups[0]
-    approach_ms = elapsed_ms(approach[0][5], down[5]) if approach else 0
-    return approach_ms, elapsed_ms(down[5], up[5])
+    up_index, _ = ups[0]
+    carry = [event for index, event in enumerate(trace)
+             if down_index < index < up_index and event[0] == 6]
+    approach_ms = elapsed_ms(approach[0][5], approach[-1][5]) if len(approach) >= 2 else 0
+    carry_ms = elapsed_ms(carry[0][5], carry[-1][5]) if len(carry) >= 2 else 0
+    return approach_ms, carry_ms
 
 
 def carry_points(trace):
@@ -821,6 +843,17 @@ def probe():
     reordered = good[:3] + [good[7], good[3]] + good[4:7]
     rejects(lambda: assert_success_events(reordered, source, destination,
                                           receipt, progress), "a release before the press")
+    # Each phase's moves land on one timestamp, then a wait pads the total
+    # span. The old total-span checks accepted this (#2973).
+    concentrated = ([(6, 90, 100, 0, 0, 0), (6, 95, 100, 0, 0, 0),
+                     (6, 100, 100, 0, 0, 0), (4, 100, 100, 1, 0, 60)]
+                    + [(6, 150, 90, 0, BUTTON1_MASK, 90),
+                       (6, 200, 80, 0, BUTTON1_MASK, 90),
+                       (6, 300, 100, 0, BUTTON1_MASK, 90),
+                       (5, 300, 100, 1, BUTTON1_MASK, 160)])
+    rejects(lambda: assert_success_events(concentrated, source, destination,
+                                          receipt, progress),
+            "motion sent in one instant then padded with a wait")
 
     held = [(6, 100, 100, 0, 0, 0), (4, 100, 100, 1, 0, 10),
             (6, 150, 110, 0, BUTTON1_MASK, 40), (6, 200, 120, 0, BUTTON1_MASK, 60),
