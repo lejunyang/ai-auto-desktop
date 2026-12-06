@@ -66,7 +66,10 @@ pub struct ClockSample {
 impl ClockSample {
     /// The host-minus-source offset this read allows.
     fn offset(&self) -> (f64, f64) {
-        (self.host_before_ms - self.source_ms, self.host_after_ms - self.source_ms)
+        (
+            self.host_before_ms - self.source_ms,
+            self.host_after_ms - self.source_ms,
+        )
     }
 }
 
@@ -103,7 +106,8 @@ impl ClockMap {
     pub fn add_cdp(&mut self, page: &str, session: &str, sample: ClockSample, host_now_ms: f64) {
         let key = (page.to_string(), session.to_string());
         Self::remember(self.cdp.entry(key).or_default(), sample);
-        self.newest.insert(format!("cdp:{page}:{session}"), host_now_ms);
+        self.newest
+            .insert(format!("cdp:{page}:{session}"), host_now_ms);
     }
 
     pub fn add_perf(
@@ -124,7 +128,8 @@ impl ClockMap {
         self.cdp.remove(&(page.to_string(), session.to_string()));
         self.newest.remove(&format!("cdp:{page}:{session}"));
         self.perf.retain(|(owner, _), _| owner != session);
-        self.newest.retain(|key, _| !key.starts_with(&format!("perf:{session}:")));
+        self.newest
+            .retain(|key, _| !key.starts_with(&format!("perf:{session}:")));
     }
 
     /// Number of live CDP and performance sources, for capacity reporting.
@@ -288,9 +293,18 @@ mod tests {
 
     #[test]
     fn overlapping_intervals_are_detected_not_resolved() {
-        let a = MappedTime { lo_ms: 100.0, hi_ms: 110.0 };
-        let b = MappedTime { lo_ms: 105.0, hi_ms: 115.0 };
-        let c = MappedTime { lo_ms: 111.0, hi_ms: 120.0 };
+        let a = MappedTime {
+            lo_ms: 100.0,
+            hi_ms: 110.0,
+        };
+        let b = MappedTime {
+            lo_ms: 105.0,
+            hi_ms: 115.0,
+        };
+        let c = MappedTime {
+            lo_ms: 111.0,
+            hi_ms: 120.0,
+        };
         assert!(a.overlaps(&b));
         assert!(!a.overlaps(&c));
     }
