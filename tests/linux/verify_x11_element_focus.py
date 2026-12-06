@@ -200,18 +200,22 @@ def fixture(role, state_file):
             raise AssertionError(f"unknown mutation {kind}")
         emit_mutated(sys.stdout, current["case"], role, entry, kind)
 
-    def perform_switch(current, tag):
+    def perform_switch(current, tag, keycode=None):
         if current["case"] in switched:
             return
         switched.add(current["case"])
+        # Query the X server, not the GTK callback order: a delayed main loop
+        # can process down -> changed -> up after the key was already released.
+        held = keycode is not None and keycode in x.keys_down()
         if current["switch"] == "sibling":
             sibling = entries["Sibling entry"]
             sibling.grab_focus()
             event("focus_trigger", from_target=tag, to_target="Sibling entry",
-                  sibling_has_focus=sibling.has_focus(), xid=x.focused())
+                  sibling_has_focus=sibling.has_focus(), xid=x.focused(), key_held=held)
         else:
             x.focus(current["sink_xid"])
-            event("focus_trigger", from_target=tag, to_target="Sink entry", xid=x.focused())
+            event("focus_trigger", from_target=tag, to_target="Sink entry", xid=x.focused(),
+                  key_held=held)
 
     def keyboard(_widget, ev, tag, phase):
         current = event("key_" + phase, target=tag, key=Gdk.keyval_name(ev.keyval),
@@ -231,7 +235,7 @@ def fixture(role, state_file):
                 # run it from the entry's `changed` signal so the target sees
                 # down -> inserted text -> trigger -> up, never trigger after
                 # the key release.
-                pending_switch[current["case"]] = (current, tag)
+                pending_switch[current["case"]] = (current, tag, ev.hardware_keycode)
             else:
                 perform_switch(current, tag)
         return False

@@ -24,6 +24,170 @@ SAMPLES = ("AaLLoo!!, .? Zz", "你好，世界！你好。")
 OWNER_APP = "aad-type-interval-owner"
 
 
+def correlation(left, right):
+    """Pearson correlation; 1.0 when both sequences move together."""
+    n = len(left)
+    mean_left, mean_right = sum(left) / n, sum(right) / n
+    spread = sum((value - mean_left) ** 2 for value in left)
+    scale = sum((value - mean_right) ** 2 for value in right)
+    assert spread and scale, (left, right)
+    covariance = sum((a - mean_left) * (b - mean_right) for a, b in zip(left, right))
+    return covariance / (spread * scale) ** 0.5
+
+
+def require_cancel_held(keycode, keys_down):
+    """A cancel must be sent while the key is still physically down."""
+    assert keycode in keys_down, ("cancel sent after the key was released", keycode, keys_down)
+
+
+TIMED_PLANNER = 2
+
+
+def timed_keys(rows, target=TARGET):
+    return [row for row in rows if row["kind"] in {"key_down", "key_up"}
+            and row["key"] not in {"Shift_L", "Shift_R"} and row.get("target") == target]
+
+
+def timed_measure(rows, plan, target=TARGET):
+    keys = timed_keys(rows, target)
+    # A key press without its release (or a release without its press)
+    # must fail the sample rather than be silently dropped.
+    assert len(keys) % 2 == 0, ("unpaired key events", keys)
+    down, up = keys[::2], keys[1::2]
+    for press, release in zip(down, up):
+        assert press["kind"] == "key_down" and release["kind"] == "key_up", keys
+        assert press["keycode"] == release["keycode"] and press["key"] == release["key"], keys
+    planned = plan["strokes"]
+    assert len(down) == len(planned), ("event/plan stroke mismatch", len(down), len(planned), keys)
+    holds = [release["x_time_ms"] - press["x_time_ms"] for press, release in zip(down, up)]
+    gaps = [later["x_time_ms"] - earlier["x_time_ms"] for earlier, later in zip(down, down[1:])]
+    planned_holds = [stroke["hold_ms"] for stroke in planned]
+    planned_gaps = [planned[index + 1]["down_at_ms"] - planned[index]["down_at_ms"]
+                    for index in range(len(planned) - 1)]
+    # Each GTK hold tracks the planned hold. The helper waits after the
+    # confirmed down burst, so it can only overshoot by transport cost.
+    for actual, expected in zip(holds, planned_holds):
+        assert abs(actual - expected) <= 20, ("hold outside plan ±20 ms", holds, planned_holds)
+    # A delayed proof or client acknowledgement shifts the schedule
+    # forward; the next down never comes before the planned interval.
+    for actual, expected in zip(gaps, planned_gaps):
+        assert actual >= expected - 2, ("gap below plan", gaps, planned_gaps)
+    # The actual gaps must track the planned ones. A fixed rhythm parked at
+    # the longest planned gap (with one jittered outlier) would satisfy the
+    # lower bound and a naive max-min spread, so require the two sequences
+    # to move together instead.
+    if len(gaps) >= 3 and max(planned_gaps) - min(planned_gaps) >= 30:
+        assert correlation(planned_gaps, gaps) >= 0.7, \
+            ("gaps do not track the plan", gaps, planned_gaps)
+    return keys, holds, gaps
+
+
+def timed_event_receipt(timing, holds, gaps):
+    """The helper's measured bounds must agree with GTK's own events."""
+    measured, measured_gaps = timing["measured_hold_ms"], timing["measured_gap_ms"]
+    assert abs(measured["min"] - min(holds)) <= 25, (measured, holds)
+    assert abs(measured["max"] - max(holds)) <= 25, (measured, holds)
+    if gaps:
+        assert abs(measured_gaps["min"] - min(gaps)) <= 25, (measured_gaps, gaps)
+        assert abs(measured_gaps["max"] - max(gaps)) <= 25, (measured_gaps, gaps)
+
+
+def timed_trigger_between(owner, sink, key):
+    """The focus switch must fire while the key is physically held."""
+    trigger = next((index for index, row in enumerate(owner) if row["kind"] == "focus_trigger"), None)
+    assert trigger is not None, ("missing focus trigger", owner)
+    assert owner[trigger].get("key_held") is True, \
+        ("focus trigger without a physically held key", owner[trigger])
+    down = next((index for index, row in enumerate(owner)
+                 if row["kind"] == "key_down" and row["key"] == key), None)
+    assert down is not None and down < trigger, ("trigger before the key press", owner)
+    up = next((index for index, row in enumerate(owner)
+               if row["kind"] == "key_up" and row["key"] == key), None)
+    if up is None:
+        released = next((row for row in sink
+                         if row["kind"] == "key_up" and row["key"] == key), None)
+        assert released is not None, ("missing key release", owner, sink)
+        assert owner[trigger]["monotonic_ns"] < released["monotonic_ns"], \
+            ("trigger after the key release", owner, sink)
+    else:
+        assert trigger < up, ("trigger after the key release", owner)
+
+
+def pairing_self_test():
+    """The pairing checks must reject bad event streams, not just accept good ones."""
+    plan = {"version": TIMED_PLANNER, "strokes": [
+        {"ch": "a", "down_at_ms": 0, "hold_ms": 100, "role": "text"},
+        {"ch": "b", "down_at_ms": 180, "hold_ms": 110, "role": "text"},
+        {"ch": "c", "down_at_ms": 450, "hold_ms": 120, "role": "text"},
+        {"ch": "d", "down_at_ms": 650, "hold_ms": 100, "role": "text"},
+    ]}
+
+    def key(kind, name, t):
+        return {"kind": kind, "key": name, "keycode": 10, "x_time_ms": t, "target": TARGET}
+
+    def must_fail(what, test):
+        try:
+            test()
+        except AssertionError:
+            return
+        raise AssertionError(f"the pairing check accepted {what}")
+
+    good = [key("key_down", "a", 0), key("key_up", "a", 100),
+            key("key_down", "b", 180), key("key_up", "b", 290),
+            key("key_down", "c", 450), key("key_up", "c", 570),
+            key("key_down", "d", 650), key("key_up", "d", 750)]
+    timed_measure(good, plan)
+    must_fail("a fixed rhythm", lambda: timed_measure(
+        [key("key_down", "a", 0), key("key_up", "a", 100),
+         key("key_down", "b", 200), key("key_up", "b", 300),
+         key("key_down", "c", 400), key("key_up", "c", 500),
+         key("key_down", "d", 600), key("key_up", "d", 700)], plan))
+    # Fixed cadence parked at the longest planned gap, with one jittered
+    # outlier: the lower bound and max-min spread both pass.
+    must_fail("a fixed rhythm at the longest planned gap", lambda: timed_measure(
+        [key("key_down", "a", 0), key("key_up", "a", 100),
+         key("key_down", "b", 270), key("key_up", "b", 380),
+         key("key_down", "c", 540), key("key_up", "c", 660),
+         key("key_down", "d", 816), key("key_up", "d", 916)], plan))
+    must_fail("a hold outside the plan", lambda: timed_measure(
+        [key("key_down", "a", 0), key("key_up", "a", 150),
+         key("key_down", "b", 180), key("key_up", "b", 290),
+         key("key_down", "c", 450), key("key_up", "c", 570),
+         key("key_down", "d", 650), key("key_up", "d", 750)], plan))
+    must_fail("a gap below the plan", lambda: timed_measure(
+        [key("key_down", "a", 0), key("key_up", "a", 100),
+         key("key_down", "b", 100), key("key_up", "b", 210),
+         key("key_down", "c", 450), key("key_up", "c", 570),
+         key("key_down", "d", 650), key("key_up", "d", 750)], plan))
+    must_fail("a missing key release", lambda: timed_measure(good[:-1], plan))
+    must_fail("a receipt that disagrees with the events", lambda: timed_event_receipt(
+        {"measured_hold_ms": {"min": 50, "max": 130},
+         "measured_gap_ms": {"min": 190, "max": 200}}, [100, 110, 120], [200, 200]))
+    trigger = [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5,
+                                         "key_held": True},
+               key("key_up", "a", 100)]
+    timed_trigger_between(trigger, [], "a")
+    must_fail("a missing focus trigger", lambda: timed_trigger_between(
+        [key("key_down", "a", 0), key("key_up", "a", 100)], [], "a"))
+    must_fail("a trigger after the release", lambda: timed_trigger_between(
+        [key("key_down", "a", 0), key("key_up", "a", 100),
+         {"kind": "focus_trigger", "monotonic_ns": 200, "key_held": True}], [], "a"))
+    must_fail("a missing release around the trigger", lambda: timed_trigger_between(
+        [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5,
+                                   "key_held": True}], [], "a"))
+    must_fail("a trigger after the physical release", lambda: timed_trigger_between(
+        [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5,
+                                   "key_held": False},
+         key("key_up", "a", 100)], [], "a"))
+    require_cancel_held(10, [10, 50])
+    must_fail("a cancel after the key was released", lambda: require_cancel_held(10, [50]))
+    self_test_mutation_event()
+    print("PASS timed-pairing-self-test: fixed rhythm (including one parked at the "
+          "longest planned gap), hold/gap drift, trigger after the physical release, "
+          "cancel after release, missing trigger/release and the original kind= "
+          "mutation conflict are rejected", flush=True)
+
+
 def action(text, mode, interval):
     result = dict(type="type_text", text=text)
     if mode == "keys":
@@ -444,7 +608,6 @@ def run(aad, helper, out, group):
                     print(f"FAIL {case}: fixture exception in diagnostics.log", file=sys.stderr, flush=True)
 
         # --- Timed (human-like) typing acceptance group ---
-        TIMED_PLANNER = 2
         assert group != "timed" or plan_probe, "--plan-probe is required for --group timed"
         plan_cache = {}
 
@@ -472,39 +635,6 @@ def run(aad, helper, out, group):
                 spec["mode"] = mode
             return spec
 
-        def timed_keys(rows, target=TARGET):
-            return [row for row in rows if row["kind"] in {"key_down", "key_up"}
-                    and row["key"] not in {"Shift_L", "Shift_R"} and row.get("target") == target]
-
-        def timed_measure(rows, plan, target=TARGET):
-            keys = timed_keys(rows, target)
-            # A key press without its release (or a release without its press)
-            # must fail the sample rather than be silently dropped.
-            assert len(keys) % 2 == 0, ("unpaired key events", keys)
-            down, up = keys[::2], keys[1::2]
-            for press, release in zip(down, up):
-                assert press["kind"] == "key_down" and release["kind"] == "key_up", keys
-                assert press["keycode"] == release["keycode"] and press["key"] == release["key"], keys
-            planned = plan["strokes"]
-            assert len(down) == len(planned), ("event/plan stroke mismatch", len(down), len(planned), keys)
-            holds = [release["x_time_ms"] - press["x_time_ms"] for press, release in zip(down, up)]
-            gaps = [later["x_time_ms"] - earlier["x_time_ms"] for earlier, later in zip(down, down[1:])]
-            planned_holds = [stroke["hold_ms"] for stroke in planned]
-            planned_gaps = [planned[index + 1]["down_at_ms"] - planned[index]["down_at_ms"]
-                            for index in range(len(planned) - 1)]
-            # Each GTK hold tracks the planned hold. The helper waits after the
-            # confirmed down burst, so it can only overshoot by transport cost.
-            for actual, expected in zip(holds, planned_holds):
-                assert abs(actual - expected) <= 20, ("hold outside plan ±20 ms", holds, planned_holds)
-            # A delayed proof or client acknowledgement shifts the schedule
-            # forward; the next down never comes before the planned interval.
-            for actual, expected in zip(gaps, planned_gaps):
-                assert actual >= expected - 2, ("gap below plan", gaps, planned_gaps)
-            # A fixed rhythm repeats one interval; the human plan must vary.
-            if len(gaps) >= 2:
-                assert max(gaps) - min(gaps) >= 5, ("fixed rhythm", gaps)
-            return keys, holds, gaps
-
         def timed_receipt(backend, plan, *, requested, applied, reason, seed=None):
             timing = backend.get("input_timing")
             assert timing is not None, backend
@@ -531,15 +661,6 @@ def run(aad, helper, out, group):
             # The helper holds each key for real, unlike the near-zero fixed taps.
             assert measured["min"] >= 40, timing
             return timing
-
-        def timed_event_receipt(timing, holds, gaps):
-            """The helper's measured bounds must agree with GTK's own events."""
-            measured, measured_gaps = timing["measured_hold_ms"], timing["measured_gap_ms"]
-            assert abs(measured["min"] - min(holds)) <= 25, (measured, holds)
-            assert abs(measured["max"] - max(holds)) <= 25, (measured, holds)
-            if gaps:
-                assert abs(measured_gaps["min"] - min(gaps)) <= 25, (measured_gaps, gaps)
-                assert abs(measured_gaps["max"] - max(gaps)) <= 25, (measured_gaps, gaps)
 
         def timed_readback(case):
             def after_reset(role):
@@ -745,24 +866,6 @@ def run(aad, helper, out, group):
             assert "BackSpace" not in names, names
             print(f"PASS {case}: stopped before backspace, field kept {expected!r}", flush=True)
 
-        def timed_trigger_between(owner, sink, key):
-            """The focus switch must fire after the key press and before release."""
-            trigger = next((index for index, row in enumerate(owner) if row["kind"] == "focus_trigger"), None)
-            assert trigger is not None, ("missing focus trigger", owner)
-            down = next((index for index, row in enumerate(owner)
-                         if row["kind"] == "key_down" and row["key"] == key), None)
-            assert down is not None and down < trigger, ("trigger before the key press", owner)
-            up = next((index for index, row in enumerate(owner)
-                       if row["kind"] == "key_up" and row["key"] == key), None)
-            if up is None:
-                released = next((row for row in sink
-                                 if row["kind"] == "key_up" and row["key"] == key), None)
-                assert released is not None, ("missing key release", owner, sink)
-                assert owner[trigger]["monotonic_ns"] < released["monotonic_ns"], \
-                    ("trigger after the key release", owner, sink)
-            else:
-                assert trigger < up, ("trigger after the key release", owner)
-
         def timed_focus_hold(case, switch, *, when="down"):
             text = SAMPLES[0]
             # Switch on the first real character, never on Shift, so the target
@@ -793,7 +896,7 @@ def run(aad, helper, out, group):
         def held_stroke(role, case):
             keys = [row for row in rows(role, case) if row["kind"] in {"key_down", "key_up"}
                     and row["key"] not in {"Shift_L", "Shift_R"}]
-            return bool(keys) and keys[-1]["kind"] == "key_down"
+            return keys[-1]["keycode"] if keys and keys[-1]["kind"] == "key_down" else None
 
         def timed_cancel(case):
             text = SAMPLES[0]
@@ -801,7 +904,17 @@ def run(aad, helper, out, group):
             pending = mcp.tool("act", wait=False, request_id=case, target=observe(),
                                action=timed_action(text, "keys", speed=1.0, seed=42, typo=False),
                                timeout_ms=10000)
-            until(lambda: held_stroke("owner", case), "a held key")
+
+            def cancel_when_held():
+                keycode = held_stroke("owner", case)
+                if keycode is None or keycode not in x11.keys_down():
+                    return None
+                return keycode
+
+            keycode = until(cancel_when_held, "a physically held key", seconds=10)
+            held = x11.keys_down()
+            require_cancel_held(keycode, held)
+            emit(checks, "cancel_key_state", case=case, keycode=keycode, keys_down=held)
             mcp.send("notifications/cancelled", {"requestId": pending}, notification=True)
             reply = mcp.recv(pending)
             error, details = reply["error"], reply["error"]["details"]
@@ -868,61 +981,8 @@ def run(aad, helper, out, group):
             emit(checks, "surfaces", help=help_text, act_schema=tools["control_act"]["inputSchema"])
             print("PASS timed-surfaces: CLI help and MCP act schema expose both timing shapes", flush=True)
 
-        def timed_pairing_self_test(case):
-            """The pairing checks must reject bad event streams, not just accept good ones."""
-            plan = {"version": TIMED_PLANNER, "strokes": [
-                {"ch": "a", "down_at_ms": 0, "hold_ms": 100, "role": "text"},
-                {"ch": "b", "down_at_ms": 200, "hold_ms": 110, "role": "text"},
-                {"ch": "c", "down_at_ms": 430, "hold_ms": 120, "role": "text"},
-            ]}
-
-            def key(kind, name, t):
-                return {"kind": kind, "key": name, "keycode": 10, "x_time_ms": t, "target": TARGET}
-
-            def must_fail(what, test):
-                try:
-                    test()
-                except AssertionError:
-                    return
-                raise AssertionError(f"the pairing check accepted {what}")
-
-            good = [key("key_down", "a", 0), key("key_up", "a", 100),
-                    key("key_down", "b", 200), key("key_up", "b", 310),
-                    key("key_down", "c", 430), key("key_up", "c", 550)]
-            timed_measure(good, plan)
-            must_fail("a fixed rhythm", lambda: timed_measure(
-                [key("key_down", "a", 0), key("key_up", "a", 100),
-                 key("key_down", "b", 200), key("key_up", "b", 300),
-                 key("key_down", "c", 400), key("key_up", "c", 500)], plan))
-            must_fail("a hold outside the plan", lambda: timed_measure(
-                [key("key_down", "a", 0), key("key_up", "a", 150),
-                 key("key_down", "b", 200), key("key_up", "b", 310),
-                 key("key_down", "c", 430), key("key_up", "c", 550)], plan))
-            must_fail("a gap below the plan", lambda: timed_measure(
-                [key("key_down", "a", 0), key("key_up", "a", 100),
-                 key("key_down", "b", 100), key("key_up", "b", 210),
-                 key("key_down", "c", 430), key("key_up", "c", 550)], plan))
-            must_fail("a missing key release", lambda: timed_measure(good[:-1], plan))
-            must_fail("a receipt that disagrees with the events", lambda: timed_event_receipt(
-                {"measured_hold_ms": {"min": 50, "max": 130},
-                 "measured_gap_ms": {"min": 190, "max": 200}}, [100, 110, 120], [200, 200]))
-            trigger = [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5},
-                       key("key_up", "a", 100)]
-            timed_trigger_between(trigger, [], "a")
-            must_fail("a missing focus trigger", lambda: timed_trigger_between(
-                [key("key_down", "a", 0), key("key_up", "a", 100)], [], "a"))
-            must_fail("a trigger after the release", lambda: timed_trigger_between(
-                [key("key_down", "a", 0), key("key_up", "a", 100),
-                 {"kind": "focus_trigger", "monotonic_ns": 200}], [], "a"))
-            must_fail("a missing release around the trigger", lambda: timed_trigger_between(
-                [key("key_down", "a", 0), {"kind": "focus_trigger", "monotonic_ns": 5}], [], "a"))
-            self_test_mutation_event()
-            print("PASS timed-pairing-self-test: fixed rhythm, hold/gap drift, missing trigger, "
-                  "trigger after release, missing release and the original kind= mutation "
-                  "conflict are rejected", flush=True)
-
         def timed_group():
-            check("timed-pairing-self-test", timed_pairing_self_test)
+            check("timed-pairing-self-test", lambda _case: pairing_self_test())
             check("timed-surfaces", lambda _case: timed_surfaces())
             for via in ("cli", "control", "mcp", "steps", "saved", "recipe"):
                 check(f"timed-public-{via}", timed_complete, SAMPLES[0], "keys", via=via,
@@ -1008,6 +1068,8 @@ if __name__ == "__main__":
             assert os.environ[current] != os.environ[caller], current
         assert os.environ["DISPLAY"] != ":10"
         run(sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5])
+    elif sys.argv[1:2] == ["self-test"]:
+        pairing_self_test()
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("aad", type=Path)
