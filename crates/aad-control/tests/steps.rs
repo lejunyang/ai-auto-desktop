@@ -436,6 +436,46 @@ fn read_step_reports_the_field_that_did_not_match() {
 }
 
 #[test]
+fn a_presence_wait_that_runs_out_names_the_condition_and_budget() {
+    let (session, _) = session();
+    let step: Step = serde_json::from_value(json!({
+        "id":"wait_validation","app":{"provider":"fixture","title":"notes"},
+        "read":[{"as":"validation_complete","locator":{"name":"Saved"},"property":"present"}],
+        "expect":{"validation_complete":true},"within_ms":250
+    }))
+    .unwrap();
+    let failure = steps::perform(&session, &step, &Map::new(), Duration::from_secs(5)).unwrap_err();
+    assert_eq!(failure.code, "STEP.CHECK_FAILED");
+    assert_eq!(
+        failure.message,
+        "wait_validation 等待「Saved」出现，250 毫秒内未满足"
+    );
+    let wait = &failure.details["wait"];
+    assert_eq!(wait["reason"], "timeout");
+    assert_eq!(wait["budget_ms"], 250);
+    assert_eq!(wait["field"], "validation_complete");
+    assert_eq!(wait["locator"], json!({"name": "Saved"}));
+    assert_eq!(wait["property"], "present");
+    assert_eq!(wait["expected"], true);
+
+    // Without a budget this is one assertion, not a wait that ran out, so it
+    // keeps its original diagnosis.
+    let once: Step = serde_json::from_value(json!({
+        "id":"assert_validation","app":{"provider":"fixture","title":"notes"},
+        "read":[{"as":"validation_complete","locator":{"name":"Saved"},"property":"present"}],
+        "expect":{"validation_complete":true}
+    }))
+    .unwrap();
+    let failure = steps::perform(&session, &once, &Map::new(), Duration::from_secs(5)).unwrap_err();
+    assert_eq!(failure.code, "STEP.CHECK_FAILED");
+    assert_eq!(
+        failure.message,
+        "field validation_complete did not match the expected value"
+    );
+    assert!(failure.details.is_empty());
+}
+
+#[test]
 fn read_steps_preserve_their_contract_when_saved() {
     let read: Step = serde_json::from_value(json!({
         "app":{"provider":"fixture"},"id":"receipt",
