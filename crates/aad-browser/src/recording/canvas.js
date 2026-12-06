@@ -16,7 +16,7 @@
       seen.set(canvas,null); visibility.observe(canvas);
     }
   };
-  listen('scroll',refresh);
+  listen(document, 'scroll', refresh);
   visualViewport?.addEventListener('resize',refresh);
   visualViewport?.addEventListener('scroll',refresh);
   const pseudoPaints = el => ['::before','::after'].some(p=>!['none','normal'].includes(getComputedStyle(el,p).content));
@@ -39,7 +39,7 @@
     }
     return {box,scaledTransform};
   };
-  for (const type of ['pointerover','pointerdown']) listen(type, event => {
+  for (const type of ['pointerover','pointerdown']) listen(document, type, event => {
     const canvas = targetOf(event);
     if (event.isTrusted && canvas?.tagName === 'CANVAS') watch(canvas);
   });

@@ -16,8 +16,8 @@ const script=source('observer.js').replace('/*AAD_NAMING*/',source('naming.js'))
 const NodeFilter={SHOW_ELEMENT:1,SHOW_TEXT:4};
 const createTreeWalker=root=>{let done=!root.textContent;return {nextNode:()=>done?null:(done=true,{nodeValue:root.textContent})};};
 test('preserve action order, repeated clicks and distinct unlabeled fields; bound the queue',()=>{
-  const handlers=new Map();
-  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},NodeFilter,location:{href:'fixture'},performance,Date,Math};
+  const handlers=new Map();const windowHandlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},addEventListener:(n,f)=>windowHandlers.set(n,f),removeEventListener:()=>{},NodeFilter,location:{href:'fixture'},performance,Date,Math};
   vm.runInNewContext(script,context);
   const input=value=>({tagName:'INPUT',type:'text',value,getAttribute:()=>null});
   const first=input('alice'), second=input('bob'), button={tagName:'BUTTON',textContent:'submit',getAttribute:()=>null};
@@ -37,8 +37,8 @@ test('preserve action order, repeated clicks and distinct unlabeled fields; boun
 });
 
 test('a press intent links the click that concludes it without adding a step',()=>{
-  const handlers=new Map();
-  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},NodeFilter,location:{href:'fixture'},performance,PointerEvent:function(){}};
+  const handlers=new Map();const windowHandlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},addEventListener:(n,f)=>windowHandlers.set(n,f),removeEventListener:()=>{},NodeFilter,location:{href:'fixture'},performance,PointerEvent:function(){}};
   vm.runInNewContext(script,context);
   const button={tagName:'BUTTON',textContent:'go',getAttribute:()=>null};
   const fire=(name,extra={})=>handlers.get(name)({target:button,type:name,isTrusted:true,detail:1,...extra});
@@ -53,8 +53,8 @@ test('a press intent links the click that concludes it without adding a step',()
 });
 
 test('a cancelled press is aborted and does not link a later click',()=>{
-  const handlers=new Map();
-  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},NodeFilter,location:{href:'fixture'},performance,PointerEvent:function(){}};
+  const handlers=new Map();const windowHandlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},addEventListener:(n,f)=>windowHandlers.set(n,f),removeEventListener:()=>{},NodeFilter,location:{href:'fixture'},performance,PointerEvent:function(){}};
   vm.runInNewContext(script,context);
   const button={tagName:'BUTTON',textContent:'go',getAttribute:()=>null};
   const fire=(name,extra={})=>handlers.get(name)({target:button,type:name,isTrusted:true,detail:1,...extra});
@@ -70,8 +70,8 @@ test('a cancelled press is aborted and does not link a later click',()=>{
 });
 
 test('an Enter activation binds its intent before the completion event',()=>{
-  const handlers=new Map();
-  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},NodeFilter,location:{href:'fixture'},performance};
+  const handlers=new Map();const windowHandlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},addEventListener:(n,f)=>windowHandlers.set(n,f),removeEventListener:()=>{},NodeFilter,location:{href:'fixture'},performance};
   vm.runInNewContext(script,context);
   const field={tagName:'INPUT',type:'text',value:'q',getAttribute:()=>null};
   const key=(name,extra={})=>handlers.get(name)({target:field,type:name,isTrusted:true,key:'Enter',isComposing:false,repeat:false,...extra});
@@ -85,16 +85,24 @@ test('an Enter activation binds its intent before the completion event',()=>{
 });
 
 test('message receipts keep only source relationship and timing',()=>{
-  const handlers=new Map();
-  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker,body:{}},NodeFilter,location:{href:'fixture'},performance};
+  const handlers=new Map();const windowHandlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker,body:{}},addEventListener:(n,f)=>windowHandlers.set(n,f),removeEventListener:()=>{},NodeFilter,location:{href:'fixture'},performance};
   vm.runInNewContext(script,context);
-  const post=extra=>handlers.get('message')({isTrusted:true,origin:'https://example.test',source:null,data:'secret',...extra});
-  post({source:vm.runInNewContext('globalThis',context)});
+  // `message` dispatches to Window, never to document; the receipt must come
+  // from the window listener.
+  assert.equal(handlers.get('message'),undefined);
+  const self=vm.runInNewContext('globalThis',context);
+  const parentWindow={};
+  context.parent=parentWindow;
+  const post=extra=>windowHandlers.get('message')({isTrusted:true,origin:'https://example.test',source:null,data:'secret',...extra});
+  post({source:self});
+  post({source:{parent:self}});
+  post({source:parentWindow});
   post({source:{}});
+  post({source:null});
   const events=context.__aadCdp.takeReport().events;
-  assert.equal(events.map(e=>e.kind).join(','),'message,message');
-  assert.equal(events[0].source_status,'same_window');
-  assert.equal(events[1].source_status,'other_window');
+  assert.equal(events.map(e=>e.kind).join(','),'message,message,message,message,message');
+  assert.deepEqual(Array.from(events,e=>e.source_status),['same_window','child_window','parent_window','other_window','unavailable']);
   assert.equal(events[0].origin,'https://example.test');
   assert.equal(events[0].data,undefined);
   assert.ok(!JSON.stringify(events).includes('secret'));
@@ -102,8 +110,8 @@ test('message receipts keep only source relationship and timing',()=>{
 });
 
 test('file outcomes never inspect file data or use post-selection names',()=>{
-  const handlers=new Map();
-  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),createTreeWalker},NodeFilter,location:{href:'fixture'},performance};
+  const handlers=new Map();const windowHandlers=new Map();
+  const context={document:{addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:()=>{},createTreeWalker},addEventListener:(n,f)=>windowHandlers.set(n,f),removeEventListener:()=>{},NodeFilter,location:{href:'fixture'},performance};
   vm.runInNewContext(script,context);
   let label='Attachment';
   const files={length:0,get 0(){throw Error('inspected selected file');}};

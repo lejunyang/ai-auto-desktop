@@ -937,6 +937,13 @@ impl Recorder {
             "at_ms":action["at_ms"],"monotonic_ms":action["monotonic_ms"],
             "time_origin_ms":action["time_origin_ms"]
         });
+        // The sending document identity is only readable for same-origin
+        // senders; cross-origin sends leave it absent instead of guessing.
+        if let Some(source_document) = action["source_document_id"].as_str() {
+            if !source_document.is_empty() {
+                record["source_document_id"] = json!(source_document);
+            }
+        }
         let document = record["document_id"].as_str().unwrap_or("").to_string();
         if let Some(origin) = record["time_origin_ms"].as_f64() {
             let clock_ms = origin + record["monotonic_ms"].as_f64().unwrap_or(0.0);
@@ -1958,16 +1965,28 @@ impl Recorder {
             .collect()
     }
 
-    /// Whether a cross-frame message receipt arrived just before this request,
-    /// which is the only passive support we accept for a cross-frame action.
-    /// Only the interval captured at receipt is used; a later live mapping is
-    /// not allowed to create new evidence.
+    /// Whether a cross-window message receipt arrived in this request's frame
+    /// just before the request. `message` dispatches to Window, so the receipt
+    /// is recorded in the receiving frame; a request can only be explained by a
+    /// message delivered to the frame that made it. A self-message or an
+    /// unattributable source is not cross-frame evidence. Only the interval
+    /// captured at receipt is used; a later live mapping is not allowed to
+    /// create new evidence.
     fn nearby_message(&self, page: &str, frame: &str, lo_ms: f64, hi_ms: f64) -> bool {
         self.message_receipts.iter().any(|message| {
             if message["page_id"].as_str() != Some(page) {
                 return false;
             }
-            if message["frame_id"].as_str() == Some(frame) {
+            // The receipt must belong to the frame that made the request.
+            if message["frame_id"].as_str() != Some(frame) {
+                return false;
+            }
+            // The sender must be a different window: same-window posts and
+            // missing sources are not cross-frame support.
+            if !matches!(
+                message["source_status"].as_str(),
+                Some("child_window" | "parent_window" | "other_window" | "cross_origin")
+            ) {
                 return false;
             }
             let (Some(mlo), Some(mhi)) = (
@@ -1976,7 +1995,11 @@ impl Recorder {
             ) else {
                 return false;
             };
-            mhi >= lo_ms - attribution::ASYNC_WINDOW_MS && mlo <= hi_ms
+            mhi >= lo_ms - attribution::ASYNC_WINDOW_MS
+                // The page handler and this passive listener run in the same
+                // dispatch, so the receipt can be stamped a hair after the
+                // request started. Allow the clock precision floor, not more.
+                && mlo <= hi_ms + clock::PRECISION_FLOOR_MS
         })
     }
 

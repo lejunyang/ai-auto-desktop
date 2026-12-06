@@ -69,7 +69,10 @@
     dirty = true;
     return event.sequence;
   };
-  const listen = (name, handler) => { document.addEventListener(name, handler, true); listeners.push([name,handler]); };
+  // Keep the actual EventTarget with each handler. Most DOM events bubble to
+  // document, but `message` dispatches to Window only, so cleanup has to remove
+  // the listener from the target it was added to.
+  const listen = (target, name, handler) => { target.addEventListener(name, handler, true); listeners.push([target,name,handler]); };
   const targetOf = event => (event.composedPath?.()[0] || event.target);
   // Resolve the element a press will act on, including a label's control, so an
   // intent and its completion name the same node.
@@ -95,7 +98,7 @@
   const fileTargets = new WeakMap();
   const usedFileTargets = new WeakSet();
   let activation, enter;
-  if (binding) listen(binding + '_save', event => {
+  if (binding) listen(document, binding + '_save', event => {
     const match = /^(start|selected|cancel|failed):([1-9][0-9]{0,14})$/.exec(event.detail);
     if (!match) return;
     globalThis[binding](JSON.stringify({kind:'save_picker',phase:match[1],call:match[2],
@@ -107,7 +110,7 @@
     if (!el.files?.length && !usedFileTargets.has(el)) fileTargets.set(el, describe(el));
     return {...(fileTargets.get(el) || {node_id:id(el),tag:'input',control:{},protected:true}),hidden};
   };
-  listen('click', event => {
+  listen(document, 'click', event => {
     const origin = targetOf(event);
     if (binding && origin?.tagName === 'CANVAS') {
       const evidence = canvasObjects?.click(origin, event, sequence + 1);
@@ -134,7 +137,7 @@
     }
     pointerIntent = null; keyIntent = null;
   });
-  listen('submit', event => { if (event.target?.tagName) emit('submit', event.target, null, event.isTrusted); });
+  listen(document, 'submit', event => { if (event.target?.tagName) emit('submit', event.target, null, event.isTrusted); });
   const onInput = event => {
     const el = targetOf(event);
     if (!el?.tagName || (!['INPUT','TEXTAREA','SELECT'].includes(el.tagName) && !el.isContentEditable)) return;
@@ -149,10 +152,10 @@
     const value = protectedField(el) ? null : String(el.isContentEditable ? (el.innerText || el.textContent || '') : (el.value || ''));
     emit('input', el, value, event.isTrusted, event.type);
   };
-  listen('input', onInput); listen('change', onInput); listen('compositionend', onInput);
-  listen('cancel', event => { if (isFile(targetOf(event))) onInput(event); });
+  listen(document, 'input', onInput); listen(document, 'change', onInput); listen(document, 'compositionend', onInput);
+  listen(document, 'cancel', event => { if (isFile(targetOf(event))) onInput(event); });
   // Enter without a form submit still establishes an ordering boundary.
-  listen('keydown', event => {
+  listen(document, 'keydown', event => {
     const el = targetOf(event);
     enter = null;
     const newlineKey = el?.tagName === 'TEXTAREA' || el?.isContentEditable;
@@ -171,7 +174,7 @@
       if (event.isTrusted) enter = {element:el,sequence:activation.sequence};
     }
   });
-  listen('keyup', event => { if (event.key === 'Enter') enter = null; });
+  listen(document, 'keyup', event => { if (event.key === 'Enter') enter = null; });
   // Press intent starts before the action handler runs, so a request sent from
   // pointerdown can still bind to the click that concludes it.
   const beginPress = event => {
@@ -180,35 +183,54 @@
     if (el?.tagName) pointerIntent = startIntent('pointer', el, event.type);
   };
   if (typeof PointerEvent === 'function') {
-    listen('pointerdown', beginPress);
-    listen('pointercancel', event => {
+    listen(document, 'pointerdown', beginPress);
+    listen(document, 'pointercancel', event => {
       if (!event.isTrusted) return;
       abortIntent(pointerIntent, event.type);
       pointerIntent = null;
     });
   } else {
-    listen('mousedown', beginPress);
+    listen(document, 'mousedown', beginPress);
   }
   // Edit intent covers the first keystroke of an editing segment. Later input
   // events reuse it, so the recorder still merges them into one step.
-  listen('beforeinput', event => {
+  listen(document, 'beforeinput', event => {
     if (!event.isTrusted) return;
     const el = targetOf(event);
     if (!el?.tagName || isFile(el)) return;
     if (!['INPUT','TEXTAREA','SELECT'].includes(el.tagName) && !el.isContentEditable) return;
     if (editIntent?.element !== el) editIntent = startIntent('edit', el, event.type);
   });
-  listen('blur', event => { if (editIntent?.element === targetOf(event)) editIntent = null; });
+  listen(document, 'blur', event => { if (editIntent?.element === targetOf(event)) editIntent = null; });
+  // The receiving window and the sending window are different sides of a
+  // message. Report their relationship so the recorder can require a real
+  // cross-window delivery instead of treating any nearby message as support.
+  // A cross-origin source throws on property access; that itself proves the
+  // sender is a different window.
+  const windowRelation = source => {
+    if (source == null) return 'unavailable';
+    if (source === globalThis) return 'same_window';
+    try {
+      if (source.parent === globalThis) return 'child_window';
+      if (globalThis.parent === source) return 'parent_window';
+    } catch (_) { return 'cross_origin'; }
+    return 'other_window';
+  };
   // Passive cross-frame message receipt: never read message data and never wrap
   // postMessage. Only receive time and a verifiable source relationship are kept.
-  listen('message', event => {
+  // `message` dispatches to Window only, so this listener lives on the window.
+  listen(globalThis, 'message', event => {
     if (!event.isTrusted) return;
     const el = document.body || document.documentElement;
     if (!el) return;
-    const source_status = event.source == null ? 'unavailable' : event.source === globalThis ? 'same_window' : 'other_window';
+    const source_status = windowRelation(event.source);
+    // Same-origin senders may expose the recorder identity of the sending
+    // document. Cross-origin senders throw; leave it absent rather than guess.
+    let source_document_id;
+    try { source_document_id = event.source?.__aadCdp?.documentId; } catch (_) {}
     emit('message', el, null, true, 'message',
       {node_id:null,role:null,name:'',tag:null,control:{},protected:true,value:null},
-      {origin:event.origin, source_status});
+      {origin:event.origin, source_status, ...(source_document_id ? {source_document_id} : {})});
   });
   const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => { dirty = true; }) : null;
   if (binding) observer?.observe(document, {subtree:true,childList:true,attributes:true,characterData:true});
@@ -242,7 +264,7 @@
     canvasProof:canvasObjects?.proof,
     take:()=>queue.splice(0),
     takeReport:()=>{ const report={events:queue.splice(0),dropped}; dropped=0; return report; },
-    stop:()=>{ if (binding) document.dispatchEvent(new Event(binding + '_save_stop')); for (const [name,fn] of listeners) document.removeEventListener(name,fn,true); observer?.disconnect(); canvasObjects?.stop(); queue.length=0; delete globalThis.__aadCdp; }
+    stop:()=>{ if (binding) document.dispatchEvent(new Event(binding + '_save_stop')); for (const [target,name,fn] of listeners) target.removeEventListener(name,fn,true); observer?.disconnect(); canvasObjects?.stop(); queue.length=0; delete globalThis.__aadCdp; }
   };
   return true;
 })()
