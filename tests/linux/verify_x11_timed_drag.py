@@ -136,6 +136,12 @@ def center(node):
     return bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2
 
 
+def contains(bounds, point):
+    x, y = point
+    return (bounds["x"] <= x < bounds["x"] + bounds["width"]
+            and bounds["y"] <= y < bounds["y"] + bounds["height"])
+
+
 def fraction(bounds, point):
     return {"fx": (point[0] - bounds["x"]) / bounds["width"],
             "fy": (point[1] - bounds["y"]) / bounds["height"]}
@@ -1010,7 +1016,8 @@ def main():
 
         def second_dnd_cover(position):
             # A second same-client input-capable DND window must not be skipped
-            # as feedback (D2); the drag refuses and releases in place.
+            # as feedback (D2); the drag refuses and releases in place. For the
+            # target sample the overlay must cover the real release point.
             with fixture_session(control, errors, second_dnd=position) as (fixture, resource):
                 surface, row, slot = anchors(control, resource, f"second-dnd-{position}")
                 place_pointer(surface)
@@ -1020,7 +1027,17 @@ def main():
                     continuous=True, settle=0.3)
                 samples.write(json.dumps({"name": f"second-dnd-{position}",
                                           "reply": response, "trace": trace}) + "\n")
-                verify_interrupted(fixture, response, trace, center(slot), expect_down=True)
+                state = verify_interrupted(fixture, response, trace, center(slot), expect_down=True)
+                rect = state.get("second")
+                assert rect, ("the second DND window reported no input region", state)
+                if position == "destination":
+                    assert contains(rect, center(slot)), \
+                        ("the second DND window misses the release point", rect, center(slot))
+                else:
+                    middle = ((center(row)[0] + center(slot)[0]) // 2,
+                              (center(row)[1] + center(slot)[1]) // 2)
+                    assert contains(rect, middle), \
+                        ("the second DND window misses the held path", rect, middle)
 
         check("second-dnd-over-path", lambda: second_dnd_cover("mid"))
         check("second-dnd-over-target", lambda: second_dnd_cover("destination"))
