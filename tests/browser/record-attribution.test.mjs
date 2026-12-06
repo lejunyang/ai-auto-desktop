@@ -29,6 +29,73 @@ async function until(description,fn,ms=20000) {
 }
 const jsonl=async path=>(await readFile(path,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
 
+test('an iframe request is not stolen by an earlier main-document click', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  const main=`<!doctype html><meta charset="UTF-8"><title>跨frame归属</title>
+<button id="main" type="button">主按钮</button><p id="status">idle</p>
+<iframe id="f" src="/frame" width="420" height="200"></iframe>
+<script>document.getElementById('main').addEventListener('click',()=>{document.getElementById('status').textContent='main';});</script>`;
+  const frame=`<!doctype html><meta charset="UTF-8"><button id="ifr" type="button">ifr提交</button>
+<script>document.getElementById('ifr').addEventListener('click',()=>{parent.fetch('/api/from-iframe',{method:'POST'}).then(r=>r.json()).then(()=>{parent.document.getElementById('status').textContent='iframe';});});</script>`;
+  const requests=[];
+  const server=(req,res)=>{
+    requests.push({method:req.method,url:req.url});
+    if(req.url==='/api/from-iframe'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(req.url==='/frame'?frame:main);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'cross-frame');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const points=await f.cdp.eval(`(()=>{const m=document.getElementById('main').getBoundingClientRect();const frame=document.getElementById('f');const fr=frame.getBoundingClientRect();const b=frame.contentDocument.getElementById('ifr').getBoundingClientRect();return {main:{x:m.left+m.width/2,y:m.top+m.height/2},ifr:{x:fr.left+b.left+b.width/2,y:fr.top+b.top+b.height/2}};})()`);
+    const click=async point=>{
+      await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+      await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    };
+    const started=Date.now();
+    await click(points.main);
+    await delay(100);
+    await click(points.ifr);
+    const gap=Date.now()-started;
+    await until('iframe request',()=>requests.some(r=>r.url==='/api/from-iframe'));
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const request=network.find(r=>r.request?.url?.endsWith('/api/from-iframe'));
+    assert.ok(request,'iframe request must be recorded');
+    assert.equal(request.attribution?.state,'assigned',JSON.stringify(request.attribution));
+    const steps=await jsonl(join(out,'steps.jsonl'));
+    const actions=steps.filter(s=>s.kind==='action');
+    const mainStep=actions.find(s=>s.action?.label==='主按钮'||s.action?.name==='主按钮');
+    const iframeStep=actions.find(s=>s.action?.label==='ifr提交'||s.action?.name==='ifr提交');
+    assert.ok(mainStep&&iframeStep,JSON.stringify(actions.map(s=>s.action)));
+    assert.equal(request.attribution.step_id,iframeStep.id,JSON.stringify(request.attribution));
+    assert.notEqual(request.attribution.step_id,mainStep.id);
+    assert.ok(request.attribution.reasons?.includes('cross_frame'),JSON.stringify(request.attribution));
+    // The two clicks must fall in one short window for the regression to be real.
+    assert.ok(gap<250,`clicks were ${gap}ms apart`);
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('a submit click ties polling to the order POST, not the earlier log POST', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});
