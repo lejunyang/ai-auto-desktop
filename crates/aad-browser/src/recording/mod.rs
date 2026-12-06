@@ -127,6 +127,9 @@ pub struct Recorder {
     network_sequence: u64,
     commands_read: usize,
     started_ms: u64,
+    /// Monotonic base for clock sampling and comparison. Wall clock is only
+    /// used for display fields; a system time jump must not move attribution.
+    mono: Instant,
     stopped: bool,
     interruption: Option<String>,
 }
@@ -155,6 +158,32 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+/// Monotonic milliseconds since the recorder started. Clock samples and the
+/// intervals compared during attribution live on this timeline; the wall clock
+/// above is only for display.
+fn mono_ms(base: Instant) -> f64 {
+    base.elapsed().as_secs_f64() * 1000.0
+}
+/// Translate a persisted clock status string back into its trust level.
+fn clock_trust(status: Option<&str>) -> attribution::ClockTrust {
+    match status {
+        Some("mapped") => attribution::ClockTrust::Mapped,
+        Some("conflict") => attribution::ClockTrust::Conflict,
+        Some("uncertain") => attribution::ClockTrust::Uncertain,
+        Some("stale") => attribution::ClockTrust::Stale,
+        _ => attribution::ClockTrust::Missing,
+    }
+}
+/// Translate a persisted clock status string into the `ClockStatus` used when a
+/// request's own clock could not be mapped.
+fn clock_status(status: Option<&str>) -> clock::ClockStatus {
+    match status {
+        Some("conflict") => clock::ClockStatus::Conflict,
+        Some("uncertain") => clock::ClockStatus::Uncertain,
+        Some("stale") => clock::ClockStatus::Stale,
+        _ => clock::ClockStatus::Missing,
+    }
 }
 fn wire(page: &str, session: &str, request: &str) -> String {
     format!("{page}:{session}:{request}")
@@ -190,15 +219,17 @@ const REQUEST_INPUT_LIMIT: usize = 8192;
 /// The record fields a later attribution revision reads. Keeping only these
 /// avoids retaining response bodies twice while still letting each request be
 /// re-decided from its own time, stack and intent links.
-const REQUEST_INPUT_KEYS: [&str; 13] = [
+const REQUEST_INPUT_KEYS: [&str; 15] = [
     "page_id",
     "session",
     "frame_id",
     "request_id",
     "started_ms",
+    "started_mono_ms",
     "finished_ms",
     "mapped_lo_ms",
     "mapped_hi_ms",
+    "clock_status",
     "source_timestamp",
     "stack_ref",
     "stack_status",
@@ -235,7 +266,8 @@ fn candidate_json(candidates: &[attribution::Candidate]) -> (Vec<Value>, usize) 
             json!({
                 "intent_ref":candidate.intent_ref,
                 "step_id":candidate.step_id,
-                "frame_id":candidate.frame_id
+                "frame_id":candidate.frame_id,
+                "clock":candidate.clock.as_str()
             })
         })
         .collect();
@@ -257,13 +289,14 @@ fn eval(client: &mut Client, session: &str, context: i64, expression: &str) -> R
 }
 
 /// Bracket a page `performance.timeOrigin + performance.now()` read with host
-/// wall-clock samples. The observer timestamps events with the same clock.
+/// monotonic samples. The observer timestamps events with the same clock.
 fn read_perf_clock(
     client: &mut Client,
     session: &str,
     context: i64,
+    base: Instant,
 ) -> Option<(String, clock::ClockSample)> {
-    let before = now() as f64;
+    let before = mono_ms(base);
     let value = eval(
         client,
         session,
@@ -271,7 +304,7 @@ fn read_perf_clock(
         "({o:performance.timeOrigin,n:performance.now(),d:globalThis.__aadCdp?.documentId||null})",
     )
     .ok()?;
-    let after = now() as f64;
+    let after = mono_ms(base);
     let document = value["d"].as_str()?.to_string();
     let origin = value["o"].as_f64()?;
     let performance = value["n"].as_f64()?;
@@ -285,13 +318,14 @@ fn read_perf_clock(
     ))
 }
 
-/// Bracket a CDP `Performance.getMetrics` Timestamp read with host wall clock.
-fn read_cdp_clock(client: &mut Client, session: &str) -> Option<clock::ClockSample> {
-    let before = now() as f64;
+/// Bracket a CDP `Performance.getMetrics` Timestamp read with host monotonic
+/// samples.
+fn read_cdp_clock(client: &mut Client, session: &str, base: Instant) -> Option<clock::ClockSample> {
+    let before = mono_ms(base);
     let metrics = client
         .session_command(session_arg(session), "Performance.getMetrics", json!({}))
         .ok()?;
-    let after = now() as f64;
+    let after = mono_ms(base);
     let seconds = metrics["metrics"]
         .as_array()?
         .iter()
@@ -306,6 +340,11 @@ fn read_cdp_clock(client: &mut Client, session: &str) -> Option<clock::ClockSamp
 }
 
 impl Recorder {
+    /// Current recorder-monotonic milliseconds. Used for every clock sample and
+    /// attribution comparison; never the wall clock.
+    fn host_now(&self) -> f64 {
+        mono_ms(self.mono)
+    }
     pub fn set_stop_reason(&mut self, reason: std::sync::Arc<std::sync::Mutex<Option<String>>>) {
         self.stop_reason = Some(reason);
     }
@@ -381,6 +420,7 @@ impl Recorder {
             network_sequence: 0,
             commands_read: 0,
             started_ms: now(),
+            mono: Instant::now(),
             stopped: false,
             interruption: None,
         };
@@ -420,6 +460,7 @@ impl Recorder {
             "network_redaction":if self.options.redact_network {"enabled"}else{"disabled"},
             "checkpoints":self.options.checkpoints,
             "clock_sources":self.clocks.sources(),
+            "clock":{"timeline":"monotonic_since_recorder_start","base_ms":self.started_ms,"samples_version":self.clocks.version(),"precision_floor_ms":clock::PRECISION_FLOOR_MS,"freshness_ms":clock::FRESHNESS_MS,"samples_per_source":clock::SAMPLES_PER_SOURCE},
             "request_attribution":{
                 "schema":1,
                 "policy_version":attribution::POLICY_VERSION,
@@ -432,6 +473,7 @@ impl Recorder {
     }
 
     fn install(&mut self, index: usize, session: &str) -> Result<()> {
+        let base = self.mono;
         let page = &mut self.pages[index];
         let page_id = page.id.clone();
         page.sessions.insert(session.into());
@@ -519,7 +561,7 @@ impl Recorder {
                 Ok(result) => {
                     if let Some(context) = result["executionContextId"].as_i64() {
                         eval(client, session, context, &script)?;
-                        if let Some(sample) = read_perf_clock(client, session, context) {
+                        if let Some(sample) = read_perf_clock(client, session, context, base) {
                             let _ = self.storage.append(
                                 "evidence/clocks.jsonl",
                                 &json!({"source":"performance","session":session,"document_id":sample.0,
@@ -548,7 +590,7 @@ impl Recorder {
             }
         }
         client.session_command(session_arg(session),"Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe","exclude":false},{"exclude":true}]}))?;
-        if let Some(sample) = read_cdp_clock(client, session) {
+        if let Some(sample) = read_cdp_clock(client, session, base) {
             self.journal_cdp(&page_id, session, sample);
         }
         Ok(())
@@ -573,12 +615,14 @@ impl Recorder {
     /// Refresh bounded clock samples so attribution keeps a recent bracket.
     /// Capped per page so a frame-heavy page cannot stall the event loop.
     fn sample_clocks(&mut self) -> Result<()> {
+        let base = self.mono;
         for index in 0..self.pages.len() {
             let page_id = self.pages[index].id.clone();
             let sessions: Vec<String> =
                 self.pages[index].sessions.iter().take(4).cloned().collect();
             for session in sessions {
-                if let Some(sample) = read_cdp_clock(&mut self.pages[index].client, &session) {
+                if let Some(sample) = read_cdp_clock(&mut self.pages[index].client, &session, base)
+                {
                     self.journal_cdp(&page_id, &session, sample);
                 }
             }
@@ -586,7 +630,7 @@ impl Recorder {
                 self.pages[index].contexts.keys().take(8).cloned().collect();
             for (session, context) in contexts {
                 if let Some(sample) =
-                    read_perf_clock(&mut self.pages[index].client, &session, context)
+                    read_perf_clock(&mut self.pages[index].client, &session, context, base)
                 {
                     self.journal_perf(&session, &sample.0, sample.1);
                 }
@@ -766,6 +810,7 @@ impl Recorder {
             }
             let sequence = action["sequence"].as_u64().unwrap_or(0);
             self.intent_count += 1;
+            let mono_ms = self.host_now();
             let mut record = json!({
                 "ref":format!("intent-{}",self.intent_count),
                 "page_id":page,"session":session,"frame_id":frame,
@@ -773,18 +818,31 @@ impl Recorder {
                 "kind":action["intent_kind"],"phase":"begin","node_id":action["node_id"],
                 "at_ms":action["at_ms"],"monotonic_ms":action["monotonic_ms"],
                 "time_origin_ms":action["time_origin_ms"],"trusted":true,
+                "mono_ms":mono_ms,
                 "step_id":null,"completion_sequence":null
             });
-            if let Some(origin) = record["time_origin_ms"].as_f64() {
-                let clock_ms = origin + record["monotonic_ms"].as_f64().unwrap_or(0.0);
-                if let Ok(mapped) = self
-                    .clocks
-                    .map_perf(session, &document, clock_ms, now() as f64)
-                {
-                    record["mapped_lo_ms"] = json!(mapped.lo_ms);
-                    record["mapped_hi_ms"] = json!(mapped.hi_ms);
+            // Persist the mapping status even when it fails: an intent whose
+            // page clock cannot be mapped stays a candidate locator, never a
+            // trusted interval that could assign a request.
+            let clock_status = match record["time_origin_ms"].as_f64() {
+                Some(origin) => {
+                    let clock_ms = origin + record["monotonic_ms"].as_f64().unwrap_or(0.0);
+                    match self
+                        .clocks
+                        .map_perf_version(session, &document, clock_ms, mono_ms)
+                    {
+                        Ok((mapped, version)) => {
+                            record["mapped_lo_ms"] = json!(mapped.lo_ms);
+                            record["mapped_hi_ms"] = json!(mapped.hi_ms);
+                            record["clock_version"] = json!(version);
+                            "mapped"
+                        }
+                        Err(status) => status.as_str(),
+                    }
                 }
-            }
+                None => clock::ClockStatus::Missing.as_str(),
+            };
+            record["clock_status"] = json!(clock_status);
             self.storage.append("evidence/intent.jsonl", &record)?;
             self.intent_index.insert(
                 intent_key(page, session, &document, sequence),
@@ -866,7 +924,7 @@ impl Recorder {
             let clock_ms = origin + record["monotonic_ms"].as_f64().unwrap_or(0.0);
             if let Ok(mapped) = self
                 .clocks
-                .map_perf(session, &document, clock_ms, now() as f64)
+                .map_perf(session, &document, clock_ms, self.host_now())
             {
                 record["mapped_lo_ms"] = json!(mapped.lo_ms);
                 record["mapped_hi_ms"] = json!(mapped.hi_ms);
@@ -1093,7 +1151,7 @@ impl Recorder {
                                 previous: None,
                             });
                         if let Some(sample) =
-                            read_perf_clock(&mut self.pages[index].client, session, id)
+                            read_perf_clock(&mut self.pages[index].client, session, id, self.mono)
                         {
                             self.journal_perf(session, &sample.0, sample.1);
                         }
@@ -1608,16 +1666,28 @@ impl Recorder {
                 }
                 // Attribution is decided from evidence, not from the nearest
                 // UI step; leave it unassigned until the decision is made.
-                let mut record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":null,"association":"pending","request":req,"initiator":p["initiator"],"has_user_gesture":p["hasUserGesture"],"started_ms":now(),"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
-                // Record the mapped host interval at arrival. The clock map may
-                // be dropped by a later navigation or detach, but this request's
-                // original uncertainty must stay with its own evidence.
-                if let Some(seconds) = p["timestamp"].as_f64() {
-                    if let Ok(mapped) = self.clocks.map_cdp(&page, session, seconds, now() as f64) {
-                        record["mapped_lo_ms"] = json!(mapped.lo_ms);
-                        record["mapped_hi_ms"] = json!(mapped.hi_ms);
+                let started_mono_ms = self.host_now();
+                let mut record = json!({"id":format!("req-{}",self.network_sequence),"page_id":page,"session":session,"request_id":request,"wire_key":key,"frame_id":frame,"loader_id":p["loaderId"],"type":p["type"],"step_id":null,"association":"pending","request":req,"initiator":p["initiator"],"has_user_gesture":p["hasUserGesture"],"started_ms":now(),"started_mono_ms":started_mono_ms as u64,"source_timestamp":p["timestamp"],"source_wall_time":p["wallTime"]});
+                // Record the mapped monotonic interval at arrival. The clock map
+                // may be dropped by a later navigation or detach, but this
+                // request's original uncertainty must stay with its evidence.
+                let clock_status = match p["timestamp"].as_f64() {
+                    Some(seconds) => {
+                        match self
+                            .clocks
+                            .map_cdp(&page, session, seconds, started_mono_ms)
+                        {
+                            Ok(mapped) => {
+                                record["mapped_lo_ms"] = json!(mapped.lo_ms);
+                                record["mapped_hi_ms"] = json!(mapped.hi_ms);
+                                "mapped"
+                            }
+                            Err(status) => status.as_str(),
+                        }
                     }
-                }
+                    None => clock::ClockStatus::Missing.as_str(),
+                };
+                record["clock_status"] = json!(clock_status);
                 // Keep bounded stack evidence beside the request; attribution
                 // reads it later instead of guessing from the nearest step.
                 if let Some(stack) =
@@ -1639,7 +1709,7 @@ impl Recorder {
                         {
                             let times = self.stack_times.entry(fingerprint).or_default();
                             if times.len() < STACK_TIME_SAMPLES {
-                                times.push(record["started_ms"].as_u64().unwrap_or(0));
+                                times.push(started_mono_ms as u64);
                             }
                         }
                     }
@@ -1796,45 +1866,47 @@ impl Recorder {
         Ok(())
     }
 
-    /// Map an intent's source clock onto the recorder timeline. Intents carry
-    /// the page `performance.timeOrigin + performance.now()` value, so they
-    /// share the performance clock; a missing mapping falls back to the
-    /// observer's wall-clock stamp as a zero-width point.
-    fn intent_interval(&self, intent: &Value, host_now: f64) -> (f64, f64) {
+    /// Map an intent's source clock onto the recorder timeline. The interval is
+    /// the one captured when the intent arrived; a missing mapping is reported
+    /// with its status and only locates the candidate, it is never re-derived
+    /// from live clock state at decision time.
+    fn intent_interval(&self, intent: &Value) -> (f64, f64, attribution::ClockTrust) {
         // Reuse the interval captured when the intent arrived, so navigation or
         // detach that drops the live clock map does not change old evidence.
         if let Some((lo, hi)) = intent["mapped_lo_ms"]
             .as_f64()
             .zip(intent["mapped_hi_ms"].as_f64())
         {
-            return (lo, hi);
+            return (lo, hi, attribution::ClockTrust::Mapped);
         }
-        let session = intent["session"].as_str().unwrap_or("");
-        let document = intent["document_id"].as_str().unwrap_or("");
-        if let Some(origin) = intent["time_origin_ms"].as_f64() {
-            let clock_ms = origin + intent["monotonic_ms"].as_f64().unwrap_or(0.0);
-            if let Ok(mapped) = self.clocks.map_perf(session, document, clock_ms, host_now) {
-                return (mapped.lo_ms, mapped.hi_ms);
-            }
-        }
-        let at = intent["at_ms"].as_f64().unwrap_or(host_now);
-        (at, at)
+        // No stored interval: the intent's clock could not be mapped when it
+        // arrived. The arrival monotonic stamp is a candidate locator only.
+        let locator = intent["mono_ms"]
+            .as_f64()
+            .or_else(|| intent["at_ms"].as_f64())
+            .unwrap_or(0.0);
+        (
+            locator,
+            locator,
+            clock_trust(intent["clock_status"].as_str()),
+        )
     }
 
     /// Every intent on this page that could explain a request, with its mapped
     /// begin interval and the step it was linked to (if any).
-    fn intent_candidates(&self, page: &str, host_now: f64) -> Vec<attribution::Candidate> {
+    fn intent_candidates(&self, page: &str) -> Vec<attribution::Candidate> {
         self.intents
             .iter()
             .filter(|intent| intent["page_id"].as_str() == Some(page))
             .map(|intent| {
-                let (lo_ms, hi_ms) = self.intent_interval(intent, host_now);
+                let (lo_ms, hi_ms, clock) = self.intent_interval(intent);
                 attribution::Candidate {
                     intent_ref: intent["ref"].as_str().unwrap_or("").to_string(),
                     step_id: intent["step_id"].as_u64(),
                     frame_id: intent["frame_id"].as_str().unwrap_or("").to_string(),
                     lo_ms,
                     hi_ms,
+                    clock,
                 }
             })
             .collect()
@@ -1842,14 +1914,9 @@ impl Recorder {
 
     /// Whether a cross-frame message receipt arrived just before this request,
     /// which is the only passive support we accept for a cross-frame action.
-    fn nearby_message(
-        &self,
-        page: &str,
-        frame: &str,
-        lo_ms: f64,
-        hi_ms: f64,
-        host_now: f64,
-    ) -> bool {
+    /// Only the interval captured at receipt is used; a later live mapping is
+    /// not allowed to create new evidence.
+    fn nearby_message(&self, page: &str, frame: &str, lo_ms: f64, hi_ms: f64) -> bool {
         self.message_receipts.iter().any(|message| {
             if message["page_id"].as_str() != Some(page) {
                 return false;
@@ -1857,27 +1924,11 @@ impl Recorder {
             if message["frame_id"].as_str() == Some(frame) {
                 return false;
             }
-            // Prefer the interval captured at receipt; a later navigation drops
-            // the live perf map but this receipt's evidence stays valid.
-            let (mlo, mhi) = match message["mapped_lo_ms"]
-                .as_f64()
-                .zip(message["mapped_hi_ms"].as_f64())
-            {
-                Some((lo, hi)) => (lo, hi),
-                None => {
-                    let session = message["session"].as_str().unwrap_or("");
-                    let document = message["document_id"].as_str().unwrap_or("");
-                    let Some(clock_ms) = message["time_origin_ms"]
-                        .as_f64()
-                        .map(|origin| origin + message["monotonic_ms"].as_f64().unwrap_or(0.0))
-                    else {
-                        return false;
-                    };
-                    match self.clocks.map_perf(session, document, clock_ms, host_now) {
-                        Ok(mapped) => (mapped.lo_ms, mapped.hi_ms),
-                        Err(_) => return false,
-                    }
-                }
+            let (Some(mlo), Some(mhi)) = (
+                message["mapped_lo_ms"].as_f64(),
+                message["mapped_hi_ms"].as_f64(),
+            ) else {
+                return false;
             };
             mhi >= lo_ms - attribution::ASYNC_WINDOW_MS && mlo <= hi_ms
         })
@@ -1888,7 +1939,6 @@ impl Recorder {
     /// a bounded, clock-mapped window; anything weaker stays visible.
     fn attribute(&self, record: &mut Value) {
         let page = record["page_id"].as_str().unwrap_or("").to_string();
-        let session = record["session"].as_str().unwrap_or("").to_string();
         let frame = record["frame_id"].as_str().unwrap_or("").to_string();
         let request_ref = record["id"].as_str().unwrap_or("").to_string();
         let evidence: Vec<String> = record["stack_ref"]
@@ -1896,10 +1946,11 @@ impl Recorder {
             .map(str::to_string)
             .into_iter()
             .collect();
-        let host_now = now() as f64;
         // Prefer the interval captured when the request arrived: a later
         // navigation or detach drops the live clock map, but this request's
-        // original mapping is still the evidence it was recorded under.
+        // original mapping is still the evidence it was recorded under. When it
+        // could not be mapped, report the persisted status instead of silently
+        // re-deriving a new result from live state.
         let stored = record["mapped_lo_ms"]
             .as_f64()
             .zip(record["mapped_hi_ms"].as_f64());
@@ -1908,9 +1959,7 @@ impl Recorder {
                 lo_ms: lo,
                 hi_ms: hi,
             })),
-            None => record["source_timestamp"]
-                .as_f64()
-                .map(|seconds| self.clocks.map_cdp(&page, &session, seconds, host_now)),
+            None => Some(Err(clock_status(record["clock_status"].as_str()))),
         };
         let (lo_ms, hi_ms) = match request_time {
             Some(Ok(mapped)) => {
@@ -1923,7 +1972,7 @@ impl Recorder {
                     Some(Err(status)) => status,
                     _ => clock::ClockStatus::Missing,
                 };
-                let candidates = self.intent_candidates(&page, host_now);
+                let candidates = self.intent_candidates(&page);
                 let (list, total) = candidate_json(&candidates);
                 record["attribution"] = json!({
                     "schema":1,"request_ref":request_ref,"state":"unassigned",
@@ -1939,7 +1988,7 @@ impl Recorder {
                 return;
             }
         };
-        let candidates = self.intent_candidates(&page, host_now);
+        let candidates = self.intent_candidates(&page);
         // A call site that already fired before the earliest action on this
         // page and keeps firing is a background template, not this action's
         // work. Counting only repeats after the action would mislabel the
@@ -1965,7 +2014,7 @@ impl Recorder {
             stack_frame: record["stack_frame"].as_str().map(str::to_string),
             gesture: record["has_user_gesture"] == true,
             background,
-            message: self.nearby_message(&page, &frame, lo_ms, hi_ms, host_now),
+            message: self.nearby_message(&page, &frame, lo_ms, hi_ms),
             evidence,
         };
         let decided = match record.get("redirect_root").filter(|root| !root.is_null()) {

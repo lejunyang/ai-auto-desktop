@@ -89,6 +89,11 @@ pub struct ClockMap {
     perf: HashMap<(String, String), Vec<ClockSample>>,
     /// Host time of the newest sample, for freshness.
     newest: HashMap<String, f64>,
+    /// Incremented on every stored sample, so a mapping can name the exact
+    /// clock evidence version it was computed from. A revision that relies on
+    /// later samples can cite a newer version instead of looking identical to
+    /// one derived from live state at decision time.
+    version: u64,
 }
 
 impl ClockMap {
@@ -108,6 +113,7 @@ impl ClockMap {
         Self::remember(self.cdp.entry(key).or_default(), sample);
         self.newest
             .insert(format!("cdp:{page}:{session}"), host_now_ms);
+        self.version += 1;
     }
 
     pub fn add_perf(
@@ -121,6 +127,13 @@ impl ClockMap {
         Self::remember(self.perf.entry(key).or_default(), sample);
         self.newest
             .insert(format!("perf:{session}:{document_id}"), host_now_ms);
+        self.version += 1;
+    }
+
+    /// The version of the clock evidence currently held. Mappings name it so a
+    /// decision can be tied to the samples it was computed from.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Forget every mapping for a page/session, e.g. on detach or clear.
@@ -196,16 +209,32 @@ impl ClockMap {
         clock_ms: f64,
         host_now_ms: f64,
     ) -> Result<MappedTime, ClockStatus> {
+        self.map_perf_version(session, document_id, clock_ms, host_now_ms)
+            .map(|(mapped, _)| mapped)
+    }
+
+    /// Same as [`map_perf`], also returning the clock evidence version the
+    /// interval was computed from.
+    pub fn map_perf_version(
+        &self,
+        session: &str,
+        document_id: &str,
+        clock_ms: f64,
+        host_now_ms: f64,
+    ) -> Result<(MappedTime, u64), ClockStatus> {
         let key = (session.to_string(), document_id.to_string());
         let (lo, hi) = Self::interval(
             self.perf.get(&key),
             self.newest.get(&format!("perf:{session}:{document_id}")),
             host_now_ms,
         )?;
-        Ok(MappedTime {
-            lo_ms: clock_ms + lo,
-            hi_ms: clock_ms + hi,
-        })
+        Ok((
+            MappedTime {
+                lo_ms: clock_ms + lo,
+                hi_ms: clock_ms + hi,
+            },
+            self.version,
+        ))
     }
 }
 
@@ -243,6 +272,18 @@ mod tests {
         assert_eq!(mapped.lo_ms, 1_500.0 + 500.0);
         assert_eq!(mapped.hi_ms, 1_500.0 + 504.0);
         assert!(mapped.half_width_ms() <= PRECISION_FLOOR_MS);
+    }
+
+    #[test]
+    fn a_mapping_names_the_clock_version_it_used() {
+        let mut map = ClockMap::new();
+        assert_eq!(map.version(), 0);
+        map.add_perf("", "d", sample(1_000.0, 1_004.0, 500.0), 1_000.0);
+        let (_, version) = map.map_perf_version("", "d", 510.0, 1_002.0).unwrap();
+        assert_eq!(version, 1);
+        map.add_perf("", "d", sample(1_010.0, 1_014.0, 510.0), 1_010.0);
+        let (_, version) = map.map_perf_version("", "d", 510.0, 1_012.0).unwrap();
+        assert_eq!(version, 2);
     }
 
     #[test]
