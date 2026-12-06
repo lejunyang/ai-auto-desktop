@@ -8,6 +8,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fixture} from './fixture.mjs';
 
 const aad=process.env.AAD_TEST_CLI || resolve('target/debug/aad');
+// Acceptance runs drive a real headed Chromium under an isolated Xvfb display;
+// CI stays headless so the same suite runs without a display.
+const headed=process.env.AAD_TEST_HEADED==='1';
 
 function command(args,env,timeout=60_000) {
   return new Promise(resolve=>{
@@ -41,6 +44,35 @@ async function finalDecision(out,ref){
   assert.ok(group,`no network projection for ${ref}`);
   assert.deepEqual(group.attribution,chosen,`the network projection for ${ref} differs from its highest final revision`);
   return chosen;
+}
+// The part of walkthrough.md that belongs to one step, so a request can be
+// checked under the step it was assigned to and nowhere else.
+function walkthroughSection(text,stepId){
+  const marker=`## ${stepId}. `;
+  const start=text.indexOf(marker);
+  if(start<0) return '';
+  const rest=text.slice(start+marker.length);
+  const next=rest.indexOf('\n## ');
+  return next<0?rest:rest.slice(0,next);
+}
+// The window `decide` applied to this request: its own async window when the
+// initiator chain was captured, otherwise the short window.
+function approvedWindow(start){
+  return {window_ms:start.stack_async===true?2000:250,lo_ms:start.mapped_lo_ms,hi_ms:start.mapped_hi_ms};
+}
+// Whether an intent falls inside the request's approved window, using the same
+// comparison as attribution::decide for a mapped clock (lag 0).
+function inApprovedWindow(intent,start){
+  assert.equal(typeof intent.mapped_lo_ms,'number',JSON.stringify(intent));
+  assert.equal(typeof intent.mapped_hi_ms,'number',JSON.stringify(intent));
+  assert.equal(typeof start.mapped_lo_ms,'number',JSON.stringify(start));
+  assert.equal(typeof start.mapped_hi_ms,'number',JSON.stringify(start));
+  const {window_ms}=approvedWindow(start);
+  return start.mapped_hi_ms>=intent.mapped_lo_ms&&start.mapped_lo_ms<=intent.mapped_hi_ms+window_ms;
+}
+async function writeJson(dir,name,value){
+  await mkdir(dir,{recursive:true});
+  await writeFile(join(dir,name),JSON.stringify(value,null,2));
 }
 async function startRow(out,ref){
   const row=(await evidence(out,'network-requests.jsonl')).find(r=>r.phase==='start'&&r.ref===ref);
@@ -236,24 +268,29 @@ test('an iframe postMessage that makes the main document fetch is attributed to 
   const main=`<!doctype html><meta charset="UTF-8"><title>消息归属</title>
 <p id="status">idle</p><iframe id="f" src="/frame" width="420" height="200"></iframe>
 <script>
+  window.__log=[];
   window.addEventListener('message',()=>{
+    window.__log.push({kind:'message',at:performance.now()});
+    window.__log.push({kind:'fetch',at:performance.now()});
     fetch('/api/from-message',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='fetched';});
   });
 </script>`;
   const frame=`<!doctype html><meta charset="UTF-8"><button id="ifr" type="button">ifr消息</button>
-<script>document.getElementById('ifr').addEventListener('click',()=>{parent.postMessage({go:true},'*');});</script>`;
+<script>document.getElementById('ifr').addEventListener('click',()=>{parent.__log.push({kind:'click',at:parent.performance.now()});parent.postMessage({go:true},'*');});</script>`;
   const requests=[];
   const server=(req,res)=>{
-    requests.push({method:req.method,url:req.url});
+    requests.push({method:req.method,url:req.url,at:Date.now()});
     if(req.url==='/api/from-message'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
     res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
     res.end(req.url==='/frame'?frame:main);
   };
-  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],{headed});
   let recorder;
+  const evidenceDir=process.env.AAD_TEST_EVIDENCE_DIR;
+  let out;
   try {
     env.AAD_CDP_PORT=String(f.port);
-    const out=join(env.AAD_RECORDINGS_DIR,'postmessage');
+    out=join(env.AAD_RECORDINGS_DIR,'postmessage');
     recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
     await until('recorder ready',async()=>{
       const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
@@ -268,6 +305,7 @@ test('an iframe postMessage that makes the main document fetch is attributed to 
     await ok(['browser','record','stop','--out',out],env);
     const result=await recorder;recorder=undefined;
     assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const pageLog=await f.cdp.eval('window.__log');
     const steps=await jsonl(join(out,'steps.jsonl'));
     const actions=steps.filter(s=>s.kind==='action');
     const iframeStep=actions.find(s=>s.action?.label==='ifr消息'||s.action?.name==='ifr消息');
@@ -275,26 +313,60 @@ test('an iframe postMessage that makes the main document fetch is attributed to 
     const network=await jsonl(join(out,'evidence','network.jsonl'));
     const request=network.find(r=>r.request?.url?.endsWith('/api/from-message'));
     assert.ok(request,'the main-document request must be recorded');
-    assert.equal(request.attribution?.state,'assigned',JSON.stringify(request.attribution));
-    assert.equal(request.attribution?.step_id,iframeStep.id,JSON.stringify(request.attribution));
-    assert.ok(request.attribution?.reasons?.includes('cross_frame'),JSON.stringify(request.attribution));
-    assert.ok(request.attribution?.reasons?.includes('message_receipt'),JSON.stringify(request.attribution));
-    // The decision must name the specific receipt it relied on, not just a time.
-    assert.ok(request.attribution?.message_ref,JSON.stringify(request.attribution));
+    const start=await startRow(out,request.id);
+    const intents=await jsonl(join(out,'evidence','intent.jsonl'));
+    const iframeIntent=beginIntentFor(intents,iframeStep.id);
+    assert.ok(iframeIntent,'the iframe click intent must be persisted');
     const messages=await jsonl(join(out,'evidence','messages.jsonl'));
-    const receipt=messages.find(m=>m.ref===request.attribution.message_ref);
-    assert.ok(receipt,'the cited message ref must be a recorded receipt');
-    assert.equal(receipt.source_status,'child_window',JSON.stringify(receipt));
-    // The request's own initiator must name the postMessage parent that
-    // supports the association; a nearby receipt alone is not enough.
     const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
     const initiator=stacks.find(s=>s.ref===request.stack_ref);
     assert.ok(initiator,'the request must point at its own initiator');
+    const decision=await finalDecision(out,request.id);
+    // Independent page/server truth: the click, the message and the request
+    // happened once and in that order.
+    assert.equal(requests.filter(r=>r.url==='/api/from-message').length,1,JSON.stringify(requests));
+    const kinds=pageLog.map(entry=>entry.kind);
+    assert.deepEqual(kinds,['click','message','fetch'],JSON.stringify(pageLog));
+    // The iframe click is inside the request's approved window, so the message
+    // branch (not a coincidental same-frame action) is what must explain it.
+    assert.ok(inApprovedWindow(iframeIntent,start),JSON.stringify({iframeIntent,window:approvedWindow(start)}));
+    assert.equal(decision.state,'assigned',JSON.stringify(decision));
+    assert.equal(decision.step_id,iframeStep.id,JSON.stringify(decision));
+    assert.ok(decision.reasons?.includes('cross_frame'),JSON.stringify(decision));
+    assert.ok(decision.reasons?.includes('message_receipt'),JSON.stringify(decision));
+    // The decision must name the specific receipt it relied on, not just a time.
+    assert.ok(decision.message_ref,JSON.stringify(decision));
+    // The cited intent must be one of the decision's own candidates.
+    assert.ok((decision.candidates??[]).some(c=>c.intent_ref===iframeIntent.ref&&c.step_id===iframeStep.id),
+      JSON.stringify(decision.candidates));
+    const receipt=messages.find(m=>m.ref===decision.message_ref);
+    assert.ok(receipt,'the cited message ref must be a recorded receipt');
+    assert.equal(receipt.source_status,'child_window',JSON.stringify(receipt));
+    // The receipt's sender document and the initiator's sending frame must both
+    // be the iframe action that posted the message.
+    assert.equal(receipt.source_document_id,iframeIntent.document_id,JSON.stringify({receipt,iframeIntent}));
     assert.equal(initiator.message,true,'the initiator must name a postMessage dispatch');
     assert.equal(initiator.source,'async',JSON.stringify(initiator));
+    assert.equal(initiator.message_frame,iframeIntent.frame_id,JSON.stringify({initiator,iframeIntent}));
+    if(evidenceDir){
+      await writeJson(evidenceDir,'observations.json',{
+        head:process.env.AAD_TEST_HEAD||null,aad,aad_sha256:process.env.AAD_TEST_SHA256||null,
+        headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
+        flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+        server_requests:requests,page_log:pageLog,start_row:start,approved_window:approvedWindow(start),
+      });
+      await writeJson(evidenceDir,'intents.json',intents);
+      await writeJson(evidenceDir,'messages.json',messages);
+      await writeJson(evidenceDir,'initiator.json',stacks);
+      await writeJson(evidenceDir,'decision.json',decision);
+    }
   } finally {
     if(recorder) await recorder;
     await f.close();
+    if(evidenceDir&&out){
+      await mkdir(evidenceDir,{recursive:true});
+      await cp(out,join(evidenceDir,'recording'),{recursive:true,force:true});
+    }
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
@@ -791,32 +863,37 @@ test('a self-message to the main window does not take a nearby iframe message', 
   // receipt must not be treated as the trigger.
   const b=`<!doctype html><meta charset="UTF-8"><button id="notify" type="button"
     style="position:absolute;left:20px;top:20px;width:140px;height:44px">通知</button>
-<script>document.getElementById('notify').addEventListener('click',()=>{parent.postMessage({note:true},'*');});</script>`;
+<script>document.getElementById('notify').addEventListener('click',()=>{parent.__log.push({kind:'notify_click',at:parent.performance.now()});parent.postMessage({note:true},'*');});</script>`;
   const main=`<!doctype html><meta charset="UTF-8"><title>自身消息归属</title>
 <button id="save" type="button">保存</button><p id="status">idle</p>
 <iframe id="b" src="/b" width="300" height="160"></iframe>
 <script>
+  window.__log=[];
   window.addEventListener('message',event=>{
+    window.__log.push({kind:'message',task:(event.data&&event.data.task)||null,at:performance.now()});
     if(event.data&&event.data.task==='save'){
+      window.__log.push({kind:'fetch',at:performance.now()});
       fetch('/api/from-self',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
     }else{
       document.getElementById('status').textContent='notified';
     }
   });
-  document.getElementById('save').addEventListener('click',()=>{window.postMessage({task:'save'},'*');});
+  document.getElementById('save').addEventListener('click',()=>{window.__log.push({kind:'save_click',at:performance.now()});window.postMessage({task:'save'},'*');});
 </script>`;
   const requests=[];
   const server=(req,res)=>{
-    requests.push({method:req.method,url:req.url});
+    requests.push({method:req.method,url:req.url,at:Date.now()});
     if(req.url==='/api/from-self'){req.resume();req.on('end',()=>{res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
     res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
     res.end(req.url==='/b'?b:main);
   };
-  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],{headed});
   let recorder;
+  const evidenceDir=process.env.AAD_TEST_EVIDENCE_DIR;
+  let out;
   try {
     env.AAD_CDP_PORT=String(f.port);
-    const out=join(env.AAD_RECORDINGS_DIR,'self-message');
+    out=join(env.AAD_RECORDINGS_DIR,'self-message');
     recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
     await until('recorder ready',async()=>{
       const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
@@ -829,8 +906,10 @@ test('a self-message to the main window does not take a nearby iframe message', 
     await press(points.notify);
     await release(points.notify);
     await until('message handled',()=>f.cdp.eval("document.getElementById('status').textContent==='notified'"));
-    // A clear gap keeps the iframe receipt nearby but older than the click.
-    await delay(250);
+    // Keep the iframe receipt clearly before the save click, but well inside
+    // the short 250ms window, so both actions are candidates no matter whether
+    // the request's own async chain was captured.
+    await delay(60);
     await press(points.save);
     await release(points.save);
     await until('main request',()=>requests.some(r=>r.url==='/api/from-self'));
@@ -838,6 +917,7 @@ test('a self-message to the main window does not take a nearby iframe message', 
     await ok(['browser','record','stop','--out',out],env);
     const result=await recorder;recorder=undefined;
     assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+    const pageLog=await f.cdp.eval('window.__log');
     const steps=await jsonl(join(out,'steps.jsonl'));
     const actions=steps.filter(s=>s.kind==='action');
     const notifyStep=actions.find(s=>s.action?.label==='通知'||s.action?.name==='通知');
@@ -846,24 +926,89 @@ test('a self-message to the main window does not take a nearby iframe message', 
     const network=await jsonl(join(out,'evidence','network.jsonl'));
     const group=network.find(r=>r.request?.url?.endsWith('/api/from-self'));
     assert.ok(group,'the main-document request must be recorded');
+    const start=await startRow(out,group.id);
+    const intents=await jsonl(join(out,'evidence','intent.jsonl'));
+    const notifyIntent=beginIntentFor(intents,notifyStep.id);
+    const saveIntent=beginIntentFor(intents,saveStep.id);
+    assert.ok(notifyIntent&&saveIntent,JSON.stringify(intents));
+    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
+    const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
+    const initiator=stacks.find(s=>s.ref===group.stack_ref);
+    assert.ok(initiator,'the request must point at its own initiator');
+    // Persist the raw page/server truth before any verdict, so a failing
+    // pre-fix build still leaves its times and the approved window.
+    if(evidenceDir){
+      await writeJson(evidenceDir,'observations.json',{
+        head:process.env.AAD_TEST_HEAD||null,aad,aad_sha256:process.env.AAD_TEST_SHA256||null,
+        headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
+        flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+        server_requests:requests,page_log:pageLog,start_row:start,approved_window:approvedWindow(start),
+        notify_intent:notifyIntent,save_intent:saveIntent,
+      });
+      await writeJson(evidenceDir,'intents.json',intents);
+      await writeJson(evidenceDir,'messages.json',messages);
+      await writeJson(evidenceDir,'initiator.json',stacks);
+    }
+    // Independent page/server truth: one iframe notification, then the save
+    // click, then one self-message and the request it starts.
+    assert.equal(requests.filter(r=>r.url==='/api/from-self').length,1,JSON.stringify(requests));
+    const at=kind=>pageLog.findIndex(entry=>entry.kind===kind);
+    const noteMessage=pageLog.findIndex(entry=>entry.kind==='message'&&entry.task===null);
+    const saveMessage=pageLog.findIndex(entry=>entry.kind==='message'&&entry.task==='save');
+    assert.ok(at('notify_click')>=0&&noteMessage>at('notify_click'),JSON.stringify(pageLog));
+    assert.ok(at('save_click')>noteMessage,JSON.stringify(pageLog));
+    assert.ok(saveMessage>=at('save_click')&&at('fetch')>=saveMessage,JSON.stringify(pageLog));
+    // Both actions are inside the request's own approved window, so the earlier
+    // iframe action is a real candidate and the decision cannot be explained by
+    // it merely being out of range.
+    assert.ok(inApprovedWindow(notifyIntent,start),JSON.stringify({notifyIntent,window:approvedWindow(start)}));
+    assert.ok(inApprovedWindow(saveIntent,start),JSON.stringify({saveIntent,window:approvedWindow(start)}));
     const decision=await finalDecision(out,group.id);
     assert.equal(decision.state,'assigned',JSON.stringify(decision));
     assert.equal(decision.step_id,saveStep.id,JSON.stringify(decision));
     assert.notEqual(decision.step_id,notifyStep.id);
     assert.ok(!decision.reasons?.includes('message_receipt'),JSON.stringify(decision));
+    const candidateSteps=(decision.candidates??[]).map(c=>c.step_id);
+    assert.ok(candidateSteps.includes(saveStep.id),JSON.stringify(decision.candidates));
+    assert.ok(candidateSteps.includes(notifyStep.id),`both actions must be candidates: ${JSON.stringify(decision.candidates)}`);
+    const candidateIntents=(decision.candidates??[]).map(c=>c.intent_ref);
+    assert.ok(candidateIntents.includes(notifyIntent.ref)&&candidateIntents.includes(saveIntent.ref),JSON.stringify(decision.candidates));
     // The request's own initiator names a postMessage dispatch, but the sending
     // frame is the main document itself, so the nearby iframe receipt is not
     // the trigger.
-    const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
-    const initiator=stacks.find(s=>s.ref===group.stack_ref);
-    assert.ok(initiator,'the request must point at its own initiator');
     assert.equal(initiator.message,true,'the self-post is still a message dispatch');
     assert.equal(initiator.message_frame,group.frame_id,'the sending frame is the main document');
-    const messages=await jsonl(join(out,'evidence','messages.jsonl'));
     assert.ok(messages.some(m=>m.source_status==='child_window'&&m.source_document_id),JSON.stringify(messages));
+    // The walkthrough lists the request under the save step only.
+    const walkthrough=await readFile(join(out,'walkthrough.md'),'utf8');
+    const saveSection=walkthroughSection(walkthrough,saveStep.id);
+    const notifySection=walkthroughSection(walkthrough,notifyStep.id);
+    assert.ok(saveSection.includes('/api/from-self'),saveSection);
+    assert.ok(!notifySection.includes('/api/from-self'),notifySection);
+    // Steps and the saved workflow expose the POST as a wait candidate on the
+    // save step, not on the iframe notification.
+    const answer=await ok(['browser','record','steps','--out',out,'--save','self-message','--overwrite'],env,120000);
+    const waitSteps=answer.steps.filter(s=>(s.request_wait_candidates||[]).some(c=>String(c.match?.url||'').endsWith('/api/from-self')));
+    assert.equal(waitSteps.length,1,JSON.stringify(answer.steps.map(s=>({id:s.id,locator:s.locator,candidates:s.request_wait_candidates}))));
+    assert.equal(waitSteps[0].locator?.name,'保存',JSON.stringify(waitSteps[0].locator));
+    const workflowPath=answer.saved?.workflow_path;
+    assert.ok(workflowPath,JSON.stringify(answer.saved));
+    const workflow=JSON.parse(await readFile(workflowPath,'utf8'));
+    const annotations=workflow.metadata?.annotations?.request_wait_candidates||{};
+    assert.ok(JSON.stringify(annotations[waitSteps[0].id]||[]).includes('/api/from-self'),JSON.stringify(annotations));
+    if(evidenceDir){
+      await writeJson(evidenceDir,'decision.json',decision);
+      await writeJson(evidenceDir,'steps-output.json',answer);
+      await writeFile(join(evidenceDir,'walkthrough.md'),walkthrough);
+      await cp(workflowPath,join(evidenceDir,'workflow.json'));
+    }
   } finally {
     if(recorder) await recorder;
     await f.close();
+    if(evidenceDir&&out){
+      await mkdir(evidenceDir,{recursive:true});
+      await cp(out,join(evidenceDir,'recording'),{recursive:true,force:true});
+    }
     await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 });
