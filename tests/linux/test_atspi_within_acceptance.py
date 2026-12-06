@@ -9,10 +9,13 @@ acceptance run could report a false pass and proves the harness now catches it:
 * a control/MCP session observes a resource it never listed;
 * the stale write probe captures or re-observes before the act, so the
   refusal only proves the observation is gone;
+* a stale case's fixture truth is only kept in memory, so a failing probe
+  loses the mutation state it is meant to explain;
 * the pwsh7 dispatcher swallows a failing external exit code.
 """
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -253,6 +256,57 @@ class StaleActOrder(unittest.TestCase):
                     {"operation": {"method": wrong}},
                     {"operation": {"method": "act"}},
                 ])
+
+
+class TruthPersistence(unittest.TestCase):
+    """Each fixture phase must reach disk before a probe can fail."""
+
+    def fixture(self, root):
+        path = root / "fixture"
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "mode = sys.argv[2]\n"
+            "print(json.dumps({'phase': 'before', 'mode': mode}), flush=True)\n"
+            "sys.stdin.readline()\n"
+            "phase = 'unexpected' if mode == 'bad-after' else 'after'\n"
+            "print(json.dumps({'phase': phase, 'mode': mode}), flush=True)\n")
+        path.chmod(0o755)
+        return path
+
+    def test_before_and_after_are_saved_at_the_read_boundary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            out.mkdir()
+            fixture = self.fixture(root)
+            stale = out / "cases-rename-act-truth.json"
+            stale.write_text('{"before": "stale"}')
+            process, _, truth = trial.launch_cases(out, fixture, "rename", "act")
+            try:
+                saved = json.loads(truth.read_text())
+                self.assertEqual(saved, {"before": {"phase": "before", "mode": "rename"}})
+                after = trial.mutate_cases(process, "rename", truth)
+                saved = json.loads(truth.read_text())
+                self.assertEqual(saved["before"]["phase"], "before")
+                self.assertEqual(saved["after"], after)
+            finally:
+                trial.stop_process(process)
+
+    def test_after_is_saved_before_the_phase_assertion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            out.mkdir()
+            fixture = self.fixture(root)
+            process, _, truth = trial.launch_cases(out, fixture, "bad-after", "act")
+            try:
+                with self.assertRaises(AssertionError):
+                    trial.mutate_cases(process, "bad-after", truth)
+                saved = json.loads(truth.read_text())
+                self.assertEqual(saved["after"]["phase"], "unexpected")
+            finally:
+                trial.stop_process(process)
 
 
 class PowerShellDispatch(unittest.TestCase):
