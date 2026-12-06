@@ -431,6 +431,18 @@ fn session_for(fixture: &Fixture) -> (Session, Arc<BrowserBackend>) {
     );
     (session, backend)
 }
+/// A session restricted to the server's resource allowlist, still allowed to
+/// drive input so a fixture dialog can be opened.
+fn granted_session(fixture: &Fixture, resources: impl IntoIterator<Item = String>) -> Session {
+    Session::new(
+        vec![Arc::new(BrowserBackend::new(fixture.port))],
+        Policy {
+            allow_input: true,
+            resources: Some(resources.into_iter().collect()),
+            ..Default::default()
+        },
+    )
+}
 /// The resources listed now, after control_targets.
 fn targets(session: &Session) -> Vec<Value> {
     let response = call(session, Operation::Targets { provider: None });
@@ -3489,6 +3501,116 @@ fn network_queries_scope_requests_before_limiting_and_keep_detached_sources() {
         .unwrap();
     assert!(detached["body"].is_null());
     assert_eq!(detached["body_unavailable"], "frame detached");
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn network_page_summary_keeps_granted_frames_across_a_dialog_relisting() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (discovery, _) = session_for(&fixture);
+    let main = main_of(&discovery, &fixture.page_id);
+    let same = frame_of(&discovery, |meta| {
+        meta["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/frame"))
+    });
+    let same_resource = same["resource_id"].as_str().unwrap().to_string();
+    let same_frame = same["metadata"]["frame_id"].as_str().unwrap().to_string();
+    discovery.close();
+
+    // The server grants the page and the iframe. Both must stay readable in
+    // the network summary even when a dialog degrades the next listing.
+    let session = granted_session(&fixture, [main.clone(), same_resource.clone()]);
+    let listed = targets(&session);
+    assert!(listed.iter().any(|item| item["resource_id"] == main));
+    assert!(listed
+        .iter()
+        .any(|item| item["resource_id"] == same_resource));
+
+    let timeout = Duration::from_secs(5);
+    let marker = "scope=before-dialog";
+    assert_eq!(
+        page_value(
+            &fixture,
+            &format!(
+                "document.querySelectorAll('iframe')[0].contentWindow.fetch('/api?{marker}').then(async r => {{ await r.text(); return r.status }})"
+            ),
+        ),
+        200
+    );
+    // Let collection observe the iframe request before the page blocks.
+    let deadline = Instant::now() + timeout;
+    loop {
+        let page = session.browser_network(&main, 50, false, timeout).unwrap();
+        let collected = page["requests"].as_array().unwrap().iter().any(|row| {
+            row["url"].as_str().is_some_and(|url| url.ends_with(marker))
+                && row["frame_id"] == same_frame
+                && row["state"] == "finished"
+        });
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the iframe request was not collected: {page}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let prompt = find(&session, &observe(&session, &main), "button", "Ask");
+    let clicked = act(&session, prompt, Action::click());
+    assert!(clicked.error.is_none(), "{clicked:?}");
+    let before = session.browser_network(&main, 50, false, timeout).unwrap();
+    assert_eq!(before["scope"], "page");
+    assert_eq!(before["frame_access_checked"], false);
+    assert_eq!(before["withheld_by_grant"], 0, "{before}");
+    assert!(
+        before["requests"].as_array().unwrap().iter().any(|row| {
+            row["url"].as_str().is_some_and(|url| url.ends_with(marker))
+                && row["frame_id"] == same_frame
+        }),
+        "{before}"
+    );
+
+    // A dialog lists only the page's main frame; the operable resources shrink
+    // but the server's iframe grant does not.
+    let relisted = targets(&session);
+    assert!(
+        !relisted
+            .iter()
+            .any(|item| item["resource_id"] == same_resource),
+        "the dialog should list only the main page resource: {relisted:?}"
+    );
+    let after = session.browser_network(&main, 50, false, timeout).unwrap();
+    assert_eq!(after["withheld_by_grant"], 0, "{after}");
+    assert!(
+        after["requests"].as_array().unwrap().iter().any(|row| {
+            row["url"].as_str().is_some_and(|url| url.ends_with(marker))
+                && row["frame_id"] == same_frame
+        }),
+        "{after}"
+    );
+    // Scope filtering happens before the limit, so the newest iframe request
+    // survives limit=1 instead of yielding an older main-frame row.
+    let latest = session.browser_network(&main, 1, false, timeout).unwrap();
+    assert!(
+        latest["requests"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(marker),
+        "{latest}"
+    );
+    assert_eq!(latest["requests"][0]["frame_id"], same_frame);
+
+    let dialog = find(
+        &session,
+        &observe(&session, &main),
+        "alertdialog",
+        "Your name?",
+    );
+    let dismissed = act(&session, dialog, Action::Dismiss {});
+    assert!(dismissed.error.is_none(), "{dismissed:?}");
 }
 
 fn restricted_ndjson(

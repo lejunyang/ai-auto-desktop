@@ -329,9 +329,23 @@ struct Observation {
     created: Instant,
 }
 
+/// A listed resource the server-owned allowlist resolved to. Kept apart from
+/// `State::resources` (what the backend can operate on right now) so a
+/// degraded listing, such as a page blocked by a JavaScript dialog that lists
+/// only its main frame, cannot narrow the network grant.
+#[derive(Clone, Debug)]
+struct ResourceGrant {
+    provider: String,
+    page_id: String,
+    frame_id: String,
+}
+
 #[derive(Default)]
 struct State {
     resources: BTreeMap<String, BackendResource>,
+    /// Resources the allowlist resolved to since this browser connection was
+    /// established. Refreshed by `targets`, but never narrowed by it.
+    granted_resources: BTreeMap<String, ResourceGrant>,
     observations: BTreeMap<String, Observation>,
     requests: BTreeSet<String>,
     cancelled_requests: BTreeSet<String>,
@@ -758,6 +772,9 @@ impl Session {
         state
             .resources
             .retain(|_, old| old.resource.provider != browser::PROVIDER);
+        state
+            .granted_resources
+            .retain(|_, grant| grant.provider.as_str() != browser::PROVIDER);
         Ok(())
     }
 
@@ -775,6 +792,9 @@ impl Session {
         state
             .resources
             .retain(|_, old| old.resource.provider != browser::PROVIDER);
+        state
+            .granted_resources
+            .retain(|_, grant| grant.provider.as_str() != browser::PROVIDER);
     }
 
     /// Point the browser provider at a browser this server launched on `port`:
@@ -931,17 +951,19 @@ impl Session {
         }
         let (backend, selector) = self.readable(resource_id)?;
         let allowed_frames = self.policy.resources.as_ref().map(|_| {
-            // Targets only stores resources allowed by this session.
+            // Use the allowlist resolved when targets last enumerated this
+            // page, not the currently operable resources: a dialog lists only
+            // the main frame but does not revoke the server's iframe grant.
+            let page_id = selector["page_id"].as_str().unwrap_or_default();
             self.state
                 .lock()
                 .unwrap()
-                .resources
+                .granted_resources
                 .values()
-                .filter(|item| {
-                    item.resource.provider == backend.name()
-                        && item.selector["page_id"] == selector["page_id"]
+                .filter(|grant| {
+                    grant.provider.as_str() == backend.name() && grant.page_id == page_id
                 })
-                .filter_map(|item| item.selector["frame_id"].as_str().map(str::to_owned))
+                .map(|grant| grant.frame_id.clone())
                 .collect()
         });
         backend.network(&selector, allowed_frames.as_ref(), limit, bodies, timeout)
@@ -1349,6 +1371,23 @@ impl Session {
                     .values()
                     .map(|item| item.resource.clone())
                     .collect::<Vec<_>>();
+                let grants: Vec<_> = if self.policy.resources.is_some() {
+                    resources
+                        .iter()
+                        .filter_map(|(id, item)| {
+                            Some((
+                                id.clone(),
+                                ResourceGrant {
+                                    provider: item.resource.provider.clone(),
+                                    page_id: item.selector["page_id"].as_str()?.to_owned(),
+                                    frame_id: item.selector["frame_id"].as_str()?.to_owned(),
+                                },
+                            ))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut state = self.state.lock().unwrap();
                 if let Some(provider) = provider {
                     state.resources.retain(|_, item| &item.resource.provider != provider);
@@ -1356,6 +1395,11 @@ impl Session {
                 } else {
                     state.resources = resources;
                 }
+                // A later listing may be degraded (a dialog lists only the
+                // main frame). Keep what the allowlist already resolved so
+                // network reads do not lose a granted frame's collected
+                // requests; document-level revocation still filters them.
+                state.granted_resources.extend(grants);
                 Ok(json!({"resources": public, "unavailable": unavailable}))
             }
             Operation::Observe {
