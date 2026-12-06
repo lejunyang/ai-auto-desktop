@@ -86,6 +86,12 @@ pub(super) fn enabled_manifest() -> Value {
         .as_object_mut()
         .expect("built-in schema")
         .remove("path");
+    // Cross-resource drags stay on the straight path: human timing requires
+    // both endpoints in one bound window and is not part of this contract.
+    contract["input_schema"]["properties"]
+        .as_object_mut()
+        .expect("built-in schema")
+        .remove("input_timing");
     doc["actions"]["drag_between"] = contract;
     doc
 }

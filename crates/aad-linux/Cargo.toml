@@ -29,6 +29,10 @@ futures-lite = "2"
 # injects input, XFixes gives the pointer, RandR the displays.
 x11rb = { version = "0.13", features = ["xtest", "damage", "xfixes", "randr", "res"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Validate the published action schemas exactly as the workflow engine does.
+jsonschema = { workspace = true }
+
 # Inherit the workspace's deliberate lint allowances (see the root Cargo.toml).
 [lints]
 workspace = true

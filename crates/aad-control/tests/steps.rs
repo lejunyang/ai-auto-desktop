@@ -627,6 +627,45 @@ fn a_saved_step_rejects_session_bound_path_anchors_before_replay() {
 }
 
 #[test]
+fn a_saved_drag_step_keeps_human_timing_and_still_rejects_session_bound_paths() {
+    let (_session, backend) = session();
+    let mut step = act(
+        "human-drag",
+        Some("todo"),
+        named("button", "Save"),
+        json!({
+            "type":"drag",
+            "fraction":{"fx":0.2,"fy":0.2},
+            "to_fraction":{"fx":0.8,"fy":0.8},
+            "input_timing":{"speed":1.5,"seed":9},
+        }),
+    );
+    step.to = Some(named("list", "Bin"));
+    step.validate().unwrap();
+    // Both locators and the seed/speed survive a saved recording; no node
+    // references or release coordinates are stored.
+    let saved = steps::recording("human-drag", std::slice::from_ref(&step));
+    let round = &steps::steps_of(&saved).unwrap()[0];
+    assert_eq!(
+        round.action.as_ref().unwrap()["input_timing"],
+        json!({"speed":1.5,"seed":9})
+    );
+    assert_eq!(round.locator, step.locator);
+    assert_eq!(round.to, step.to);
+    // A path stays session-bound and is still refused in a saved step.
+    step.action = Some(json!({
+        "type":"drag",
+        "path":[{
+            "target":{"session_id":"old","resource_id":"old","observation_id":"old","node_id":"n1"},
+            "fraction":{"fx":0.5,"fy":0.5}
+        }],
+        "input_timing":{"speed":1.5},
+    }));
+    assert_eq!(step.validate().unwrap_err().code, "STEP.INVALID");
+    assert!(backend.acted.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_check_waits_for_an_element_to_appear() {
     let (session, _) = session();
     let check = Step {

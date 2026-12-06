@@ -148,6 +148,7 @@ dependencies = [
  "futures-core",
  "futures-lite",
  "image",
+ "jsonschema",
  "libc",
  "rustix",
  "serde_json",

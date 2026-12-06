@@ -523,8 +523,14 @@ public:
 
 private:
     bool UpdateWindows();
-    bool IsDragIcon(Window window, const XWindowAttributes &attributes) const;
-    std::optional<Window> UnderDragIcons(int x, int y) const;
+    // Count the same-client, post-press DND windows that can still receive the
+    // drop (nonempty input shape). None of them is trusted as feedback when
+    // more than one exists. std::nullopt means a query failed and the caller
+    // must reject rather than guess.
+    std::optional<std::size_t> CountInputCapableDnd() const;
+    bool IsDragIcon(Window window, const XWindowAttributes &attributes,
+                    std::size_t input_capable_dnd) const;
+    std::optional<Window> UnderDragIcons(int x, int y, std::size_t input_capable_dnd) const;
 
     Display *display_;
     Window root_;
@@ -1055,6 +1061,13 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
         return !requires_focus || FocusMatchesWindow(display, expected_pid, pid_atom, binding);
     };
     const auto &end_binding = destination_binding ? destination_binding : binding;
+    // An explicit path carries one observed surface and its geometry proof. Use
+    // that binding as both ends of the drag hit test so a GTK drag-feedback
+    // window is skipped only when the chain underneath still reaches the
+    // bound client. Native protocol callers without a proof keep the strict
+    // top-level hit test.
+    const bool proven_path = command == "drag" && !request.path.empty() &&
+        binding && !binding->proof.empty();
     DragHitTest drag_hit(display);
     auto point_matches = [&](int x, int y, const std::optional<WindowBinding> &window) {
         return WindowAtPointBelongsToPid(display, x, y, expected_pid, pid_atom) &&
@@ -1149,7 +1162,11 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
         if (DeadlineExpired(deadline_ns)) return "deadline_exceeded";
         if (!PidBelongsToCurrentUser(static_cast<unsigned long>(expected_pid))) return "untrusted_process";
         if (!modifiers.empty() && !FocusMatchesWindow(display, expected_pid, pid_atom, binding)) return "focus_owner_changed";
-        if (!PointMatchesWindow(display, path_x, path_y, expected_pid, pid_atom, binding)) return "target_point_mismatch";
+        const bool matched = proven_path
+            ? StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                       drag_hit, path_x, path_y, DragPhase::Transit)
+            : PointMatchesWindow(display, path_x, path_y, expected_pid, pid_atom, binding);
+        if (!matched) return "target_point_mismatch";
         if (button_pressed && !pointer_at(path_x, path_y)) return "pointer_position_changed";
         if (g_x_error) return "x11_error";
         return {};
@@ -1199,6 +1216,17 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
             if (destination_binding) {
                 const auto problem = straight_drag_problem(request.x, request.y, DragPhase::Source);
                 if (!problem.empty()) return problem;
+            } else if (proven_path) {
+                // A hold parks the pointer on the source, where the toolkit's
+                // drag feedback window can appear. Both ends still have to
+                // resolve to the bound client underneath it.
+                if (!StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                              drag_hit, request.x, request.y, DragPhase::Source) ||
+                    !StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                              drag_hit, request.to_x, request.to_y,
+                                              DragPhase::Destination)) {
+                    return "target_point_mismatch";
+                }
             } else if (!endpoints_match()) {
                 return "target_point_mismatch";
             }
@@ -1276,7 +1304,7 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
             if (DeadlineExpired(deadline_ns)) {
                 return finish_failure("deadline_exceeded", "input_dispatch", kExitUnknownEffect);
             }
-            if (destination_binding && !drag_hit.Watch(binding->id)) {
+            if ((destination_binding || proven_path) && !drag_hit.Watch(binding->id)) {
                 return finish_failure("x11_error", "button_dispatch", kExitTargetMismatch);
             }
             if (binding && (!endpoints_match() || !pointer_at(request.x, request.y))) {
@@ -1285,7 +1313,7 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
             if (!focus_matches()) {
                 return finish_failure("focus_owner_changed", "button_dispatch", kExitTargetMismatch);
             }
-            if (destination_binding) drag_hit.MarkPress();
+            if (destination_binding || proven_path) drag_hit.MarkPress();
             button_pressed = true;
             press_button();
             if (const auto problem = hold(); !problem.empty()) {
@@ -1299,7 +1327,11 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
                         return finish_failure(problem, "path_validation", kExitUnknownEffect);
                     }
                     const auto next = route[index];
-                    if (!PointMatchesWindow(display, next.first, next.second, expected_pid, pid_atom, binding)) {
+                    const bool next_matched = proven_path
+                        ? StraightDragPointMatches(display, expected_pid, pid_atom, *binding, *binding,
+                                                   drag_hit, next.first, next.second, DragPhase::Transit)
+                        : PointMatchesWindow(display, next.first, next.second, expected_pid, pid_atom, binding);
+                    if (!next_matched) {
                         return finish_failure("target_point_mismatch", "path_dispatch", kExitUnknownEffect);
                     }
                     if (DeadlineExpired(deadline_ns)) return finish_failure("deadline_exceeded", "path_dispatch", kExitUnknownEffect);
@@ -2041,28 +2073,61 @@ bool DragHitTest::UpdateWindows() {
     return true;
 }
 
-bool DragHitTest::IsDragIcon(Window window, const XWindowAttributes &attributes) const {
+std::optional<std::size_t> DragHitTest::CountInputCapableDnd() const {
+    if (!shape_input_) return std::nullopt;
+    std::size_t input_capable = 0;
+    for (const Window window : created_) {
+        if (!mapped_.count(window) || (window & ~resource_mask_) != source_owner_) continue;
+        XWindowAttributes attributes{};
+        g_x_error = false;
+        if (!XGetWindowAttributes(display_, window, &attributes) || g_x_error) return std::nullopt;
+        if (!attributes.override_redirect || attributes.c_class != InputOutput) continue;
+        const auto type = ReadProperty32(display_, window, window_type_, XA_ATOM, 8);
+        if (!type) return std::nullopt;
+        if (type->values.empty() || type->values.front() != dnd_type_) continue;
+        const Window owner = XGetSelectionOwner(display_, dnd_selection_);
+        if (g_x_error) return std::nullopt;
+        if (owner == None || owner == window || (owner & ~resource_mask_) != source_owner_) continue;
+        int rects_count = -1, order = 0;
+        XRectangle *rects = XShapeGetRectangles(display_, window, ShapeInput, &rects_count, &order);
+        if (rects) XFree(rects);
+        if (g_x_error || rects_count < 0) return std::nullopt;
+        // An empty input shape cannot receive the drop, so it never competes
+        // with the real feedback window.
+        if (rects_count == 0) continue;
+        ++input_capable;
+    }
+    return input_capable;
+}
+
+bool DragHitTest::IsDragIcon(Window window, const XWindowAttributes &attributes,
+                             std::size_t input_capable_dnd) const {
     if (!resource_mask_ || (window & ~resource_mask_) != source_owner_ ||
         !attributes.override_redirect || attributes.c_class != InputOutput ||
         !created_.count(window) || !mapped_.count(window)) return false;
-    const auto type = ReadProperty32(display_, window, window_type_, XA_ATOM, 8);
-    if (!type) return false;
-    if (!type->values.empty() && type->values.front() == dnd_type_) {
-        // GTK's visual proxy can have a nonempty input shape. Tie it to
-        // the source X client's live XDND selection as well as its type.
-        const Window owner = XGetSelectionOwner(display_, dnd_selection_);
-        if (!g_x_error && owner != None && owner != window && (owner & ~resource_mask_) == source_owner_) {
-            return true;
-        }
-    }
     if (!shape_input_) return false;
     int count = -1, order = 0;
     XRectangle *rects = XShapeGetRectangles(display_, window, ShapeInput, &count, &order);
     if (rects) XFree(rects);
-    return !g_x_error && count == 0;
+    if (g_x_error || count < 0) return false;
+    // A window with an empty input shape never receives the drop; X and GTK
+    // both look through it, so skipping it cannot change input routing.
+    if (count == 0) return true;
+    const auto type = ReadProperty32(display_, window, window_type_, XA_ATOM, 8);
+    if (!type) return false;
+    if (type->values.empty() || type->values.front() != dnd_type_) return false;
+    // GTK's visual proxy can have a nonempty input shape. Tie it to the
+    // source X client's live XDND selection as well as its type. It is only
+    // trusted as this drag's feedback when no second input-capable DND window
+    // exists; otherwise the drop could route to either and we refuse to guess.
+    const Window owner = XGetSelectionOwner(display_, dnd_selection_);
+    if (g_x_error) return false;
+    if (owner == None || owner == window || (owner & ~resource_mask_) != source_owner_) return false;
+    return input_capable_dnd == 1;
 }
 
-std::optional<Window> DragHitTest::UnderDragIcons(int x, int y) const {
+std::optional<Window> DragHitTest::UnderDragIcons(int x, int y,
+                                                  std::size_t input_capable_dnd) const {
     Window root = None, parent = None, *children = nullptr;
     unsigned count = 0;
     if (!XQueryTree(display_, root_, &root, &parent, &children, &count) || g_x_error ||
@@ -2099,7 +2164,7 @@ std::optional<Window> DragHitTest::UnderDragIcons(int x, int y) const {
             }
             if (!contains) continue;
         }
-        const bool icon = IsDragIcon(window, attributes);
+        const bool icon = IsDragIcon(window, attributes, input_capable_dnd);
         if (g_x_error) {
             hit.reset();
             break;
@@ -2135,9 +2200,14 @@ std::optional<DragHit> DragHitTest::At(int x, int y, const WindowGeometryProof &
     // The hit query drains map notifications for windows already on screen.
     if (!branch || !UpdateWindows()) return std::nullopt;
     if (created_.count(*branch)) {
+        const auto input_capable_dnd = CountInputCapableDnd();
+        if (!input_capable_dnd) return std::nullopt;
         XWindowAttributes attributes{};
+        g_x_error = false;
         if (!XGetWindowAttributes(display_, *branch, &attributes) || g_x_error) return std::nullopt;
-        if (IsDragIcon(*branch, attributes)) branch = UnderDragIcons(x, y);
+        if (IsDragIcon(*branch, attributes, *input_capable_dnd)) {
+            branch = UnderDragIcons(x, y, *input_capable_dnd);
+        }
     }
     if (!branch || g_x_error) return std::nullopt;
     DragHit hit;
@@ -3385,6 +3455,7 @@ int RunGlobalKey(int argc, char **argv) {
 #include "x11_timed_scroll.hpp"
 
 #include "x11_timed_typing.hpp"
+#include "x11_timed_drag.hpp"
 
 }  // namespace
 
@@ -3401,7 +3472,7 @@ int main(int argc, char **argv) {
             return kExitInvalid;
         }
         // This protocol handshake does not open a display or touch input state.
-        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1","timed-scroll-v1","timed-typing-v1","timed-typing-correction-v1"]})"
+        std::cout << R"({"helper":"aad-linux-xtest","protocol":1,"features":["focus-info","type-text","pointer-click","pointer-gesture","drag","key-chord","window-info","window-action","paste","clipboard-read","global-key","record-input","pointer-modifiers","x11-desktop-independent","bounded-hold","window-focus","cooperative-cancel","anchored-drag-path","type-text-keys","anchored-drag-between","anchored-type-text","atomic-key-dispatch","text-event-barrier","text-confirmation-ack-v1","window-geometry-proof-v1","anchored-straight-drag","timed-click-v1","timed-scroll-v1","timed-typing-v1","timed-typing-correction-v1","timed-drag-v1"]})"
                   << std::endl;
         return 0;
     }
@@ -3411,18 +3482,19 @@ int main(int argc, char **argv) {
     std::vector<char *> filtered_destination;
     std::string_view anchor_token;
     const bool timed_click = command == "timed-click" || command == "timed-click-origin";
+    const bool timed_drag = command == "timed-drag";
     const bool timed_scroll = command == "timed-scroll";
     const bool timed_typing = command == "timed-type";
     if ((command != "window-info" && command != "window-action" &&
          !ExtractWindowBinding(&argc, &argv, &filtered, &binding, "--", &anchor_token)) ||
         (!anchor_token.empty() &&
-         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click && !timed_scroll && !timed_typing))) ||
+         (!binding || (command != "type-text" && command != "key-chord" && command != "paste" && !timed_click && !timed_drag && !timed_scroll && !timed_typing))) ||
         (binding.has_value() && command != "focus-info" && (binding->id == None || binding->request_proof))) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
     if (binding.has_value() && command != "focus-info" && command != "type-text" &&
-        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click && !timed_scroll && !timed_typing) {
+        command != "key-chord" && command != "paste" && command != "pointer-gesture" && command != "drag" && !timed_click && !timed_drag && !timed_scroll && !timed_typing) {
         EmitError("invalid_window_binding", "arguments", false);
         return kExitInvalid;
     }
@@ -3451,6 +3523,7 @@ int main(int argc, char **argv) {
     }
     InputCancellation cancellation;
     if (timed_click) return TimedClickCommand(command, argc, argv, binding, anchor_token);
+    if (timed_drag) return TimedDragCommand(argc, argv, binding, anchor_token);
     if (timed_scroll) return TimedScrollCommand(argc, argv, binding, anchor_token);
     if (timed_typing) return TimedTypingCommand(argc, argv, binding, anchor_token);
     std::optional<std::uint64_t> expected_pid;

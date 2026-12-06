@@ -789,6 +789,7 @@ fn windows_gestures_views_and_rich_locators_route_to_the_driver() {
         to_fraction: None,
         modifiers: vec![PointerModifier::Alt],
         hold_ms: None,
+        input_timing: None,
     };
     backend.act(&snapshot, &node, &drag, &context()).unwrap();
     let (called, args) = last();

@@ -189,6 +189,8 @@ pub const MAX_DRAG_ANCHORS: usize = 32;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClickTiming {
+    // Reject unknown fields so a saved or immediate drag cannot silently
+    // ignore a misspelled option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,6 +288,10 @@ pub enum Action {
         /// Explicit source and destination fractions are required when nonempty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         path: Vec<DragAnchor>,
+        /// Optional human-like physical drag on X11: a generated approach and
+        /// a held curve between two independently observed endpoints.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_timing: Option<ClickTiming>,
     },
     /// Choose one option of a list box by its label or value.
     Select {
@@ -462,6 +468,16 @@ impl Action {
         Ok(())
     }
 
+    /// Optional human-like timing on a physical click or drag.
+    pub fn click_timing(&self) -> Option<&ClickTiming> {
+        match self {
+            Self::Click { input_timing, .. } | Self::Drag { input_timing, .. } => {
+                input_timing.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     /// A plain left click.
     pub fn click() -> Self {
         Self::Click {
@@ -475,7 +491,7 @@ impl Action {
     }
     /// Whether the action requests any input timing and so returns a receipt.
     pub fn has_input_timing(&self) -> bool {
-        self.has_pointer_timing() || self.input_timing().is_some()
+        self.has_pointer_timing() || self.has_drag_timing() || self.input_timing().is_some()
     }
     /// A click or scroll with a seeded pointer plan.
     pub fn has_pointer_timing(&self) -> bool {
@@ -485,6 +501,15 @@ impl Action {
                 input_timing: Some(_),
                 ..
             } | Self::Scroll {
+                input_timing: Some(_),
+                ..
+            }
+        )
+    }
+    pub fn has_drag_timing(&self) -> bool {
+        matches!(
+            self,
+            Self::Drag {
                 input_timing: Some(_),
                 ..
             }
