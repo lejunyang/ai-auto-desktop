@@ -248,6 +248,7 @@ fn collect_events(
             check: None,
             input,
             note: None,
+            request_wait_candidates: Vec::new(),
         };
         match step.validate() {
             Ok(()) => {
@@ -529,11 +530,19 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
     let mut pending: Vec<(u64, Value)> = Vec::new();
     // Checkpoint problems that make the whole conversion fail.
     let mut problems: Vec<Value> = Vec::new();
+    // Per-row network summaries, so a final replay step can offer the requests
+    // its source action triggered as wait candidates.
+    let mut row_network: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
     for line in steps_jsonl.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(step) = serde_json::from_str::<Value>(line) else {
             batch.skipped.push(json!({"reason": "无法读取的记录行"}));
             continue;
         };
+        if let (Some(row), Some(network)) = (step["id"].as_u64(), step["network"].as_array()) {
+            if !network.is_empty() {
+                row_network.insert(row, network.clone());
+            }
+        }
         if step["kind"] == "file_chooser_pending" {
             batch
                 .skipped
@@ -727,6 +736,16 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
         }
     }
     flush_runs(&mut runs, &mut batch, next);
+    // Attach request-wait suggestions to the final replay steps, after action
+    // merging, so a candidate follows the step a person will actually replay.
+    for step in &mut batch.steps {
+        let Some(row) = batch.source_rows.get(&step.id).copied() else {
+            continue;
+        };
+        if let Some(network) = row_network.get(&row) {
+            step.request_wait_candidates = request_wait_candidates(&step.id, row, network);
+        }
+    }
     // A declaration still unbound when the recording ends blocks conversion.
     for (row, failure) in pending.drain(..) {
         problems
@@ -743,6 +762,69 @@ pub fn from_browser_steps(steps_jsonl: &str, next: &mut usize) -> Result<Batch> 
         return Err(failure);
     }
     Ok(batch)
+}
+
+const WAIT_CANDIDATE_LIMIT: usize = 8;
+const WAIT_CANDIDATE_TIMEOUT_MS: u64 = 5_000;
+
+/// Structured suggestions for a request to wait for after `step_id`, derived
+/// from the requests the recording attributed to that action. They are advice
+/// only: replay keeps its current behaviour unless a person edits a workflow to
+/// consume one.
+fn request_wait_candidates(step_id: &str, row: u64, network: &[Value]) -> Vec<Value> {
+    let mut candidates = Vec::new();
+    for entry in network {
+        if candidates.len() >= WAIT_CANDIDATE_LIMIT {
+            break;
+        }
+        let Some(reference) = entry["ref"].as_str() else {
+            continue;
+        };
+        if entry["attribution"]["state"] != "assigned"
+            || entry["attribution"]["confidence"] != "medium"
+        {
+            continue;
+        }
+        if entry["lifecycle"] != "finished" {
+            continue;
+        }
+        if !matches!(entry["type"].as_str(), Some("XHR" | "Fetch")) {
+            continue;
+        }
+        let Some(method) = entry["method"].as_str().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        let Some(url) = entry["url"].as_str().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let mut blockers = Vec::new();
+        if matches!(entry["polling"].as_str(), Some("yes" | "suspected")) {
+            blockers.push(json!("polling_requires_page_checkpoint"));
+        }
+        let reasons = entry["attribution"]["reasons"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        candidates.push(json!({
+            "schema": 1,
+            "id": format!("wait-{step_id}-{reference}"),
+            "source_rows": [row],
+            "request_refs": [reference],
+            "after_step_id": step_id,
+            "state": "candidate",
+            "confidence": "medium",
+            "reasons": reasons,
+            "match": {"method": method, "url": url, "url_mode": "exact"},
+            "completion": "loadingFinished",
+            "on_loading_failed": "fail",
+            "timeout_ms": WAIT_CANDIDATE_TIMEOUT_MS,
+            "scope": "new_requests_after_action",
+            "invalidated_by": ["navigation", "detach", "authorization_change"],
+            "business_completion": false,
+            "blockers": blockers,
+        }));
+    }
+    candidates
 }
 
 /// Turn the accumulated action events into steps and append them, advancing
@@ -836,6 +918,7 @@ fn checkpoint_wait(step: &Value) -> std::result::Result<CheckpointOutcome, Strin
                     .as_str()
                     .filter(|note| !note.is_empty())
                     .map(str::to_string),
+                request_wait_candidates: Vec::new(),
             };
             Ok(CheckpointOutcome::Bound {
                 source_row,
@@ -1123,6 +1206,63 @@ mod tests {
         assert_eq!(batch.steps.len(), 2);
         assert_eq!(batch.source_rows["rec1"], 9);
         assert_eq!(batch.source_rows["rec2"], 18);
+    }
+
+    #[test]
+    fn an_assigned_finished_request_becomes_a_wait_candidate_on_its_step() {
+        let network = [
+            json!({"ref":"req-1","method":"POST","url":"https://example.test/api/order","type":"XHR",
+                "status":201,"count":1,"body_status":"ok","lifecycle":"finished","polling":"no",
+                "attribution":{"state":"assigned","confidence":"medium","reasons":["same_document","script_stack"]}}),
+            json!({"ref":"req-2","method":"GET","url":"https://example.test/background","type":"XHR",
+                "status":200,"count":1,"body_status":"ok","lifecycle":"finished","polling":"no",
+                "attribution":{"state":"unassigned","confidence":"none","reasons":["outside_window"]}}),
+            json!({"ref":"req-3","method":"GET","url":"https://example.test/api/status","type":"Fetch",
+                "status":200,"count":5,"body_status":"ok","lifecycle":"finished","polling":"yes",
+                "attribution":{"state":"assigned","confidence":"medium","reasons":["related_root"]}}),
+        ];
+        let row = json!({"id":4,"kind":"action","network":network,"action":{
+            "kind":"click","control":{"role":"button","name":"Pay"},
+            "url":"https://example.test/checkout","document_id":"main","node_id":"5","at_ms":4
+        }});
+        let batch = from_browser_steps(&row.to_string(), &mut 1).unwrap();
+        assert_eq!(batch.steps.len(), 1);
+        let candidates = &batch.steps[0].request_wait_candidates;
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["after_step_id"], "rec1");
+        assert_eq!(candidates[0]["source_rows"], json!([4]));
+        assert_eq!(candidates[0]["request_refs"], json!(["req-1"]));
+        assert_eq!(
+            candidates[0]["match"]["url"],
+            "https://example.test/api/order"
+        );
+        assert_eq!(candidates[0]["blockers"], json!([]));
+        assert_eq!(
+            candidates[1]["blockers"],
+            json!(["polling_requires_page_checkpoint"])
+        );
+        assert_eq!(candidates[1]["business_completion"], false);
+    }
+
+    #[test]
+    fn an_unfinished_or_unassigned_request_offers_no_wait_candidate() {
+        let network = [
+            json!({"ref":"req-1","method":"POST","url":"https://example.test/api/order","type":"XHR",
+                "status":0,"count":1,"body_status":"pending_timeout","lifecycle":"unfinished","polling":"no",
+                "attribution":{"state":"assigned","confidence":"medium","reasons":["same_document"]}}),
+            json!({"ref":"req-2","method":"POST","url":"https://example.test/api/other","type":"XHR",
+                "status":500,"count":1,"body_status":"ok","lifecycle":"failed","polling":"no",
+                "attribution":{"state":"assigned","confidence":"medium","reasons":["same_document"]}}),
+            json!({"ref":"req-3","method":"POST","url":"https://example.test/api/low","type":"XHR",
+                "status":200,"count":1,"body_status":"ok","lifecycle":"finished","polling":"no",
+                "attribution":{"state":"ambiguous","confidence":"low","reasons":["clock_overlap"]}}),
+        ];
+        let row = json!({"id":4,"kind":"action","network":network,"action":{
+            "kind":"click","control":{"role":"button","name":"Pay"},
+            "url":"https://example.test/checkout","document_id":"main","node_id":"5","at_ms":4
+        }});
+        let batch = from_browser_steps(&row.to_string(), &mut 1).unwrap();
+        assert!(batch.steps[0].request_wait_candidates.is_empty());
     }
 
     #[test]

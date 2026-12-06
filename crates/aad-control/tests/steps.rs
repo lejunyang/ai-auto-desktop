@@ -522,6 +522,7 @@ fn act(id: &str, title: Option<&str>, locator: Locator, action: Value) -> Step {
         check: None,
         input: None,
         note: None,
+        request_wait_candidates: Vec::new(),
     }
 }
 
@@ -723,6 +724,7 @@ fn a_check_waits_for_an_element_to_appear() {
         }),
         input: None,
         note: None,
+        request_wait_candidates: Vec::new(),
     };
     let early = steps::perform(&session, &check, &Map::new(), Duration::from_secs(5));
     assert_eq!(early.unwrap_err().code, "STEP.CHECK_FAILED");
@@ -761,6 +763,7 @@ fn a_check_waits_out_a_moment_of_two_matches() {
         check: Some(Check { present, within_ms }),
         input: None,
         note: None,
+        request_wait_candidates: Vec::new(),
     };
     *backend.twins.lock().unwrap() = 2;
     let passed = steps::perform(
@@ -993,6 +996,7 @@ fn compiled_steps_run_through_the_engine() {
             }),
             input: None,
             note: None,
+            request_wait_candidates: Vec::new(),
         },
     ];
     let document = steps::workflow("save-notes", &steps).unwrap();
