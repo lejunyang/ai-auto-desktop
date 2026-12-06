@@ -1150,6 +1150,177 @@ test('a clock sample that cannot be written leaves the request unmapped and repo
   }
 });
 
+test('a conflicting page clock keeps the request unassigned with the conflict reason', {skip:!process.env.AAD_TEST_CLOCK_HOOKS}, async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Test-only hook: every page-clock refresh also persists a second sample
+  // whose offset cannot intersect the real one, so a mapping must report a
+  // conflict instead of silently choosing one read.
+  env.AAD_TEST_CLOCK_CONFLICT='1';
+  const page=`<!doctype html><meta charset="UTF-8"><title>时钟冲突</title>
+<button id="go" type="button">下单</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    fetch('/api/conflict',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let served=false;
+  const server=(req,res)=>{
+    if(req.url==='/api/conflict'){req.resume();req.on('end',()=>{served=true;res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'clock-conflict');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    // The conflict only exists after a periodic refresh, so wait until the
+    // page's document has two performance samples that cannot agree.
+    const conflicted=async()=>{
+      const rows=(await jsonl(join(out,'evidence','clocks.jsonl')).catch(()=>[])).filter(r=>r.source==='performance');
+      const byDocument=new Map();
+      for(const row of rows){
+        const values=byDocument.get(row.document_id)??[];
+        values.push(row.source_ms);byDocument.set(row.document_id,values);
+      }
+      for(const values of byDocument.values()) if(Math.max(...values)-Math.min(...values)>50000) return true;
+      return false;
+    };
+    await until('conflicting clock sample',conflicted,25000);
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('request served',()=>served,10000);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+
+    const intents=(await jsonl(join(out,'evidence','intent.jsonl'))).filter(r=>r.phase==='begin'&&r.kind==='pointer');
+    assert.ok(intents.length>0,'the click must persist a pointer intent begin row');
+    const intent=intents[0];
+    assert.equal(intent.clock_status,'conflict',JSON.stringify(intent));
+    assert.equal(intent.clock_source,'performance',JSON.stringify(intent));
+    assert.match(intent.clock_source_identity,/^perf:/,JSON.stringify(intent));
+    assert.equal(typeof intent.clock_version,'number',JSON.stringify(intent));
+    assert.ok(intent.clock_sample_ref,JSON.stringify(intent));
+    assert.equal(typeof intent.clock_source_ms,'number',JSON.stringify(intent));
+    assert.equal(intent.mapped_lo_ms,undefined,'a conflict must not carry a trusted interval');
+
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const group=network.find(r=>r.request?.url?.endsWith('/api/conflict'));
+    assert.ok(group,'the POST must be recorded');
+    const decision=group.attribution;
+    assert.equal(decision.state,'unassigned',JSON.stringify(decision));
+    assert.equal(decision.step_id,null,JSON.stringify(decision));
+    assert.equal(decision.confidence,'low',JSON.stringify(decision));
+    assert.ok(decision.reasons.includes('clock_conflict'),JSON.stringify(decision));
+    // The request's own CDP clock stayed valid; only the action's page clock
+    // conflicted, so the failure is on the candidate, not the request.
+    const clock=decision.request_clock;
+    assert.equal(clock.status,'mapped',JSON.stringify(clock));
+    assert.equal(clock.source,'cdp',JSON.stringify(clock));
+    const candidate=decision.candidates?.[0];
+    assert.ok(candidate,'the conflicted intent must remain a candidate');
+    assert.equal(candidate.clock.status,'conflict',JSON.stringify(candidate));
+    assert.equal(candidate.clock.interval,null,JSON.stringify(candidate));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('a page clock that went stale before the click keeps the request unassigned', {skip:!process.env.AAD_TEST_CLOCK_HOOKS}, async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Test-only hook: withhold page-clock refreshes so the initial sample ages
+  // past the freshness window and a mapping must report `stale`.
+  env.AAD_TEST_CLOCK_STALE='1';
+  const page=`<!doctype html><meta charset="UTF-8"><title>时钟过期</title>
+<button id="go" type="button">下单</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    fetch('/api/stale',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let served=false;
+  const server=(req,res)=>{
+    if(req.url==='/api/stale'){req.resume();req.on('end',()=>{served=true;res.writeHead(201,{'content-type':'application/json'});res.end('{"ok":true}');});return;}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    const out=join(env.AAD_RECORDINGS_DIR,'clock-stale');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60'],env);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    // The recorder sampled the page clock once at install. Stop refreshing it
+    // and let that sample age past the freshness window before clicking.
+    await delay(32000);
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await until('request served',()=>served,10000);
+    await delay(500);
+    await ok(['browser','record','stop','--out',out],env);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+
+    const intents=(await jsonl(join(out,'evidence','intent.jsonl'))).filter(r=>r.phase==='begin'&&r.kind==='pointer');
+    assert.ok(intents.length>0,'the click must persist a pointer intent begin row');
+    const intent=intents[0];
+    assert.equal(intent.clock_status,'stale',JSON.stringify(intent));
+    assert.equal(intent.clock_source,'performance',JSON.stringify(intent));
+    assert.match(intent.clock_source_identity,/^perf:/,JSON.stringify(intent));
+    assert.equal(typeof intent.clock_version,'number',JSON.stringify(intent));
+    assert.ok(intent.clock_sample_ref,JSON.stringify(intent));
+    assert.equal(typeof intent.clock_source_ms,'number',JSON.stringify(intent));
+    assert.equal(intent.mapped_lo_ms,undefined,'a stale sample must not be extrapolated into an interval');
+
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    const group=network.find(r=>r.request?.url?.endsWith('/api/stale'));
+    assert.ok(group,'the POST must be recorded');
+    const decision=group.attribution;
+    assert.equal(decision.state,'unassigned',JSON.stringify(decision));
+    assert.equal(decision.step_id,null,JSON.stringify(decision));
+    assert.equal(decision.confidence,'low',JSON.stringify(decision));
+    assert.ok(decision.reasons.includes('clock_stale'),JSON.stringify(decision));
+    const clock=decision.request_clock;
+    assert.equal(clock.status,'mapped',JSON.stringify(clock));
+    assert.equal(clock.source,'cdp',JSON.stringify(clock));
+    const candidate=decision.candidates?.[0];
+    assert.ok(candidate,'the stale intent must remain a candidate');
+    assert.equal(candidate.clock.status,'stale',JSON.stringify(candidate));
+    assert.equal(candidate.clock.interval,null,JSON.stringify(candidate));
+  } finally {
+    if(recorder) await recorder;
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
 test('more than 128 identical requests keep their total and each final revision', async () => {
   const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
   await mkdir(join(root,'leases'),{recursive:true});

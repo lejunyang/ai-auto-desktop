@@ -943,10 +943,26 @@ impl Recorder {
             let contexts: Vec<(String, i64)> =
                 self.pages[index].contexts.keys().take(8).cloned().collect();
             for (session, context) in contexts {
+                // Test-only: withhold page-clock refreshes so the initial sample
+                // ages past the freshness window and a mapping must report
+                // `stale` instead of extrapolating.
+                #[cfg(feature = "lifecycle-test-hooks")]
+                if std::env::var_os("AAD_TEST_CLOCK_STALE").is_some() {
+                    continue;
+                }
                 if let Some(sample) =
                     read_perf_clock(&mut self.pages[index].client, &session, context, base)
                 {
                     self.journal_perf(&session, &sample.0, sample.1);
+                    // Test-only: persist a second sample whose offset cannot
+                    // intersect the real one, so a mapping must report
+                    // `conflict` rather than smoothing disagreeing reads.
+                    #[cfg(feature = "lifecycle-test-hooks")]
+                    if std::env::var_os("AAD_TEST_CLOCK_CONFLICT").is_some() {
+                        let mut conflicting = sample.1;
+                        conflicting.source_ms += 60_000.0;
+                        self.journal_perf(&session, &sample.0, conflicting);
+                    }
                 }
             }
         }
