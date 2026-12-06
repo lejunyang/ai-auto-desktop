@@ -253,9 +253,17 @@ def drag_fixture(icon, role="both", obstructed=False, second_dnd=None):
             GLib.idle_add(place)
 
     def read(stream, _condition):
-        if not stream.readline():
+        line = stream.readline()
+        if not line:
             Gtk.main_quit()
             return False
+        fields = line.split()
+        if len(fields) == 3 and fields[0] == "move":
+            # A saved replay needs the same fixture at a new screen position.
+            # Move from inside GTK: a reparenting WM can apply an external
+            # client move to the frame instead (#2983). The caller proves the
+            # shift through independent X11 and AT-SPI reads.
+            window.move(int(fields[1]), int(fields[2]))
         state = {"drops": drops, "placements": placements,
                  "source": len(source.get_children()),
                  "destination": row.get_parent() == destination}

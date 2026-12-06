@@ -69,10 +69,22 @@ class Fixture:
         self.xid = xid
         self.app = {"provider": PROVIDER}
 
-    def read(self):
-        self.child.stdin.write(b"read\n")
+    def command(self, line):
+        self.child.stdin.write((line + "\n").encode())
         self.child.stdin.flush()
-        return json.loads(readline_bounded(self.child.stdout, 5, "fixture read"))
+        return json.loads(readline_bounded(self.child.stdout, 5, f"fixture {line.split()[0]}"))
+
+    def read(self):
+        return self.command("read")
+
+    def move(self, x, y):
+        """Ask the fixture to move its own GTK window to a new position.
+
+        ``xdotool windowmove`` moves the reparented client, which xfwm4 can
+        leave at the saved frame position (#2983), so the fixture moves itself.
+        The caller still proves the shift through X11 and AT-SPI reads.
+        """
+        return self.command(f"move {int(x)} {int(y)}")
 
     def wait(self, predicate, description, timeout=5):
         return wait_for(self.read, predicate, description, timeout)
@@ -176,6 +188,94 @@ def anchors(control, resource, sample=None):
 def center(node):
     bounds = node["bounds"]
     return bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2
+
+
+def x11_geometry(xid):
+    """Read the window's absolute geometry from the X server, not AT-SPI."""
+    text = run("xwininfo", "-id", xid)
+
+    def number(label):
+        match = re.search(label + r":\s*(-?\d+)", text)
+        assert match, text
+        return int(match.group(1))
+
+    return {"x": number("Absolute upper-left X"),
+            "y": number("Absolute upper-left Y"),
+            "width": number("Width"),
+            "height": number("Height")}
+
+
+def bounds_delta(before, after):
+    return after["x"] - before["x"], after["y"] - before["y"]
+
+
+def assert_endpoints_follow_window(saved, moved):
+    """The window moved and both endpoints shifted by exactly that offset.
+
+    A replay that silently stays at the saved position still hits the centres
+    computed from its own observation, so compare against the geometry captured
+    when the workflow was saved (#2983).
+    """
+    delta = bounds_delta(saved["window"], moved["window"])
+    assert delta != (0, 0), ("the window did not move", saved["window"], moved["window"])
+    for name in ("row", "slot"):
+        assert bounds_delta(saved[name], moved[name]) == delta, (
+            f"the {name} did not shift with the window",
+            saved[name], moved[name], delta)
+    return delta
+
+
+def geometry_snapshot(fixture, control, resource, sample):
+    """One X11 window read plus one fresh AT-SPI observation of the endpoints."""
+    surface, row, slot = anchors(control, resource, sample)
+    return {"window": x11_geometry(fixture.xid),
+            "surface": surface["bounds"],
+            "row": row["bounds"],
+            "slot": slot["bounds"],
+            "nodes": {"surface": surface, "row": row, "slot": slot}}
+
+
+def move_window(fixture, x, y, timeout=5):
+    """Move the fixture and wait until the X server reports a new origin."""
+    before = x11_geometry(fixture.xid)
+    fixture.move(x, y)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        after = x11_geometry(fixture.xid)
+        if (after["x"], after["y"]) != (before["x"], before["y"]):
+            return before, after
+        time.sleep(0.02)
+    raise AssertionError(f"window did not move from {before}: {x11_geometry(fixture.xid)}")
+
+
+def prepare_moved_replay(fixture, control, resource, sample, saved, x, y, timeout=5):
+    """Move the window and prove both anchors moved with it.
+
+    The saved geometry comes from the inline run that wrote the workflow. A
+    replay that stays where it was saved used to pass the centre checks, so the
+    window must differ from the saved origin and the source and destination
+    must shift by that same offset.
+    """
+    before = geometry_snapshot(fixture, control, resource, sample + "-before")
+    x11_before, x11_after = move_window(fixture, x, y, timeout)
+    raise_window(fixture.xid)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            after = geometry_snapshot(fixture, control, resource, sample + "-after")
+            delta = assert_endpoints_follow_window(saved, after)
+            assert_endpoints_follow_window(before, after)
+        except AssertionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+            continue
+        geometry = {"saved": {key: saved[key] for key in ("window", "surface", "row", "slot")},
+                    "before": {key: before[key] for key in ("window", "surface", "row", "slot")},
+                    "after": {key: after[key] for key in ("window", "surface", "row", "slot")},
+                    "x11": {"before": x11_before, "after": x11_after},
+                    "delta": {"x": delta[0], "y": delta[1]}}
+        return {"nodes": after["nodes"], "geometry": geometry}
 
 
 def stop_control(control):
@@ -987,6 +1087,32 @@ def probe():
     rejects(lambda: assert_old_path_events(straight, source, destination,
                                            expected=[(200, 100), (290, 100)]),
             "an explicit path that missed its waypoints")
+
+    # A saved replay must prove the window and both anchors really moved.
+    # The old centre checks accepted a replay that stayed at the saved origin
+    # (#2983).
+    saved_geometry = {
+        "window": {"x": 5, "y": 29, "width": 680, "height": 400},
+        "row": {"x": 50, "y": 198, "width": 136, "height": 56},
+        "slot": {"x": 498, "y": 198, "width": 136, "height": 58}}
+    moved_geometry = {
+        "window": {"x": 145, "y": 209, "width": 680, "height": 400},
+        "row": {"x": 190, "y": 378, "width": 136, "height": 56},
+        "slot": {"x": 638, "y": 378, "width": 136, "height": 58}}
+    assert assert_endpoints_follow_window(saved_geometry, moved_geometry) == (140, 180)
+    rejects(lambda: assert_endpoints_follow_window(saved_geometry, saved_geometry),
+            "a replay that stayed at the saved position")
+    stuck = {"window": moved_geometry["window"],
+             "row": saved_geometry["row"], "slot": saved_geometry["slot"]}
+    rejects(lambda: assert_endpoints_follow_window(saved_geometry, stuck),
+            "a window that moved without its endpoints")
+    skewed = {"window": moved_geometry["window"],
+              "row": {"x": saved_geometry["row"]["x"] + 140,
+                      "y": saved_geometry["row"]["y"] + 179,
+                      "width": 136, "height": 56},
+              "slot": moved_geometry["slot"]}
+    rejects(lambda: assert_endpoints_follow_window(saved_geometry, skewed),
+            "a source that shifted by a different offset")
     print(json.dumps({"probe": "passed"}))
 
 
@@ -1254,6 +1380,11 @@ def main():
 
             with fixture_session(control, errors) as (fixture, resource):
                 surface, row, slot = anchors(control, resource, "mcp-inline")
+                # The replay must differ from the geometry saved here, otherwise
+                # it silently re-runs at the same position (#2983).
+                saved = {"window": x11_geometry(fixture.xid),
+                         "surface": surface["bounds"],
+                         "row": row["bounds"], "slot": slot["bounds"]}
                 step = {"id": "drag", "app": fixture.app,
                         "locator": {"name": ROW}, "to": {"name": SLOT},
                         "action": {"type": "drag",
@@ -1274,36 +1405,41 @@ def main():
 
             with fixture_session(control, errors) as (fixture, resource):
                 # The saved step resolves the same names at a new window position.
-                run("xdotool", "windowmove", fixture.xid, "140", "180")
-                raise_window(fixture.xid)
-                time.sleep(0.2)
-                surface, row, slot = anchors(control, resource, "mcp-replay")
+                prepared = prepare_moved_replay(fixture, control, resource, "mcp-replay",
+                                                saved, 140, 180)
+                surface, row, slot = (prepared["nodes"][name]
+                                      for name in ("surface", "row", "slot"))
                 place_pointer(surface)
                 replay, trace = record(recorder, lambda: mcp.tool(
                     "run_workflow", {"name": "timed_drag_fixture"}))
                 samples.write(json.dumps({"name": "mcp-replay", "reply": replay,
-                                          "trace": trace}) + "\n")
+                                          "trace": trace,
+                                          "geometry": prepared["geometry"]}) + "\n")
                 assert replay["status"] == "succeeded", replay
-                verify_success(fixture, trace, center(row), center(slot),
-                               replay["steps"][0]["input_timing"],
+                receipt = replay["steps"][0]["input_timing"]
+                assert receipt["seed"] == SEED and receipt["speed"] == 1, receipt
+                verify_success(fixture, trace, center(row), center(slot), receipt,
                                replay["steps"][0]["input_progress"])
             mcp.tool("control_close", {})
 
             with fixture_session(control, errors) as (fixture, resource):
-                run("xdotool", "windowmove", fixture.xid, "60", "220")
-                raise_window(fixture.xid)
-                time.sleep(0.2)
-                surface, row, slot = anchors(control, resource, "cli-replay")
+                prepared = prepare_moved_replay(fixture, control, resource, "cli-replay",
+                                                saved, 60, 220)
+                surface, row, slot = (prepared["nodes"][name]
+                                      for name in ("surface", "row", "slot"))
                 place_pointer(surface)
                 replay, trace = record(recorder, lambda: json.loads(run(
                     str(args.aad), "run", "timed_drag_fixture",
                     "--permission", "desktop.input", "--permission", "desktop.observe")))
                 samples.write(json.dumps({"name": "cli-replay", "reply": replay,
-                                          "trace": trace}) + "\n")
+                                          "trace": trace,
+                                          "geometry": prepared["geometry"]}) + "\n")
                 assert replay["status"] == "succeeded", replay
                 timing = replay["step_input_timing"]["drag"]
-                verify_success(fixture, trace, center(row), center(slot),
-                               timing["input_timing"], timing["input_progress"])
+                receipt = timing["input_timing"]
+                assert receipt["seed"] == SEED and receipt["speed"] == 1, receipt
+                verify_success(fixture, trace, center(row), center(slot), receipt,
+                               timing["input_progress"])
 
         check("mcp-and-workflow", mcp_entries)
 

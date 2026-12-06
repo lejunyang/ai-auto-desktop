@@ -44,8 +44,8 @@ XRecord 进程记录按下、途中移动和释放的 X11 时间戳。
 | 中断后恢复 | 紧接着一次正常拟人拖放成功，证明释放与清理到位 |
 | CLI `do drag --human` | 源用 `--name` 行、目标用 `--to-name` 槽，回执与事件和 control 一致 |
 | MCP `control_act` | 用 MCP 自己的观察目标，源行与目标槽分开锚定；全树 schema 禁裸坐标；`input_timing.seed` 上限与 `speed` 下限符合契约 |
-| MCP `run_steps` / `save_workflow` / `run_workflow` | 内联步骤用行/槽两个定位器一次放置；保存后 `describe_workflow` 带回 `input_timing`；窗口移位后重新观察、按名称定位仍一次放置 |
-| CLI `aad run` 回放 | 保存的移位工作流经 `step_input_timing` 回读一次放置 |
+| MCP `run_steps` / `save_workflow` / `run_workflow` | 内联步骤用行/槽两个定位器一次放置；保存后 `describe_workflow` 带回 `input_timing`；窗口移位后用 X11 `xwininfo` 与新的 AT-SPI 观察确认窗口和源/目标一起平移，再按名称定位一次放置 |
+| CLI `aad run` 回放 | 保存的移位工作流先证明窗口与两端一起平移，再经 `step_input_timing` 回读一次放置 |
 | 原生 `desktop.linux_atspi.drag@1` 工作流 | 一次快照后分别 find 源行和目标槽，把两个独立 target 交给 drag，回读 `outputs.drag.backend_result` 一次放置 |
 | 版本与哈希 | 记录 `git` 提交、`aad --version`、helper `describe`、GTK 版本与 aad/helper/脚本/夹具的 SHA-256 |
 
@@ -87,8 +87,9 @@ curve 5/5（12 段走完、恰好一次放置），distinct 仍以 `CONTROL_INVA
 真实 GUI 矩阵已在拟人打字交回独占桌面后串行执行，持有 `/tmp/aad-study-gui.lock`，
 在独立 Xvfb `:118`、私有 D-Bus、xfwm4 和 GTK 3.24.38 上跑完，未触碰 `DISPLAY=:10`。
 
-`verify-x11-timed-drag-gui.ps1 -SampleCount 5` 结果 **34 项检查全部通过、0 失败**
-（`feat/x11-timed-drag@a0b1698`，helper `timed-drag-v1`）：
+`verify-x11-timed-drag-gui.ps1 -SampleCount 5` 当轮按当时判据记录 **34 项检查全部通过、0 失败**
+（`feat/x11-timed-drag@a0b1698`，helper `timed-drag-v1`）；其中移位回放两项判据有误，
+见本节末的更正：
 
 | 验证项 | 实测结果 |
 | --- | --- |
@@ -97,8 +98,15 @@ curve 5/5（12 段走完、恰好一次放置），distinct 仍以 `CONTROL_INVA
 | `speed` 1/2、种子 42 各 ×5 | 10/10 一次放置，同种子计划与持按点序列逐项复现；完整动作跨度（首次移动到释放，含按下前后停顿）speed 1 首样本 726 ms（五次 687–726 ms）、speed 2 首样本 408 ms（五次 377–408 ms），按下至释放中位数 402/224 ms；两阶段运动跨度 speed 1 接近 216–217 ms、持按 231–234 ms，speed 2 接近 104–105 ms、持按 117–122 ms；速度 2 事件更少、时长更短 |
 | 普通浮层、跨进程遮挡、第二个可输入 DND 窗口 | 停发、原地释放、零放置，随后恢复拖放成功 |
 | 按下前后取消、按键已按住 | 零放置，回包后零新增输入，随后正常拖放成功 |
-| CLI / control / MCP / 原生工作流 / 移位回放 | 各入口一次放置，回执字段一致 |
+| CLI / control / MCP / 原生工作流 | 各入口一次放置，回执字段一致 |
 | distinct 异端点 | `CONTROL.INVALID_REQUEST`，零输入 |
+
+上一轮把 `mcp-replay` / `cli-replay` 也记为通过，但原始 `samples.ndjson` 显示这两次与保存时的
+窗口和两端几何完全相同，移动请求没有生效；脚本当时用当前观察的中心作期望值，所以原位置回放
+也会通过。本轮把两条回放路径的移动准备改成共享逻辑：移动前记录 X11 窗口几何和 AT-SPI 两端
+几何，移动后用 `xwininfo` 与新的 AT-SPI 观察在有限时限内确认窗口平移、源和目标按同一偏移
+移动，位置不变即失败，几何写入 `samples.ndjson`。这两组需要在下次获得 GUI 交接后重跑，
+当前不计为已通过。
 
 原 `drag-evidence.zip` 在工作区外用固定源码目录各跑一份 `run.ps1 -Build`（含 `full`）与
 `run.ps1 diagnostic`，默认图标热点保持原样：
