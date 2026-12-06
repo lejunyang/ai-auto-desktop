@@ -206,6 +206,32 @@ fn request_clock(record: &Value) -> clock::ClockEvidence {
         interval,
     }
 }
+/// The decision for a request whose own clock could not be mapped onto the
+/// recorder timeline. It is never assigned; it keeps the request's original
+/// source value, status, version and sample ref so an offline reader can see
+/// which clock evidence was missing. Both the mapped and unmapped paths build
+/// their `request_clock` through `request_clock`, so the two replies share one
+/// serialization of the same evidence.
+fn unmapped_attribution(
+    record: &Value,
+    request_ref: &str,
+    status: clock::ClockStatus,
+    evidence: Vec<String>,
+    candidates: Vec<attribution::Candidate>,
+) -> Value {
+    let (list, total) = candidate_json(&candidates);
+    json!({
+        "schema":1,"request_ref":request_ref,"state":"unassigned",
+        "step_id":null,"confidence":"none",
+        "reasons":[format!("clock_{}", status.as_str())],
+        "candidates":list,"candidates_total":total,
+        "candidates_truncated":total > attribution::MAX_CANDIDATES,
+        "evidence_refs":evidence,
+        "request_clock":request_clock(record).to_json(),
+        "policy_version":attribution::POLICY_VERSION,
+        "revision":1,"final":false
+    })
+}
 fn wire(page: &str, session: &str, request: &str) -> String {
     format!("{page}:{session}:{request}")
 }
@@ -1964,6 +1990,7 @@ impl Recorder {
                         "started_ms":record["started_ms"],"source_timestamp":record["source_timestamp"],
                         "clock_status":record["clock_status"],"clock_version":record["clock_version"],
                         "clock_sample_ref":record["clock_sample_ref"],"clock_source":record["clock_source"],
+                        "clock_source_identity":record["clock_source_identity"],
                         "clock_source_ms":record.get("clock_source_ms").cloned().unwrap_or(Value::Null),
                         "mapped_lo_ms":record.get("mapped_lo_ms").cloned().unwrap_or(Value::Null),
                         "mapped_hi_ms":record.get("mapped_hi_ms").cloned().unwrap_or(Value::Null)}),
@@ -2270,17 +2297,13 @@ impl Recorder {
                     _ => clock::ClockStatus::Missing,
                 };
                 let candidates = self.intent_candidates(&page);
-                let (list, total) = candidate_json(&candidates);
-                record["attribution"] = json!({
-                    "schema":1,"request_ref":request_ref,"state":"unassigned",
-                    "step_id":null,"confidence":"none",
-                    "reasons":[format!("clock_{}", status.as_str())],
-                    "candidates":list,"candidates_total":total,
-                    "candidates_truncated":total > attribution::MAX_CANDIDATES,
-                    "evidence_refs":evidence,
-                    "policy_version":attribution::POLICY_VERSION,
-                    "revision":1,"final":false
-                });
+                record["attribution"] = unmapped_attribution(
+                    record,
+                    &request_ref,
+                    status,
+                    evidence,
+                    candidates,
+                );
                 record["association"] = json!("unassigned");
                 return;
             }
@@ -4698,6 +4721,94 @@ mod checkpoint_export_tests {
         assert_eq!(chain.status, "truncated");
         assert_eq!(chain.unresolved.len(), 1);
         assert_eq!(chain.resolved.len(), 4);
+    }
+
+    #[test]
+    fn an_unmapped_request_clock_keeps_its_source_identity_and_status() {
+        for status in ["missing", "conflict", "stale", "uncertain"] {
+            let record = json!({
+                "clock_source":"cdp","clock_source_identity":"cdp:page:session",
+                "clock_source_ms":1234.5,"clock_status":status,"clock_version":7,
+                "clock_sample_ref":"clock-7"
+            });
+            let clock = request_clock(&record);
+            assert_eq!(clock.source_identity, "cdp:page:session");
+            assert_eq!(clock.status.as_str(), status);
+            assert_eq!(clock.version, 7);
+            assert_eq!(clock.sample_ref.as_deref(), Some("clock-7"));
+            assert_eq!(clock.source_ms, 1234.5);
+            assert!(clock.interval.is_none(), "{status} must not invent an interval");
+        }
+    }
+
+    #[test]
+    fn a_mapped_request_clock_keeps_its_interval() {
+        let record = json!({
+            "clock_source":"cdp","clock_source_identity":"cdp:page:session",
+            "clock_source_ms":1234.5,"clock_status":"mapped","clock_version":7,
+            "clock_sample_ref":"clock-7","mapped_lo_ms":10.0,"mapped_hi_ms":12.0
+        });
+        let clock = request_clock(&record);
+        assert_eq!(clock.status.as_str(), "mapped");
+        assert_eq!(
+            clock.interval.map(|mapped| (mapped.lo_ms, mapped.hi_ms)),
+            Some((10.0, 12.0))
+        );
+    }
+
+    #[test]
+    fn a_request_whose_sample_write_failed_keeps_its_source_and_missing_status() {
+        // A clock sample that could not be persisted is not added to the map,
+        // so the request has no sample ref or version and must stay unmapped.
+        let record = json!({
+            "clock_source":"cdp","clock_source_identity":"cdp:page:session",
+            "clock_source_ms":1234.5,"clock_status":"missing","clock_version":0,
+            "clock_sample_ref":null
+        });
+        let clock = request_clock(&record);
+        assert_eq!(clock.status.as_str(), "missing");
+        assert_eq!(clock.source_identity, "cdp:page:session");
+        assert_eq!(clock.version, 0);
+        assert_eq!(clock.sample_ref, None);
+        assert!(clock.interval.is_none());
+        let decision = unmapped_attribution(
+            &record,
+            "req-4",
+            clock::ClockStatus::Missing,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(decision["reasons"][0], "clock_missing");
+        assert_eq!(decision["request_clock"]["status"], "missing");
+        assert_eq!(decision["request_clock"]["source_identity"], "cdp:page:session");
+        assert_eq!(decision["request_clock"]["version"], 0);
+        assert!(decision["request_clock"]["sample_ref"].is_null());
+        assert!(decision["request_clock"]["interval"].is_null());
+    }
+
+    #[test]
+    fn an_unmapped_decision_carries_its_own_clock_evidence() {
+        let record = json!({
+            "clock_source":"cdp","clock_source_identity":"cdp:page:session",
+            "clock_source_ms":1234.5,"clock_status":"conflict","clock_version":9,
+            "clock_sample_ref":"clock-9"
+        });
+        let decision = unmapped_attribution(
+            &record,
+            "req-3",
+            clock::ClockStatus::Conflict,
+            vec!["stack-3".into()],
+            Vec::new(),
+        );
+        assert_eq!(decision["state"], "unassigned");
+        assert_eq!(decision["confidence"], "none");
+        assert_eq!(decision["reasons"][0], "clock_conflict");
+        assert_eq!(decision["request_clock"]["source_identity"], "cdp:page:session");
+        assert_eq!(decision["request_clock"]["status"], "conflict");
+        assert_eq!(decision["request_clock"]["version"], 9);
+        assert_eq!(decision["request_clock"]["sample_ref"], "clock-9");
+        assert_eq!(decision["request_clock"]["source_ms"], 1234.5);
+        assert!(decision["request_clock"]["interval"].is_null());
     }
 
 }
