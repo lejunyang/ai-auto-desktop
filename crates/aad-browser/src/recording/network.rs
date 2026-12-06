@@ -238,37 +238,52 @@ impl RootLink {
             candidates,
         }
     }
+    /// A qualifying root without a verifiable link. The candidate stays
+    /// visible, but the relation is not inferred from order alone.
+    fn unverified(candidates: Vec<String>) -> Self {
+        Self {
+            root: None,
+            related: "none",
+            reason: Some("no_verifiable_link"),
+            candidates,
+        }
+    }
 }
 
-/// An identity-like key whose value can tie a later request to an earlier one.
-/// Transport and session identifiers are excluded because they are shared by
-/// every request rather than by one business operation.
-fn identity_key(key: &str) -> bool {
+/// The normalized name of an identity-like field. Transport and session
+/// identifiers are excluded because they are shared by every request rather
+/// than by one business operation. The name is kept with the value so a log
+/// `id` cannot be mistaken for an order `order_id` that happens to be equal.
+fn identity_key(key: &str) -> Option<String> {
     let key = key.to_ascii_lowercase().replace(['-', '_'], "");
     if matches!(
         key.as_str(),
         "requestid" | "traceid" | "spanid" | "sessionid" | "pageid" | "frameid" | "connectionid"
     ) {
-        return false;
+        return None;
     }
-    key == "id" || key.ends_with("id") || key == "sku" || key.ends_with("no")
+    (key == "id" || key.ends_with("id") || key == "sku" || key.ends_with("no")).then_some(key)
 }
 
-fn collect_scalar(value: &Value, out: &mut BTreeSet<String>) {
+/// Business identities are (field, value) pairs. Comparing values alone would
+/// tie unrelated fields that happen to hold the same string.
+type BusinessKeys = BTreeSet<(String, String)>;
+
+fn collect_scalar(key: &str, value: &Value, out: &mut BusinessKeys) {
     match value {
         Value::String(text) if text.len() >= 3 => {
-            out.insert(text.clone());
+            out.insert((key.to_string(), text.clone()));
         }
         Value::Number(number) => {
-            out.insert(number.to_string());
+            out.insert((key.to_string(), number.to_string()));
         }
         _ => {}
     }
 }
 
-/// Collect identity values from captured JSON. Opaque strings are ignored: a
-/// matching value is only meaningful when both sides expose it as a field.
-fn collect_identity(value: &Value, out: &mut BTreeSet<String>) {
+/// Collect identity pairs from captured JSON. Opaque strings are ignored: a
+/// match is only meaningful when both sides expose it as a named field.
+fn collect_identity(value: &Value, out: &mut BusinessKeys) {
     match value {
         Value::String(text) => {
             if let Ok(parsed) = serde_json::from_str::<Value>(text) {
@@ -277,8 +292,8 @@ fn collect_identity(value: &Value, out: &mut BTreeSet<String>) {
         }
         Value::Object(map) => {
             for (key, value) in map {
-                if identity_key(key) {
-                    collect_scalar(value, out);
+                if let Some(key) = identity_key(key) {
+                    collect_scalar(&key, value, out);
                 }
                 collect_identity(value, out);
             }
@@ -292,13 +307,15 @@ fn collect_identity(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-fn business_keys(record: &Value) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
+fn business_keys(record: &Value) -> BusinessKeys {
+    let mut keys = BusinessKeys::new();
     if let Some(url) = record["request"]["url"].as_str() {
         if let Ok(url) = url::Url::parse(url) {
             for (key, value) in url.query_pairs() {
-                if identity_key(&key) && value.len() >= 3 {
-                    keys.insert(value.into_owned());
+                if let Some(key) = identity_key(&key) {
+                    if value.len() >= 3 {
+                        keys.insert((key, value.into_owned()));
+                    }
                 }
             }
         }
@@ -438,10 +455,16 @@ impl Groups {
             .collect();
         match candidates.as_slice() {
             [] => RootLink::none(),
-            [only] => match only["id"].as_str() {
-                Some(id) => RootLink::one(id, "prior_non_get_same_step"),
-                None => RootLink::none(),
-            },
+            [only] => {
+                let polling_keys = business_keys(record);
+                match only["id"].as_str() {
+                    Some(id) if !business_keys(only).is_disjoint(&polling_keys) => {
+                        RootLink::one(id, "shared_business_key")
+                    }
+                    Some(id) => RootLink::unverified(vec![id.to_string()]),
+                    None => RootLink::none(),
+                }
+            }
             _ => {
                 let polling_keys = business_keys(record);
                 let matching: Vec<&&Value> = candidates
@@ -490,7 +513,7 @@ impl Groups {
         let mut polling = self.polling(&endpoint, &record);
         if polling["state"] != "no" {
             let link = self.related_root(&record);
-            if link.root.is_some() || link.related == "ambiguous" {
+            if link.root.is_some() || !link.candidates.is_empty() {
                 polling["root_request_ref"] = json!(link.root);
                 polling["related"] = json!(link.related);
                 if let Some(reason) = link.reason {
@@ -692,6 +715,60 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("multiple_root_candidates")));
+    }
+
+    #[test]
+    fn a_single_prior_post_without_a_verifiable_link_stays_unverified() {
+        let mut groups = Groups::new();
+        groups.add(post_record(
+            0,
+            "https://example.com/order",
+            json!("{\"action\":\"submit\"}"),
+            1_000,
+        ));
+        for id in 1..4u64 {
+            groups.add(poll_record(id, "https://example.com/status", json!(1)));
+        }
+        let status = status_group(&groups);
+        assert_eq!(status["polling"]["state"], "yes");
+        assert_eq!(status["polling"]["related"], "none");
+        assert_eq!(status["polling"]["root_request_ref"], Value::Null);
+        assert_eq!(
+            status["polling"]["root_candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(status["polling"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("no_verifiable_link")));
+    }
+
+    #[test]
+    fn an_equal_value_in_a_different_field_is_not_a_business_link() {
+        let mut groups = Groups::new();
+        // The log request carries `id`, the polling response carries
+        // `order_id`; the same digits must not tie them together.
+        groups.add(post_record(
+            0,
+            "https://example.com/log",
+            json!("{\"id\":\"12345\"}"),
+            1_000,
+        ));
+        for id in 1..4u64 {
+            let mut record = poll_record(id, "https://example.com/status", json!(1));
+            record["body"] = json!("{\"order_id\":\"12345\",\"status\":\"waiting\"}");
+            groups.add(record);
+        }
+        let status = status_group(&groups);
+        assert_eq!(status["polling"]["related"], "none");
+        assert_eq!(status["polling"]["root_request_ref"], Value::Null);
+        assert!(status["polling"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("no_verifiable_link")));
     }
 
     #[test]
