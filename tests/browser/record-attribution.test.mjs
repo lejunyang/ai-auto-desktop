@@ -38,11 +38,14 @@ const evidence=async(out,name)=>jsonl(join(out,'evidence',name)).catch(()=>[]);
 async function keepRecordingForReview(out){
   const dir=process.env.AAD_TEST_KEEP_DIR;
   if(!dir||!out) return;
+  const name=out.slice(out.lastIndexOf('/')+1);
+  const target=join(dir,`${name}-${Date.now()}`);
   try{
     await mkdir(dir,{recursive:true});
-    const name=out.slice(out.lastIndexOf('/')+1);
-    await cp(out,join(dir,`${name}-${Date.now()}`),{recursive:true});
-  }catch{}
+    await cp(out,target,{recursive:true});
+  }catch(err){
+    console.error(`keepRecordingForReview failed: could not copy ${out} to ${target}:`,err);
+  }
 }
 // The highest-revision decision for a request, cross-checked against the
 // network projection walkthrough and export read.
