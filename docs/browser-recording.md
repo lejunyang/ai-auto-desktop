@@ -200,7 +200,7 @@ aad run 后台开权限 --permission desktop.input --permission desktop.observe
 
 每条请求、意图和消息在到达时保存换算后的时间区间。之后页面导航、上下文清除或会话断开会让实时时钟映射失效，但旧证据仍用它自己的区间参与判定，不会被新时钟重算成 `clock_missing`。
 
-`evidence/request-index.jsonl` 每个请求一行，记录它属于哪个展示分组。停止时录制器按开始时间重新分组，`group_ref` 指向最终 `evidence/network.jsonl` 里的组头；`recorded_group_ref` 保留录制完成时第一次刷盘或折叠到的组头。同一端点的请求完成顺序与开始顺序相反时，两者会不同：最终组头可能是后完成、先开始的请求。用 `group_ref` 找最终分组，用 `recorded_group_ref` 回看录制期间的折叠关系。
+`evidence/request-index.jsonl` 每个请求一行，记录它属于哪个展示分组。停止时录制器按开始时间重新分组，`group_ref` 指向最终 `evidence/network.jsonl` 里的组头；`recorded_group_ref` 保留录制完成时第一次刷盘或折叠到的组头。同一端点的请求完成顺序与开始顺序相反时，两者会不同：最终组头可能是后完成、先开始的请求。用 `group_ref` 找最终分组，用 `recorded_group_ref` 回看录制期间的折叠关系。收尾时因缺少折叠模板而未重建的请求、以及为缺失请求补建的行没有 `recorded_group_ref`，它们的 `group_ref` 仍指向现存组头。
 
 `aad browser record steps` 会把归属为 `assigned`、置信度 `medium`、生命周期 `finished` 的 XHR/Fetch 请求，作为 `request_wait_candidates` 附在最终回放步骤上，每步最多 8 项。候选只是建议，写明匹配的方法和完整 URL、完成条件 `loadingFinished`、失败即失败、默认 5 秒超时，以及 `business_completion:false`。轮询类请求也会生成候选，但带 `polling_requires_page_checkpoint`，表示传输结束不等于业务就绪。`--save` 会把候选保留在 Recording 的步骤里，并写入 Workflow 的 `metadata.annotations.request_wait_candidates`。当前 `aad run` 不会自动等待：人/AI 按 `request_refs` 核对证据后显式改写工作流才会生效。HTTP 200 不代表业务完成，业务就绪仍用 `mark --wait-name`、`read` 和 `expect`。
 
