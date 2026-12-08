@@ -2496,7 +2496,10 @@ test('a flushed run then a folded endpoint rebuilds an evicted head from its own
       const ref=group.id;
       const start=startByRef.get(ref);
       assert.ok(start,`evicted head ${ref} has no start row`);
-      if(recorded.get(ref)!==ref) previouslyFolded++;
+      const recordedHead=recorded.get(ref);
+      assert.ok(typeof recordedHead==='string'&&recordedHead.length>0,
+        `evicted head ${ref} has no recorded group head`);
+      if(recordedHead!==ref) previouslyFolded++;
       assert.equal(group.stack_ref,start.stack_ref,`evicted head ${ref} borrowed a stack`);
       assert.equal(group.request_id,start.request_id,`evicted head ${ref} borrowed a request id`);
       assert.equal(group.clock_source_identity,start.clock_source_identity,`evicted head ${ref} borrowed a clock identity`);
@@ -2594,6 +2597,8 @@ test('a later-started request that finishes first keeps an index at the final he
     const indexRows=await jsonl(join(out,'evidence','request-index.jsonl'));
     const index=new Map(indexRows.map(row=>[row.ref,row]));
     assert.equal(index.size,2,'request-index must name every request');
+    assert.equal(indexRows.length,2,'request-index must keep exactly one row per request');
+    assert.equal(new Set(indexRows.map(row=>row.ref)).size,2,'request-index must not repeat a ref');
     const network=await jsonl(join(out,'evidence','network.jsonl'));
     const heads=new Set(network.map(group=>group.id));
     assert.equal(network.length,1,'the two identical requests fold into one final group');
@@ -2611,6 +2616,12 @@ test('a later-started request that finishes first keeps an index at the final he
     // was the head while recording, so the earlier one folded into it.
     assert.equal(index.get(second.ref).recorded_group_ref,second.ref);
     assert.equal(index.get(first.ref).recorded_group_ref,second.ref);
+    // The stop-time head owns its own wire key and initiator, not the template's.
+    assert.equal(group.wire_key,startByRef.get(first.ref).wire_key);
+    const initiatorRows=await evidence(out,'initiator.jsonl');
+    const ownInitiator=initiatorRows.find(row=>row.ref===startByRef.get(first.ref).stack_ref)?.initiator;
+    assert.ok(ownInitiator,'the final head has no own initiator journal row');
+    assert.deepEqual(group.initiator,ownInitiator);
     // Each request keeps its own highest final decision; the group head speaks
     // only for itself.
     const latest=new Map();
@@ -2629,6 +2640,100 @@ test('a later-started request that finishes first keeps an index at the final he
         `${ref} final decision ${JSON.stringify(decision.evidence_refs)} misses its own stack`);
     }
     assert.deepEqual(group.attribution,latest.get(first.ref));
+  } finally {
+    if(releaseHeld){try{releaseHeld();}catch{}}
+    if(recorder) await recorder;
+    await keepRecordingForReview(out);
+    await f.close();
+    await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  }
+});
+
+test('a stop-time head keeps the redacted initiator URL', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aad-attribution-'));
+  await mkdir(join(root,'leases'),{recursive:true});
+  await chmod(join(root,'leases'),0o700);
+  const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
+  await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
+  for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
+  // Same completion-order reversal as the previous case, but the document URL
+  // carries a sensitive query and redaction is on. initiator.jsonl keeps the raw
+  // journal row; the stop-time head must filter the restored copy again.
+  const secret='SECRET_ATTRIBUTION_TOKEN';
+  const page=`<!doctype html><meta charset="UTF-8"><title>脱敏后的组头</title>
+<button id="go" type="button">重排</button><p id="status">idle</p>
+<script>
+  document.getElementById('go').addEventListener('click',()=>{
+    const first=fetch('/api/same',{method:'POST'}).then(r=>r.json());
+    const second=fetch('/api/same',{method:'POST'}).then(r=>r.json());
+    Promise.all([first,second]).then(()=>{document.getElementById('status').textContent='done';});
+  });
+</script>`;
+  let sameCount=0,releaseHeld=null;
+  const server=(req,res)=>{
+    if(req.url==='/api/same'){
+      req.resume();req.on('end',()=>{
+        sameCount++;
+        const reply=()=>{res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');};
+        if(sameCount===1) releaseHeld=reply;
+        else reply();
+      });
+      return;
+    }
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    res.end(page);
+  };
+  const f=await fixture(server,['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  let recorder;
+  let out;
+  try {
+    env.AAD_CDP_PORT=String(f.port);
+    await f.cdp.call('Page.navigate',{url:`${f.url}?token=${secret}`});
+    await until('sensitive page loaded',()=>f.cdp.eval(`document.readyState==='complete'&&location.search.includes(${JSON.stringify(secret)})`),15000);
+    out=join(env.AAD_RECORDINGS_DIR,'redacted-reordered');
+    recorder=command(['browser','record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','60','--redact-network'],env,120000);
+    await until('recorder ready',async()=>{
+      const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8').catch(()=>'{}'));
+      const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
+      return manifest.status==='recording'&&ui.length>0;
+    });
+    const point=await f.cdp.eval(`(()=>{const b=document.getElementById('go').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await f.cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    let starts=[];
+    await until('both request starts',async()=>{
+      starts=(await evidence(out,'network-requests.jsonl')).filter(row=>row.phase==='start');
+      return starts.length===2;
+    },30000);
+    const [first,second]=starts;
+    assert.ok(releaseHeld,'the first response was not held');
+    await until('the later-started request completes first',async()=>{
+      const index=await evidence(out,'request-index.jsonl');
+      return index.some(row=>row.ref===second.ref);
+    },30000);
+    releaseHeld();releaseHeld=null;
+    await until('both completions',async()=>{
+      const index=await evidence(out,'request-index.jsonl');
+      return index.some(row=>row.ref===first.ref);
+    },30000);
+    await until('both served',()=>f.cdp.eval("document.getElementById('status').textContent==='done'"),30000);
+    await ok(['browser','record','stop','--out',out],env,120000);
+    const result=await recorder;recorder=undefined;
+    assert.equal(result.code,0,`${result.stdout}\n${result.stderr}`);
+
+    const startByRef=new Map(starts.map(row=>[row.ref,row]));
+    const network=await jsonl(join(out,'evidence','network.jsonl'));
+    assert.equal(network.length,1,'the two identical requests fold into one final group');
+    const group=network[0];
+    assert.equal(group.id,first.ref,'the final head is the earlier-started request');
+    const url=group.initiator?.stack?.callFrames?.[0]?.url||'';
+    assert.ok(url.includes('REDACTED'),`the final head initiator was not redacted: ${url}`);
+    assert.ok(!url.includes(secret),`the final head initiator leaked the secret: ${url}`);
+    // The journal keeps the raw row, so this asserts the projection did the
+    // filtering rather than the source never carrying the secret.
+    const own=await evidence(out,'initiator.jsonl');
+    const row=own.find(entry=>entry.ref===startByRef.get(first.ref).stack_ref);
+    assert.ok(row?.initiator?.stack?.callFrames?.[0]?.url?.includes(secret),'the initiator journal did not carry the raw URL');
   } finally {
     if(releaseHeld){try{releaseHeld();}catch{}}
     if(recorder) await recorder;

@@ -2785,11 +2785,18 @@ impl Recorder {
                     // keep the completion template's initiator. Its own stack
                     // row is the only initiator evidence for this request.
                     if !is_head {
-                        record["initiator"] = record["stack_ref"]
+                        let mut initiator = record["stack_ref"]
                             .as_str()
                             .and_then(|stack| initiators.get(stack))
                             .cloned()
                             .unwrap_or(Value::Null);
+                        // initiator.jsonl keeps the raw journal row; the
+                        // completion-time record was already filtered, so the
+                        // restored copy must pass through the same redaction.
+                        if self.options.redact_network {
+                            network::redact(&mut initiator);
+                        }
+                        record["initiator"] = initiator;
                     }
                 }
                 None => {
