@@ -2652,14 +2652,30 @@ impl Recorder {
             .collect();
         // The request-to-group relation is persisted at completion so a group
         // that folded more than `MAX_MEMBERS` requests can still enumerate all
-        // of them after a flush.
-        let index: BTreeMap<String, String> = self
-            .read_jsonl_lenient("evidence/request-index.jsonl")
+        // of them after a flush. Keep each row's own wire key: the completion
+        // group head may differ from the stop-time head.
+        let index_rows = self.read_jsonl_lenient("evidence/request-index.jsonl");
+        let mut index: BTreeMap<String, String> = BTreeMap::new();
+        let mut own_wire_key: BTreeMap<String, Value> = BTreeMap::new();
+        for row in &index_rows {
+            let (Some(reference), Some(group)) = (row["ref"].as_str(), row["group_ref"].as_str())
+            else {
+                continue;
+            };
+            index.insert(reference.to_string(), group.to_string());
+            if let Some(wire_key) = row.get("wire_key") {
+                own_wire_key.insert(reference.to_string(), wire_key.clone());
+            }
+        }
+        // The stack journal carries each request's own initiator, so a request
+        // that becomes the stop-time head does not speak with the completion
+        // template's initiator.
+        let initiators: BTreeMap<String, Value> = self
+            .read_jsonl_lenient("evidence/initiator.jsonl")
             .into_iter()
             .filter_map(|row| {
                 let reference = row["ref"].as_str()?.to_string();
-                let group = row["group_ref"].as_str()?.to_string();
-                Some((reference, group))
+                Some((reference, row.get("initiator")?.clone()))
             })
             .collect();
         // Each request's own completion-time decision, so an evicted input can
@@ -2748,6 +2764,11 @@ impl Recorder {
             if apply_start_evidence(&mut record, start_rows.get(&reference), is_head) {
                 borrowed_stack += 1;
             }
+            // The completion template carries the completion-time head's wire
+            // key. Every request has its own in the index row.
+            if let Some(wire_key) = own_wire_key.get(&reference) {
+                record["wire_key"] = wire_key.clone();
+            }
             match self
                 .request_inputs
                 .get(&reference)
@@ -2760,6 +2781,16 @@ impl Recorder {
                     self.attribute(&mut record);
                     record["attribution"]["revision"] = json!(2);
                     record["attribution"]["final"] = json!(true);
+                    // A folded member that becomes the stop-time head must not
+                    // keep the completion template's initiator. Its own stack
+                    // row is the only initiator evidence for this request.
+                    if !is_head {
+                        record["initiator"] = record["stack_ref"]
+                            .as_str()
+                            .and_then(|stack| initiators.get(stack))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                    }
                 }
                 None => {
                     // The input was evicted under the resident bound. Restore
@@ -2797,12 +2828,53 @@ impl Recorder {
             .map(|record| record["attribution"].clone())
             .collect();
         let mut rebuilt = network::Groups::new();
+        let mut final_heads: BTreeMap<String, String> = BTreeMap::new();
+        let mut final_wire: BTreeMap<String, Value> = BTreeMap::new();
         for record in records {
-            let _ = rebuilt.add(record);
+            let reference = record["id"].as_str().unwrap_or("").to_string();
+            if let Some(wire_key) = record.get("wire_key") {
+                final_wire.insert(reference.clone(), wire_key.clone());
+            }
+            let head = rebuilt.add(record);
+            final_heads.insert(reference, head);
         }
         let final_groups = rebuilt.take();
         let values: Vec<Value> = final_groups.values().cloned().collect();
         self.storage.replace("evidence/network.jsonl", &values)?;
+        // The completion-time index names the group that first finished. The
+        // stop-time projection regroups by start order, so the same request can
+        // become a member of an earlier head. Rewrite the index to the final
+        // heads, keeping the recording-time relation for review. A request whose
+        // display template was missing keeps its original row so the offline
+        // coverage check can still see it.
+        let mut rewritten_index: Vec<Value> =
+            Vec::with_capacity(index_rows.len().max(final_heads.len()));
+        let mut written: HashSet<String> = HashSet::new();
+        for row in &index_rows {
+            let Some(reference) = row["ref"].as_str() else {
+                rewritten_index.push(row.clone());
+                continue;
+            };
+            written.insert(reference.to_string());
+            let mut row = row.clone();
+            if let Some(head) = final_heads.get(reference) {
+                row["recorded_group_ref"] = row["group_ref"].clone();
+                row["group_ref"] = json!(head);
+            }
+            rewritten_index.push(row);
+        }
+        for (reference, head) in &final_heads {
+            if written.contains(reference) {
+                continue;
+            }
+            let mut row = json!({"ref":reference,"group_ref":head,"hop":0});
+            if let Some(wire_key) = final_wire.get(reference) {
+                row["wire_key"] = wire_key.clone();
+            }
+            rewritten_index.push(row);
+        }
+        self.storage
+            .replace("evidence/request-index.jsonl", &rewritten_index)?;
         for entry in journal {
             self.storage.append("evidence/attribution.jsonl", &entry)?;
         }
@@ -3581,6 +3653,27 @@ pub fn capability_integrity(out: &Path) -> Result<Option<CapabilityIntegrity>> {
         for row in &index {
             if row["group_ref"].as_str().is_none_or(str::is_empty) {
                 problems.push("evidence/request-index.jsonl has a row without a group_ref".into());
+            }
+        }
+        // The index must name the stop-time projection, not a completion-time
+        // head that the final regrouping replaced. A dangling group ref is the
+        // evidence that a request has no reachable final group.
+        if !groups.is_empty() {
+            let heads: HashSet<String> = groups
+                .iter()
+                .filter_map(|group| group["id"].as_str().map(str::to_string))
+                .collect();
+            for row in &index {
+                let (Some(reference), Some(group)) =
+                    (row["ref"].as_str(), row["group_ref"].as_str())
+                else {
+                    continue;
+                };
+                if !group.is_empty() && !heads.contains(group) {
+                    problems.push(format!(
+                        "request {reference} points at {group}, which is not a group head in evidence/network.jsonl"
+                    ));
+                }
             }
         }
         let stack_refs: HashSet<String> = stack_rows
