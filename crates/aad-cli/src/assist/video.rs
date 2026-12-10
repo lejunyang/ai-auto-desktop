@@ -96,7 +96,33 @@ fn search_named(path: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
     }
     dirs.iter()
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| executable(candidate))
+}
+
+/// Whether `path` is a file the command would run: the same test the
+/// platform's own PATH search makes, so the path fixed here is the one that
+/// executes. On Unix that is an executable file for this user; a directory
+/// or a plain file without execute permission is passed over, as execvp
+/// would pass it over.
+fn executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // access(2) answers for the user who would execute it, including
+        // ACLs and root, rather than the mode bits alone.
+        // SAFETY: `path` is a valid NUL-terminated C string.
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// ffmpeg from `explicit`, `AAD_FFMPEG` or PATH. `Ok(None)` when none was
@@ -1656,6 +1682,35 @@ mod tests {
             .unwrap()
             .hit
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn path_search_passes_over_what_the_command_cannot_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(&second, &log, &[]);
+        let dirs = vec![first.clone(), second.clone()];
+        // A directory named like the executable is not one.
+        std::fs::create_dir_all(first.join("ffmpeg")).unwrap();
+        assert_eq!(resolve_in(None, None, &dirs), Some((ffmpeg.clone(), false)));
+        // A plain file without execute permission is passed over, as execvp
+        // would pass it over, and the executable further down PATH is used.
+        std::fs::remove_dir(first.join("ffmpeg")).unwrap();
+        std::fs::write(first.join("ffmpeg"), "not executable").unwrap();
+        assert_eq!(
+            resolve_in(Some(Path::new("ffmpeg")), None, &dirs),
+            Some((ffmpeg.clone(), true))
+        );
+        assert_eq!(
+            resolve_in(None, Some(PathBuf::from("ffmpeg")), &dirs),
+            Some((ffmpeg.clone(), true))
+        );
+        assert_eq!(resolve_in(None, None, &dirs), Some((ffmpeg.clone(), false)));
     }
 
     #[test]
