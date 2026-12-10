@@ -758,47 +758,36 @@ fn read_cache(cache: &Path, key: &Value) -> Option<Probe> {
         return None;
     }
     let mut chosen = Vec::new();
-    for (codec_name, encoder) in &report.encoders {
-        let (codec, candidates) = allowed.iter().find(|(c, _)| c.name() == codec_name)?;
-        if !candidates.contains(&encoder.as_str()) {
-            return None;
-        }
-        chosen.push((*codec, encoder.clone()));
-    }
     let mut tried = Vec::new();
     for entry in &report.tried {
-        if !allowed
+        let (codec, _) = allowed
             .iter()
-            .any(|(_, candidates)| candidates.contains(&entry.encoder.as_str()))
-        {
-            return None;
-        }
+            .find(|(_, candidates)| candidates.contains(&entry.encoder.as_str()))?;
         if entry.hardware != known(&entry.encoder).map(|k| k.hardware) {
             return None;
         }
         match (entry.ok, entry.error.as_deref()) {
             (false, Some(error)) if !error.is_empty() => {}
-            (true, None) => {}
+            (true, None) => {
+                // The trial stops at the first encoder that works, so a
+                // codec has at most one successful entry.
+                if chosen.iter().any(|(c, _)| c == codec) {
+                    return None;
+                }
+                chosen.push((*codec, entry.encoder.clone()));
+            }
             _ => return None,
         }
         tried.push(serde_json::to_value(entry).ok()?);
     }
-    // A chosen encoder is one the trial recorded as working, and never one
-    // recorded as failed.
-    for (_, encoder) in &chosen {
-        let mut worked = false;
-        for entry in &report.tried {
-            if entry.encoder == *encoder {
-                if entry.ok {
-                    worked = true;
-                } else {
-                    return None;
-                }
-            }
-        }
-        if !worked {
-            return None;
-        }
+    // The stored mapping is exactly the index of successful trials; a
+    // cleared or short mapping would hide a working encoder.
+    let expected: std::collections::BTreeMap<String, String> = chosen
+        .iter()
+        .map(|(codec, encoder)| (codec.name().to_string(), encoder.clone()))
+        .collect();
+    if expected != report.encoders {
+        return None;
     }
     Some(Probe {
         ffmpeg: Some(Ffmpeg {
@@ -1946,6 +1935,10 @@ mod tests {
                 Box::new(|d| d["probe"]["tried"] = serde_json::json!([])),
             ),
             (
+                "successful trial missing from the encoders mapping",
+                Box::new(|d| d["probe"]["encoders"] = serde_json::json!({})),
+            ),
+            (
                 "chosen encoder recorded as failed",
                 Box::new(|d| {
                     d["probe"]["tried"][0]["ok"] = serde_json::json!(false);
@@ -2046,6 +2039,45 @@ mod tests {
         assert!(hit.hit);
         assert_eq!(hit.probe.encoder(Codec::Vp9), None);
         // A hit runs no ffmpeg, even with no encoder chosen.
+        assert_eq!(runs(&log), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failure_followed_by_the_same_success_still_hits() {
+        // --encoder vp9_qsv --encoder vp9_qsv: the first trial failed and
+        // the repeated name worked. The earlier false record is not damage.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let canonical = std::fs::canonicalize(&ffmpeg).unwrap();
+        let settings = settings();
+        let named = vec!["vp9_qsv".to_string(), "vp9_qsv".to_string()];
+        let key = cache_key(&canonical, &[Codec::Vp9], &named, &settings).unwrap();
+        let document = serde_json::json!({
+            "key": key,
+            "probe": {
+                "ffmpeg": {"path": canonical.to_string_lossy(), "version": "fake-1.0"},
+                "encoders": {"vp9": "vp9_qsv"},
+                "tried": [
+                    {"encoder": "vp9_qsv", "hardware": true, "ok": false, "error": "no", "ms": 1},
+                    {"encoder": "vp9_qsv", "hardware": true, "ok": true, "ms": 2},
+                ],
+            },
+        });
+        let cache = dir.path().join("probe.json");
+        std::fs::write(&cache, document.to_string()).unwrap();
+        let hit = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &named,
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(hit.hit);
+        assert_eq!(hit.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
         assert_eq!(runs(&log), "");
     }
 
