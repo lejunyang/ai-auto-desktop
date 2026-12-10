@@ -55,18 +55,23 @@ pub struct Ffmpeg {
     pub version: String,
 }
 
-/// ffmpeg from `explicit`, `AAD_FFMPEG` or PATH. `Ok(None)` when none was
-/// asked for and none is on PATH; an error when the one asked for does not run.
-pub fn locate(explicit: Option<&Path>) -> Result<Option<Ffmpeg>> {
+/// The ffmpeg to use before checking that it runs: `explicit`, `AAD_FFMPEG`
+/// or PATH, with whether it was asked for by name.
+fn resolve(explicit: Option<&Path>) -> Option<(PathBuf, bool)> {
     let from_env = std::env::var_os("AAD_FFMPEG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let (path, required) = match explicit.map(Path::to_path_buf).or(from_env) {
-        Some(path) => (path, true),
-        None => match on_path() {
-            Some(path) => (path, false),
-            None => return Ok(None),
-        },
+    match explicit.map(Path::to_path_buf).or(from_env) {
+        Some(path) => Some((path, true)),
+        None => on_path().map(|path| (path, false)),
+    }
+}
+
+/// ffmpeg from `explicit`, `AAD_FFMPEG` or PATH. `Ok(None)` when none was
+/// asked for and none is on PATH; an error when the one asked for does not run.
+pub fn locate(explicit: Option<&Path>) -> Result<Option<Ffmpeg>> {
+    let Some((path, required)) = resolve(explicit) else {
+        return Ok(None);
     };
     let output = command(&path)
         .args(["-hide_banner", "-version"])
@@ -456,6 +461,14 @@ impl Probe {
             .map(|(_, name)| name.as_str())
     }
 
+    /// Makes `encoder` the one chosen for `codec`.
+    pub fn choose(&mut self, codec: Codec, encoder: &str) {
+        match self.chosen.iter_mut().find(|(c, _)| *c == codec) {
+            Some(entry) => entry.1 = encoder.to_string(),
+            None => self.chosen.push((codec, encoder.to_string())),
+        }
+    }
+
     pub fn report(&self) -> Value {
         let chosen: serde_json::Map<String, Value> = self
             .chosen
@@ -526,6 +539,211 @@ pub fn probe(
     probe
 }
 
+/// A probe and where it came from.
+pub struct Probed {
+    pub probe: Probe,
+    /// The cache file read or written; `None` when there is no cache directory.
+    pub cache: Option<PathBuf>,
+    /// Whether `probe` came from the cache, so ffmpeg did not run at all.
+    pub hit: bool,
+}
+
+/// The user's cache directory: XDG_CACHE_HOME (or ~/.cache) on Linux,
+/// ~/Library/Caches on macOS and LOCALAPPDATA on Windows.
+fn user_cache() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(|home| PathBuf::from(home).join("Library").join("Caches"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join(".cache"))
+            })
+    }
+}
+
+/// Where the probe cache lives: one file in the user's cache directory.
+pub fn cache_path() -> Option<PathBuf> {
+    Some(
+        user_cache()?
+            .join("ai-auto-desktop")
+            .join("assist-video-probe.json"),
+    )
+}
+
+/// What makes a cached probe valid: the ffmpeg binary and everything that
+/// changes what the trial does.
+fn cache_key(
+    ffmpeg: &Path,
+    codecs: &[Codec],
+    named: &[String],
+    settings: &Settings,
+) -> Option<Value> {
+    let path = std::fs::canonicalize(ffmpeg).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |age| u64::try_from(age.as_nanos()).unwrap_or(u64::MAX));
+    Some(json!({
+        "format": 1,
+        "aad": env!("CARGO_PKG_VERSION"),
+        "ffmpeg": {
+            "path": path.to_string_lossy(),
+            "size": meta.len(),
+            "mtime_ns": mtime,
+        },
+        "codecs": codecs
+            .iter()
+            .map(|codec| json!({
+                "codec": codec.name(),
+                "candidates": candidates(*codec, named),
+            }))
+            .collect::<Vec<_>>(),
+        "settings": {
+            "quality": settings.quality,
+            "bitrate": settings.bitrate,
+            "gop": settings.gop,
+            "preset": settings.preset,
+            "chroma444": settings.chroma444,
+            "extra": settings.extra,
+            "fps": settings.fps,
+            "max_width": settings.max_width,
+            "max_height": settings.max_height,
+        },
+    }))
+}
+
+/// The probe stored under `key`, if the cache names exactly this ffmpeg,
+/// version, candidate order and settings. Anything unreadable is a miss.
+fn read_cache(cache: &Path, key: &Value) -> Option<Probe> {
+    let text = std::fs::read_to_string(cache).ok()?;
+    let document: Value = serde_json::from_str(&text).ok()?;
+    if document.get("key")? != key {
+        return None;
+    }
+    let report = document.get("probe")?;
+    let ffmpeg = report.get("ffmpeg")?.as_object()?;
+    let path = PathBuf::from(ffmpeg.get("path")?.as_str()?);
+    let version = ffmpeg.get("version")?.as_str()?.to_string();
+    let encoders = report.get("encoders")?.as_object()?;
+    let mut chosen = Vec::new();
+    for codec in Codec::ALL {
+        if let Some(name) = encoders.get(codec.name()).and_then(Value::as_str) {
+            chosen.push((codec, name.to_string()));
+        }
+    }
+    let tried = report.get("tried")?.as_array()?.clone();
+    Some(Probe {
+        ffmpeg: Some(Ffmpeg { path, version }),
+        chosen,
+        tried,
+    })
+}
+
+/// Writes a probe for `key`; a cache that cannot be written only means the
+/// next run probes again.
+fn write_cache(cache: &Path, key: &Value, probe: &Probe) {
+    if probe.ffmpeg.is_none() {
+        return;
+    }
+    let Some(dir) = cache.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let document = json!({"key": key, "probe": probe.report()});
+    let _ = std::fs::write(cache, document.to_string());
+}
+
+/// Forgets the cached probe: the encoder it chose did not open now.
+pub fn invalidate(cache: Option<&Path>) {
+    if let Some(cache) = cache {
+        let _ = std::fs::remove_file(cache);
+    }
+}
+
+/// Finds a working encoder for each of `codecs`, from the cache when it still
+/// matches so that ffmpeg does not run at all. `refresh` probes again and
+/// rewrites the cache, as `--probe-video` does.
+pub fn probe_cached(
+    explicit: Option<&Path>,
+    codecs: &[Codec],
+    named: &[String],
+    settings: &Settings,
+    refresh: bool,
+    cache: Option<&Path>,
+) -> Result<Probed> {
+    let Some((ffmpeg, _)) = resolve(explicit) else {
+        return Ok(Probed {
+            probe: Probe::default(),
+            cache: None,
+            hit: false,
+        });
+    };
+    let key = cache_key(&ffmpeg, codecs, named, settings);
+    if !refresh {
+        if let (Some(key), Some(cache)) = (&key, cache) {
+            if let Some(probe) = read_cache(cache, key) {
+                return Ok(Probed {
+                    probe,
+                    cache: Some(cache.to_path_buf()),
+                    hit: true,
+                });
+            }
+        }
+    }
+    let probe = probe(locate(explicit)?, codecs, named, settings);
+    if let (Some(key), Some(cache)) = (&key, cache) {
+        write_cache(cache, key, &probe);
+    }
+    Ok(Probed {
+        probe,
+        cache: cache.map(Path::to_path_buf),
+        hit: false,
+    })
+}
+
+/// Records `failed` as a failure and returns the next candidate for `codec`
+/// that has not failed yet, in the order the probe tries them.
+pub fn next_candidate(
+    probe: &mut Probe,
+    codec: Codec,
+    named: &[String],
+    failed: &str,
+    error: &str,
+) -> Option<String> {
+    probe.tried.push(json!({
+        "encoder": failed,
+        "hardware": known(failed).map(|k| k.hardware),
+        "ok": false,
+        "error": error,
+    }));
+    candidates(codec, named).into_iter().find(|name| {
+        !probe.tried.iter().any(|entry| {
+            entry.get("encoder").and_then(Value::as_str) == Some(name.as_str())
+                && entry.get("ok").and_then(Value::as_bool) == Some(false)
+        })
+    })
+}
+
 /// How long the trial waits for one of its two frames. Hardware encoders can
 /// take a second or two to open. Software encoders must keep up with a live
 /// screen: SVT-AV1 1.4.1's low-delay mode still holds a mini-GOP of eight
@@ -544,7 +762,7 @@ fn trial_wait(encoder: &str, frame: usize) -> Duration {
 
 /// Encodes two small pictures one at a time; each must come out before the
 /// next goes in, the first as a keyframe.
-fn trial(ffmpeg: &Ffmpeg, encoder: &str, settings: &Settings) -> Result<()> {
+pub(super) fn trial(ffmpeg: &Ffmpeg, encoder: &str, settings: &Settings) -> Result<()> {
     let (width, height) = (256, 256);
     let mut video = Encoder::start(ffmpeg, encoder, settings, width, height, PixelFormat::Bgra)?;
     for (index, shade) in [0x40u8, 0xc0].into_iter().enumerate() {
@@ -1108,6 +1326,65 @@ fn read_ivf(
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+pub(crate) mod fake {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    pub const VERSION: &str = "fake-1.0";
+
+    /// Writes a fake ffmpeg into `dir`: it logs every run to `log`, answers
+    /// `-version` and `-encoders`, writes two VP9 IVF frames for the 256×256
+    /// trial and one for a stream, and fails a stream for the encoders named
+    /// in `broken`.
+    pub fn ffmpeg(dir: &Path, log: &Path, broken: &[&str]) -> PathBuf {
+        let path = dir.join("ffmpeg");
+        let fail = if broken.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "case \"$enc\" in {}) echo \"fake: $enc cannot open\" >&2; exit 1;; esac\n",
+                broken.join("|")
+            )
+        };
+        // IVF header up to the frame count, then the frames the reader takes.
+        let header = r"DKIF\000\000\040\000VP90\000\001\000\001\350\003\000\000\001\000\000\000";
+        let frame = r"\002\000\000\000\000\000\000\000\000\000\000\000\200\000";
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+for a in "$@"; do
+  case "$a" in
+    -version) echo "ffmpeg version {version}"; exit 0;;
+    -encoders) printf ' V....D vp9_qsv\n V....D libvpx-vp9\n'; exit 0;;
+  esac
+done
+size=""; enc=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -s) size="$a";;
+    -c:v) enc="$a";;
+  esac
+  prev="$a"
+done
+if [ "$size" = "256x256" ]; then
+  printf '{header}\002\000\000\000\000\000\000\000{frame}\002\000\000\000\001\000\000\000\000\000\000\000\200\000'
+  exit 0
+fi
+{fail}printf '{header}\001\000\000\000\000\000\000\000{frame}'
+"#,
+            log = log.display(),
+            version = VERSION,
+            header = header,
+            frame = frame,
+            fail = fail,
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,5 +1458,280 @@ mod tests {
         assert_eq!(codec.as_deref(), Some("av01.0.08M.08"));
         let inter = [0x12, 0x00, 0x32, 0x01, 0b0010_0000];
         assert!(!av1_key(&inter).0);
+    }
+
+    #[cfg(unix)]
+    fn settings() -> Settings {
+        Settings {
+            quality: 70,
+            bitrate: None,
+            gop: 0,
+            preset: None,
+            chroma444: false,
+            extra: Vec::new(),
+            fps: 30,
+            max_width: 0,
+            max_height: 0,
+        }
+    }
+
+    #[cfg(unix)]
+    fn runs(log: &Path) -> String {
+        std::fs::read_to_string(log).unwrap_or_default()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_matching_cache_spares_running_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let cache = dir.path().join("cache").join("probe.json");
+        let settings = settings();
+        let first = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!first.hit);
+        assert_eq!(first.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
+        assert!(!runs(&log).is_empty());
+        std::fs::write(&log, "").unwrap();
+        let second = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(second.hit);
+        assert_eq!(second.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
+        // A hit runs no ffmpeg at all: not -version, not -encoders, no trial.
+        assert_eq!(runs(&log), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn changing_ffmpeg_size_or_mtime_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let cache = dir.path().join("probe.json");
+        let settings = settings();
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &settings,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+        // Same path, different bytes: another build.
+        let mut text = std::fs::read_to_string(&ffmpeg).unwrap();
+        text.push_str("\n# another build\n");
+        std::fs::write(&ffmpeg, &text).unwrap();
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &settings,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+        // Same bytes and size, newer mtime: still another build.
+        std::fs::File::options()
+            .write(true)
+            .open(&ffmpeg)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &settings,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn corrupt_cache_and_unwritable_directory_are_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let cache = dir.path().join("cache").join("probe.json");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, "{ not json").unwrap();
+        let settings = settings();
+        let corrupt = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!corrupt.hit);
+        assert_eq!(corrupt.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
+        // The unreadable file was replaced by a good one.
+        assert!(std::fs::read_to_string(&cache).unwrap().contains("\"key\""));
+        // A cache that cannot be written still probes and works.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let unwritable = blocked.join("probe.json");
+        let missed = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&unwritable),
+        )
+        .unwrap();
+        assert!(!missed.hit);
+        assert_eq!(missed.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn settings_and_candidates_change_the_cache_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let cache = dir.path().join("probe.json");
+        let base = settings();
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &base,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+        let mut changed = base.clone();
+        changed.quality = 40;
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &changed,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+        // The settings just probed are a hit again.
+        assert!(
+            probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &changed,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+        // Another --encoder changes the candidates, and so the key.
+        let named = vec!["libvpx-vp9".to_string()];
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &named,
+                &changed,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+        let named = vec!["vp9_qsv".to_string(), "libvpx-vp9".to_string()];
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &named,
+                &changed,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_video_refreshes_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let cache = dir.path().join("probe.json");
+        let settings = settings();
+        assert!(
+            !probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &settings,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
+        std::fs::write(&log, "").unwrap();
+        let refreshed = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            true,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!refreshed.hit);
+        assert!(!runs(&log).is_empty());
+        assert!(
+            probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &settings,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
     }
 }
