@@ -56,15 +56,47 @@ pub struct Ffmpeg {
 }
 
 /// The ffmpeg to use before checking that it runs: `explicit`, `AAD_FFMPEG`
-/// or PATH, with whether it was asked for by name.
+/// or PATH, with whether it was asked for by name. A bare executable name is
+/// looked up on PATH the way the command would.
 fn resolve(explicit: Option<&Path>) -> Option<(PathBuf, bool)> {
     let from_env = std::env::var_os("AAD_FFMPEG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    resolve_in(explicit, from_env, &path_dirs())
+}
+
+fn resolve_in(
+    explicit: Option<&Path>,
+    from_env: Option<PathBuf>,
+    dirs: &[PathBuf],
+) -> Option<(PathBuf, bool)> {
     match explicit.map(Path::to_path_buf).or(from_env) {
-        Some(path) => Some((path, true)),
-        None => on_path().map(|path| (path, false)),
+        Some(path) => Some((search_named(&path, dirs).unwrap_or(path), true)),
+        None => search_named(Path::new("ffmpeg"), dirs).map(|path| (path, false)),
     }
+}
+
+/// The directories a bare executable name is looked up in.
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default()
+}
+
+/// A bare executable name as a file on PATH; any other path is left for the
+/// command to resolve itself.
+fn search_named(path: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if path.is_absolute() || path.components().count() != 1 {
+        return None;
+    }
+    let name = path.to_str()?;
+    let mut names = vec![name.to_string()];
+    if cfg!(windows) && path.extension().is_none() {
+        names.push(format!("{name}.exe"));
+    }
+    dirs.iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|candidate| candidate.is_file())
 }
 
 /// ffmpeg from `explicit`, `AAD_FFMPEG` or PATH. `Ok(None)` when none was
@@ -88,6 +120,9 @@ pub fn locate(explicit: Option<&Path>) -> Result<Option<Ffmpeg>> {
                 .and_then(|rest| rest.split_whitespace().next())
                 .unwrap_or("unknown")
                 .to_string();
+            // However it was spelled, the file that runs is named by its
+            // canonical path, so the cache and every later start agree.
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
             Ok(Some(Ffmpeg { path, version }))
         }
         Ok(_) | Err(_) if !required => Ok(None),
@@ -98,17 +133,6 @@ pub fn locate(explicit: Option<&Path>) -> Result<Option<Ffmpeg>> {
         )),
         Err(e) => Err(format!("cannot run ffmpeg at {}: {e}", path.display())),
     }
-}
-
-fn on_path() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(windows)]
@@ -594,13 +618,21 @@ fn cache_key(
     named: &[String],
     settings: &Settings,
 ) -> Option<Value> {
+    // A bare name that PATH did not have is left for the command to fail
+    // with its own error; it does not name a cacheable file here.
+    if ffmpeg.is_relative() && ffmpeg.components().count() == 1 {
+        return None;
+    }
     let path = std::fs::canonicalize(ffmpeg).ok()?;
     let meta = std::fs::metadata(&path).ok()?;
+    // Without an mtime the key cannot tell two builds of the same size
+    // apart, so there is no key and no cache.
     let mtime = meta
         .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |age| u64::try_from(age.as_nanos()).unwrap_or(u64::MAX));
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let mtime = u64::try_from(mtime.as_nanos()).ok()?;
     Some(json!({
         "format": 1,
         "aad": env!("CARGO_PKG_VERSION"),
@@ -640,7 +672,12 @@ fn read_cache(cache: &Path, key: &Value) -> Option<Probe> {
     }
     let report = document.get("probe")?;
     let ffmpeg = report.get("ffmpeg")?.as_object()?;
-    let path = PathBuf::from(ffmpeg.get("path")?.as_str()?);
+    // The cached path is the canonical one; an older or moved entry that
+    // cannot be resolved, or that names another file than the key, is a miss.
+    let path = std::fs::canonicalize(ffmpeg.get("path")?.as_str()?).ok()?;
+    if path.to_string_lossy().as_ref() != key.get("ffmpeg")?.get("path")?.as_str()? {
+        return None;
+    }
     let version = ffmpeg.get("version")?.as_str()?.to_string();
     let encoders = report.get("encoders")?.as_object()?;
     let mut chosen = Vec::new();
@@ -1514,6 +1551,111 @@ mod tests {
         assert_eq!(second.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
         // A hit runs no ffmpeg at all: not -version, not -encoders, no trial.
         assert_eq!(runs(&log), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_relative_alias_is_cached_as_the_canonical_ffmpeg() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("aad-ffmpeg-alias-")
+            .tempdir_in(&cwd)
+            .unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let canonical = std::fs::canonicalize(&ffmpeg).unwrap();
+        let alias = dir.path().join("ffmpeg-alias");
+        std::os::unix::fs::symlink(&ffmpeg, &alias).unwrap();
+        let relative = alias.strip_prefix(&cwd).unwrap().to_path_buf();
+        assert!(relative.is_relative());
+        let cache = dir.path().join("probe.json");
+        let settings = settings();
+        let first = probe_cached(
+            Some(&relative),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!first.hit);
+        assert_eq!(first.probe.ffmpeg.as_ref().unwrap().path, canonical);
+        // The cache names the file that runs, not the alias it was given.
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(
+            document["probe"]["ffmpeg"]["path"].as_str(),
+            Some(canonical.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            document["key"]["ffmpeg"]["path"].as_str(),
+            Some(canonical.to_string_lossy().as_ref())
+        );
+        // Another spelling of the same file hits without running ffmpeg.
+        std::fs::write(&log, "").unwrap();
+        let second = probe_cached(
+            Some(&canonical),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(second.hit);
+        assert_eq!(second.probe.ffmpeg.as_ref().unwrap().path, canonical);
+        assert_eq!(runs(&log), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_bare_ffmpeg_name_is_looked_up_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let dirs = vec![dir.path().to_path_buf()];
+        // `--ffmpeg ffmpeg` and AAD_FFMPEG=ffmpeg name a PATH entry, not a
+        // file beside the current directory.
+        assert_eq!(
+            resolve_in(Some(Path::new("ffmpeg")), None, &dirs),
+            Some((ffmpeg.clone(), true))
+        );
+        assert_eq!(
+            resolve_in(None, Some(PathBuf::from("ffmpeg")), &dirs),
+            Some((ffmpeg.clone(), true))
+        );
+        assert_eq!(resolve_in(None, None, &dirs), Some((ffmpeg.clone(), false)));
+        // A relative path is still resolved against the current directory.
+        assert_eq!(
+            resolve_in(Some(Path::new("./ffmpeg")), None, &dirs),
+            Some((PathBuf::from("./ffmpeg"), true))
+        );
+        // The resolved path is what the cache round trip uses.
+        let cache = dir.path().join("probe.json");
+        let settings = settings();
+        let first = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!first.hit);
+        assert!(
+            probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &settings,
+                false,
+                Some(&cache)
+            )
+            .unwrap()
+            .hit
+        );
     }
 
     #[test]
