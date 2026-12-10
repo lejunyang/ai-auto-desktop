@@ -3455,6 +3455,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_failed_stream_tries_the_next_encoder_and_forgets_the_cache() {
+        // Held until the pipeline and its fake ffmpeg are gone.
+        let _lock = video::tests::fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let (config, cache, log) = failing_video(dir.path(), &["vp9_qsv"]);
         let mut pipeline = Pipeline::new(&config, Mode::Video(Codec::Vp9));
@@ -3476,6 +3478,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn all_stream_encoders_failing_falls_back_to_pictures() {
+        // Held until the pipeline and its fake ffmpeg are gone.
+        let _lock = video::tests::fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let (config, cache, _) = failing_video(dir.path(), &["vp9_qsv", "libvpx-vp9"]);
         let mut pipeline = Pipeline::new(&config, Mode::Video(Codec::Vp9));

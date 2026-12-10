@@ -1528,8 +1528,22 @@ fi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Serializes fake script creation and execution: Linux vfork can return
+    /// ETXTBSY when parallel tests write and immediately execute their own
+    /// scripts.
+    #[cfg(unix)]
+    static FAKE_FFMPEG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Holds [`FAKE_FFMPEG_LOCK`] until the returned guard is dropped.
+    #[cfg(unix)]
+    pub(crate) fn fake_ffmpeg_lock() -> std::sync::MutexGuard<'static, ()> {
+        FAKE_FFMPEG_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn quality_maps_onto_each_quantizer_scale() {
@@ -1625,6 +1639,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_matching_cache_spares_running_ffmpeg() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -1661,6 +1676,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_relative_alias_is_cached_as_the_canonical_ffmpeg() {
+        let _lock = fake_ffmpeg_lock();
         let cwd = std::env::current_dir().unwrap();
         let dir = tempfile::Builder::new()
             .prefix("aad-ffmpeg-alias-")
@@ -1716,6 +1732,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_bare_ffmpeg_name_is_looked_up_on_path() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -1766,6 +1783,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn path_search_passes_over_what_the_command_cannot_execute() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
         let second = dir.path().join("second");
@@ -1795,6 +1813,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn changing_ffmpeg_size_or_mtime_misses() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -1852,6 +1871,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn corrupt_cache_and_unwritable_directory_are_misses() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -1892,6 +1912,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn damaged_cache_entries_are_misses() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -2008,6 +2029,7 @@ mod tests {
     fn a_cache_that_found_no_encoder_is_a_hit() {
         // A real probe that found no usable encoder leaves an empty mapping
         // and the failed trials; that is a result, not damage.
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -2047,6 +2069,7 @@ mod tests {
     fn a_failure_followed_by_the_same_success_still_hits() {
         // --encoder vp9_qsv --encoder vp9_qsv: the first trial failed and
         // the repeated name worked. The earlier false record is not damage.
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -2084,6 +2107,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn settings_and_candidates_change_the_cache_key() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
@@ -2160,6 +2184,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn probe_video_refreshes_the_cache() {
+        let _lock = fake_ffmpeg_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs.log");
         let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
