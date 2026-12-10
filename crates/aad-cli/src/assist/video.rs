@@ -688,33 +688,123 @@ fn cache_key(
     }))
 }
 
+/// The cache file as written: the key it was probed under and the report.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedDocument {
+    key: Value,
+    probe: CachedReport,
+}
+
+/// A probe report read back. Every field is typed, so a document that is
+/// valid JSON but damaged inside is a miss, not a silently reduced probe.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedReport {
+    ffmpeg: CachedFfmpeg,
+    encoders: std::collections::BTreeMap<String, String>,
+    tried: Vec<CachedTry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedFfmpeg {
+    path: String,
+    version: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CachedTry {
+    encoder: String,
+    hardware: Option<bool>,
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 /// The probe stored under `key`, if the cache names exactly this ffmpeg,
-/// version, candidate order and settings. Anything unreadable is a miss.
+/// version, candidate order and settings and holds a well-formed report.
+/// Anything unreadable or inconsistent is a miss.
 fn read_cache(cache: &Path, key: &Value) -> Option<Probe> {
     let text = std::fs::read_to_string(cache).ok()?;
-    let document: Value = serde_json::from_str(&text).ok()?;
-    if document.get("key")? != key {
+    let document: CachedDocument = serde_json::from_str(&text).ok()?;
+    if document.key != *key {
         return None;
     }
-    let report = document.get("probe")?;
-    let ffmpeg = report.get("ffmpeg")?.as_object()?;
+    // The codecs and candidate order the key was probed for. Every encoder
+    // in the report must belong to one of them.
+    let mut allowed: Vec<(Codec, Vec<&str>)> = Vec::new();
+    for entry in key.get("codecs")?.as_array()? {
+        let codec = Codec::named(entry.get("codec")?.as_str()?)?;
+        if !codec.is_video() {
+            return None;
+        }
+        let candidates = entry
+            .get("candidates")?
+            .as_array()?
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?;
+        allowed.push((codec, candidates));
+    }
+    let report = document.probe;
     // The cached path is the canonical one; an older or moved entry that
     // cannot be resolved, or that names another file than the key, is a miss.
-    let path = std::fs::canonicalize(ffmpeg.get("path")?.as_str()?).ok()?;
+    let path = std::fs::canonicalize(&report.ffmpeg.path).ok()?;
     if path.to_string_lossy().as_ref() != key.get("ffmpeg")?.get("path")?.as_str()? {
         return None;
     }
-    let version = ffmpeg.get("version")?.as_str()?.to_string();
-    let encoders = report.get("encoders")?.as_object()?;
     let mut chosen = Vec::new();
-    for codec in Codec::ALL {
-        if let Some(name) = encoders.get(codec.name()).and_then(Value::as_str) {
-            chosen.push((codec, name.to_string()));
+    for (codec_name, encoder) in &report.encoders {
+        let (codec, candidates) = allowed.iter().find(|(c, _)| c.name() == codec_name)?;
+        if !candidates.contains(&encoder.as_str()) {
+            return None;
+        }
+        chosen.push((*codec, encoder.clone()));
+    }
+    let mut tried = Vec::new();
+    for entry in &report.tried {
+        if !allowed
+            .iter()
+            .any(|(_, candidates)| candidates.contains(&entry.encoder.as_str()))
+        {
+            return None;
+        }
+        if entry.hardware != known(&entry.encoder).map(|k| k.hardware) {
+            return None;
+        }
+        match (entry.ok, entry.error.as_deref()) {
+            (false, Some(error)) if !error.is_empty() => {}
+            (true, None) => {}
+            _ => return None,
+        }
+        tried.push(serde_json::to_value(entry).ok()?);
+    }
+    // A chosen encoder is one the trial recorded as working, and never one
+    // recorded as failed.
+    for (_, encoder) in &chosen {
+        let mut worked = false;
+        for entry in &report.tried {
+            if entry.encoder == *encoder {
+                if entry.ok {
+                    worked = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if !worked {
+            return None;
         }
     }
-    let tried = report.get("tried")?.as_array()?.clone();
     Some(Probe {
-        ffmpeg: Some(Ffmpeg { path, version }),
+        ffmpeg: Some(Ffmpeg {
+            path,
+            version: report.ffmpeg.version,
+        }),
         chosen,
         tried,
     })
@@ -1808,6 +1898,155 @@ mod tests {
         .unwrap();
         assert!(!missed.hit);
         assert_eq!(missed.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn damaged_cache_entries_are_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let cache = dir.path().join("probe.json");
+        let settings = settings();
+        let probe_once = |refresh: bool| {
+            probe_cached(
+                Some(&ffmpeg),
+                &[Codec::Vp9],
+                &[],
+                &settings,
+                refresh,
+                Some(&cache),
+            )
+            .unwrap()
+        };
+        assert!(!probe_once(false).hit);
+        let good: Value = serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert!(probe_once(false).hit);
+
+        type Damage = Box<dyn Fn(&mut Value)>;
+        let damages: Vec<(&str, Damage)> = vec![
+            (
+                "encoder value null",
+                Box::new(|d| d["probe"]["encoders"]["vp9"] = Value::Null),
+            ),
+            (
+                "encoder value number",
+                Box::new(|d| d["probe"]["encoders"]["vp9"] = serde_json::json!(42)),
+            ),
+            (
+                "encoder for a codec that was not probed",
+                Box::new(|d| d["probe"]["encoders"]["h264"] = serde_json::json!("libx264")),
+            ),
+            (
+                "encoder that is not a candidate",
+                Box::new(|d| d["probe"]["encoders"]["vp9"] = serde_json::json!("av1_nvenc")),
+            ),
+            (
+                "chosen encoder with no working trial",
+                Box::new(|d| d["probe"]["tried"] = serde_json::json!([])),
+            ),
+            (
+                "chosen encoder recorded as failed",
+                Box::new(|d| {
+                    d["probe"]["tried"][0]["ok"] = serde_json::json!(false);
+                    d["probe"]["tried"][0]["error"] = serde_json::json!("no");
+                }),
+            ),
+            (
+                "tried entry without hardware",
+                Box::new(|d| {
+                    d["probe"]["tried"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({"encoder": "libvpx-vp9", "ok": true}));
+                }),
+            ),
+            (
+                "tried ok not a bool",
+                Box::new(|d| d["probe"]["tried"][0]["ok"] = serde_json::json!("yes")),
+            ),
+            (
+                "failed tried entry without error",
+                Box::new(|d| {
+                    d["probe"]["tried"].as_array_mut().unwrap().push(
+                        serde_json::json!({"encoder": "libvpx-vp9", "hardware": false, "ok": false}),
+                    );
+                }),
+            ),
+            (
+                "successful tried entry with an error",
+                Box::new(|d| {
+                    d["probe"]["tried"].as_array_mut().unwrap().push(
+                        serde_json::json!({"encoder": "libvpx-vp9", "hardware": false, "ok": true, "error": "no"}),
+                    );
+                }),
+            ),
+            (
+                "tried entry with an unknown field",
+                Box::new(|d| d["probe"]["tried"][0]["note"] = serde_json::json!("x")),
+            ),
+            (
+                "negative milliseconds",
+                Box::new(|d| d["probe"]["tried"][0]["ms"] = serde_json::json!(-1)),
+            ),
+            (
+                "tried encoder that is not a candidate",
+                Box::new(|d| {
+                    d["probe"]["tried"].as_array_mut().unwrap().push(
+                        serde_json::json!({"encoder": "av1_nvenc", "hardware": true, "ok": false, "error": "no"}),
+                    );
+                }),
+            ),
+        ];
+        for (what, damage) in damages {
+            let mut document = good.clone();
+            damage(&mut document);
+            std::fs::write(&cache, document.to_string()).unwrap();
+            let missed = probe_once(false);
+            assert!(!missed.hit, "{what} was a cache hit");
+            assert_eq!(missed.probe.encoder(Codec::Vp9), Some("vp9_qsv"), "{what}");
+            // The miss probed and rewrote a good document, which hits again.
+            assert!(probe_once(false).hit, "{what} left no usable cache");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cache_that_found_no_encoder_is_a_hit() {
+        // A real probe that found no usable encoder leaves an empty mapping
+        // and the failed trials; that is a result, not damage.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs.log");
+        let ffmpeg = fake::ffmpeg(dir.path(), &log, &[]);
+        let canonical = std::fs::canonicalize(&ffmpeg).unwrap();
+        let settings = settings();
+        let key = cache_key(&canonical, &[Codec::Vp9], &[], &settings).unwrap();
+        let document = serde_json::json!({
+            "key": key,
+            "probe": {
+                "ffmpeg": {"path": canonical.to_string_lossy(), "version": "fake-1.0"},
+                "encoders": {},
+                "tried": [
+                    {"encoder": "vp9_qsv", "hardware": true, "ok": false, "error": "no", "ms": 3},
+                    {"encoder": "libvpx-vp9", "hardware": false, "ok": false, "error": "no", "ms": 2},
+                ],
+            },
+        });
+        let cache = dir.path().join("probe.json");
+        std::fs::write(&cache, document.to_string()).unwrap();
+        let hit = probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(hit.hit);
+        assert_eq!(hit.probe.encoder(Codec::Vp9), None);
+        // A hit runs no ffmpeg, even with no encoder chosen.
+        assert_eq!(runs(&log), "");
     }
 
     #[test]
