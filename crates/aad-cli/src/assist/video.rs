@@ -526,6 +526,22 @@ pub fn probe(
     probe
 }
 
+/// How long the trial waits for one of its two frames. Hardware encoders can
+/// take a second or two to open. Software encoders must keep up with a live
+/// screen: SVT-AV1 1.4.1's low-delay mode still holds a mini-GOP of eight
+/// frames (low-delay prediction, `lookahead=0` and `hierarchical-levels`
+/// made no difference), so it is not waited on for long; libaom-av1 is the
+/// AV1 encoder that does emit frame by frame.
+fn trial_wait(encoder: &str, frame: usize) -> Duration {
+    let hardware = known(encoder).is_some_and(|k| k.hardware);
+    let ms = match (hardware, frame) {
+        (true, 0) => 15_000,
+        (true, _) => 5_000,
+        (false, _) => 1_000,
+    };
+    Duration::from_millis(ms)
+}
+
 /// Encodes two small pictures one at a time; each must come out before the
 /// next goes in, the first as a keyframe.
 fn trial(ffmpeg: &Ffmpeg, encoder: &str, settings: &Settings) -> Result<()> {
@@ -535,12 +551,13 @@ fn trial(ffmpeg: &Ffmpeg, encoder: &str, settings: &Settings) -> Result<()> {
         let mut pixels = vec![0x20u8; (width * height * 4) as usize];
         pixels[..(width * 16 * 4) as usize].fill(shade);
         video.push(Arc::new(pixels));
-        // Hardware encoders can take a second or two to open.
-        let wait = if index == 0 { 15 } else { 5 };
-        let packet = video.next(Duration::from_secs(wait))?.ok_or_else(|| {
+        let wait = trial_wait(encoder, index);
+        let packet = video.next(wait)?.ok_or_else(|| {
             format!(
-                "frame {} did not come out before the next went in",
-                index + 1
+                "frame {} did not come out within {} ms; this server needs each frame encoded \
+                 before the next picture goes in, with no frame held back for a later one",
+                index + 1,
+                wait.as_millis()
             )
         })?;
         if index == 0 && !packet.key {
