@@ -3815,6 +3815,11 @@ fn ndjson_network_page_summary_respects_the_resource_allowlist_before_limiting()
                 json!({"expression":expression,"awaitPromise":true,"returnByValue":true}),
             )
             .unwrap();
+        if result.get("exceptionDetails").is_some() {
+            cdp.session_command(session, "Log.enable", json!({})).unwrap();
+            let state = cdp.session_command(session, "Runtime.evaluate", json!({"expression":"JSON.stringify({url:location.href,ready:document.readyState,resources:performance.getEntriesByType('resource').map(r=>({name:r.name,responseStatus:r.responseStatus}))})", "returnByValue":true})).unwrap();
+            eprintln!("failed network state: {state}; events: {:?}", cdp.drain_events().events);
+        }
         assert_eq!(result["result"]["value"], 200, "{result}");
     }
     let page = read(500);
