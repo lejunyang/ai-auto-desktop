@@ -3052,6 +3052,7 @@ const VIEWER: &str = include_str!("assist/viewer.html");
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::path::Path;
 
     /// A source that only keeps the input it was given.
