@@ -931,40 +931,80 @@ fn a_timed_out_page_key_still_releases_before_any_more_typing() {
     let main = main_of(&session, &fixture.page_id);
     let ready = wait_until(&session, &main, "Typed", WaitCondition::Appears);
     assert!(ready.error.is_none(), "{ready:?}");
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    gate.set_nonblocking(true).unwrap();
     assert_eq!(
         page_value(
             &fixture,
-            r#"window.releaseProof=[];
+            &r#"window.releaseProof=[];
         const field=document.getElementById('typed');
-        field.addEventListener('keydown',e=>{window.releaseProof.push('down:'+e.key);if(e.ctrlKey&&e.key==='k'){const until=performance.now()+220;while(performance.now()<until){}}});
+        field.addEventListener('keydown',e=>{window.releaseProof.push('down:'+e.key);if(e.ctrlKey&&e.key==='k'){const wait=new XMLHttpRequest();wait.open('GET','KEY_GATE',false);wait.send();}});
         field.addEventListener('keyup',e=>window.releaseProof.push('up:'+e.key));true"#
+                .replace("KEY_GATE", &format!("http://{}/cors-probe", gate.local_addr().unwrap())),
         ),
         true
     );
     let observed = observe(&session, &main);
     let target = find(&session, &observed, "textbox", "Typed");
-    let response = call_within(
-        &session,
+    let mut request = Request::new(
+        Some(session.id().into()),
         Operation::Act {
             target,
             action: keys(&["ctrl", "k"]),
             verify: None,
         },
-        150,
     );
-    assert!(
-        response.error.is_some(),
-        "busy renderer must exceed the request deadline"
-    );
+    request.timeout_ms = 1000;
+    let response = std::thread::scope(|scope| {
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let session = &session;
+        let request = &request;
+        let pending = scope.spawn(move || {
+            started_tx.send(Instant::now()).unwrap();
+            session.execute(request)
+        });
+        let started = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = started + Duration::from_millis(request.timeout_ms);
+        let stream = loop {
+            match gate.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("key gate: {e}"),
+            }
+            assert!(Instant::now() < deadline, "keydown never reached its gate");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(
+            stream.peek(&mut [0]).unwrap(),
+            1,
+            "keydown gate sent no request"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "keydown reached its gate too late"
+        );
+        // Keep keyDown pending until the request times out, then give the
+        // existing 200 ms cleanup budget room to dispatch and confirm keyUp.
+        let release_at = deadline + Duration::from_millis(50);
+        std::thread::sleep(release_at.saturating_duration_since(Instant::now()));
+        respond(stream, "");
+        pending.join().unwrap()
+    });
+    let proof = page_value(&fixture, "window.releaseProof");
+    eprintln!("timed-out key: {response:?}; page events: {proof}");
+    let error = response.error.as_ref().expect("keyDown must time out");
+    assert_eq!(error["code"], "CONTROL.TIMEOUT", "{response:?}");
+    assert_eq!(response.effect, "unknown");
+    assert_eq!(response.commit_state, CommitState::Unknown);
     assert_eq!(
-        response.error.as_ref().unwrap()["details"]["key_released"],
-        true,
-        "{response:?}"
+        error["details"]["key_released"], true,
+        "{response:?}; page events: {proof}"
     );
-    assert_eq!(
-        page_value(&fixture, "window.releaseProof"),
-        json!(["down:k", "up:k"])
-    );
+    assert_eq!(proof, json!(["down:k", "up:k"]));
     let typed = act_on(
         &session,
         &main,
