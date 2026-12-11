@@ -3769,7 +3769,28 @@ fn attach_network_probe(cdp: &mut aad_browser::cdp::Client, frame: &str) -> Stri
                 && event["params"]["targetInfo"]["targetId"] == frame
         })
         .unwrap();
-    child["params"]["sessionId"].as_str().unwrap().into()
+    let session = child["params"]["sessionId"].as_str().unwrap().to_string();
+    // The target can be attached during navigation. Wait for the fixture's
+    // actual document before issuing fetches or adding its nested iframe.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    cdp.set_deadline(deadline);
+    loop {
+        let ready = cdp.session_command(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({"expression":"document.readyState==='complete' && location.pathname==='/xframe' && !!document.querySelector('[aria-label=CrossInput]')", "returnByValue":true}),
+        ).unwrap();
+        if ready["result"]["value"] == true {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cross-site document was not ready: {ready}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cdp.clear_deadline();
+    session
 }
 
 #[test]
