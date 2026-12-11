@@ -169,7 +169,9 @@ pub struct AssistArgs {
     /// Tallest picture sent; 0 for no limit.
     #[arg(long, default_value_t = 0)]
     max_height: u32,
-    /// Report which video codecs and encoders work here, then exit.
+    /// Report which video codecs and encoders work here, then exit. Probes
+    /// again and refreshes the cache in the user's cache directory that
+    /// otherwise lets a matching run start without running ffmpeg.
     #[arg(long)]
     probe_video: bool,
     /// For a viewer taking tiles and video: send a change as video when it
@@ -496,7 +498,13 @@ const CLIPBOARD_CHARACTERS: usize = 100_000;
 /// Everything about the stream decided at startup.
 struct Config {
     offered: Vec<Codec>,
-    probe: video::Probe,
+    /// Shared by every viewer: when one encoder fails to open, the next
+    /// candidate is chosen here for all of them.
+    probe: Mutex<video::Probe>,
+    /// The probe cache to forget when a chosen encoder does not open.
+    cache: Option<PathBuf>,
+    /// `--encoder`, in order, to know the remaining candidates.
+    encoders: Vec<String>,
     video: video::Settings,
     quality: u8,
     max_width: u32,
@@ -528,6 +536,45 @@ impl Config {
     fn first(&self) -> Mode {
         Mode::of(self.offered[0], &[], &self.offered)
     }
+
+    fn encoder(&self, codec: Codec) -> Option<String> {
+        self.probe
+            .lock()
+            .unwrap()
+            .encoder(codec)
+            .map(str::to_string)
+    }
+
+    fn ffmpeg(&self) -> Option<video::Ffmpeg> {
+        self.probe.lock().unwrap().ffmpeg.clone()
+    }
+
+    /// Tries the next encoder for `codec` after `failed`, skipping every one
+    /// that has failed already; the shared probe now chooses the one that
+    /// passes. `None` when none is left.
+    fn retry(&self, codec: Codec, failed: &str, error: &str) -> Option<String> {
+        let mut probe = self.probe.lock().unwrap();
+        let ffmpeg = probe.ffmpeg.clone()?;
+        let (mut failed, mut error) = (failed.to_string(), error.to_string());
+        loop {
+            let Some(name) =
+                video::next_candidate(&mut probe, codec, &self.encoders, &failed, &error)
+            else {
+                probe.chosen.retain(|(c, _)| *c != codec);
+                return None;
+            };
+            match video::trial(&ffmpeg, &name, &self.video) {
+                Ok(()) => {
+                    probe.choose(codec, &name);
+                    return Some(name);
+                }
+                Err(why) => {
+                    failed = name;
+                    error = why;
+                }
+            }
+        }
+    }
 }
 
 fn video_settings(args: &AssistArgs) -> video::Settings {
@@ -544,8 +591,9 @@ fn video_settings(args: &AssistArgs) -> video::Settings {
     }
 }
 
-/// Finds ffmpeg and a working encoder for each video codec `--codecs` asks for.
-fn probe(args: &AssistArgs, settings: &video::Settings) -> Result<video::Probe> {
+/// Finds ffmpeg and a working encoder for each video codec `--codecs` asks
+/// for, from the probe cache when it still matches.
+fn probe(args: &AssistArgs, settings: &video::Settings) -> Result<video::Probed> {
     for encoder in &args.encoders {
         video::codec_of(encoder)?;
     }
@@ -560,10 +608,20 @@ fn probe(args: &AssistArgs, settings: &video::Settings) -> Result<video::Probe> 
         })
         .collect();
     if wanted.is_empty() {
-        return Ok(video::Probe::default());
+        return Ok(video::Probed {
+            probe: video::Probe::default(),
+            cache: None,
+            hit: false,
+        });
     }
-    let ffmpeg = video::locate(args.ffmpeg.as_deref())?;
-    Ok(video::probe(ffmpeg, &wanted, &args.encoders, settings))
+    video::probe_cached(
+        args.ffmpeg.as_deref(),
+        &wanted,
+        &args.encoders,
+        settings,
+        args.probe_video,
+        video::cache_path().as_deref(),
+    )
 }
 
 pub fn run(args: &AssistArgs) -> Result<Value> {
@@ -572,16 +630,31 @@ pub fn run(args: &AssistArgs) -> Result<Value> {
         return desktop::screens();
     }
     if args.probe_video {
-        return Ok(probe(args, &settings)?.report());
+        let probed = probe(args, &settings)?;
+        let mut report = probed.probe.report();
+        if let Some(cache) = &probed.cache {
+            report["cache"] = json!({
+                "path": cache.display().to_string(),
+                "hit": probed.hit,
+                "refreshed": true,
+            });
+        }
+        return Ok(report);
     }
     let listen: std::net::SocketAddr = args.listen.parse().map_err(|e| format!("--listen: {e}"))?;
     if !listen.ip().is_loopback() {
         return Err("--listen must be a loopback address; proxy it to reach it elsewhere".into());
     }
-    let probe = probe(args, &settings)?;
+    let video::Probed { probe, cache, hit } = probe(args, &settings)?;
+    let mut video_report = probe.report();
+    if let Some(cache) = &cache {
+        video_report["cache"] = json!({"path": cache.display().to_string(), "hit": hit});
+    }
     let config = Config {
         offered: offered(&args.codecs, &probe)?,
-        probe,
+        probe: Mutex::new(probe),
+        cache,
+        encoders: args.encoders.clone(),
         video: settings,
         quality: args.quality.clamp(1, 100),
         max_width: args.max_width,
@@ -645,7 +718,7 @@ pub fn run(args: &AssistArgs) -> Result<Value> {
         "source": source.name(),
         "view_only": args.view_only,
         "codecs": config.offered.iter().map(|c| c.name()).collect::<Vec<_>>(),
-        "video": config.probe.report(),
+        "video": video_report,
     });
     println!("{announce}");
     let _ = std::io::stdout().flush();
@@ -1030,13 +1103,6 @@ fn host(
     let listing = downloads::Listing::default();
     let mut pastes = Pastes::default();
     let (press_requests, presses) = mpsc::channel::<mpsc::Sender<Result<()>>>();
-    let video: serde_json::Map<String, Value> = config
-        .probe
-        .chosen
-        .iter()
-        .filter(|(codec, _)| config.offered.contains(codec))
-        .map(|(codec, name)| (codec.name().to_string(), json!(name)))
-        .collect();
     while !stop.load(Ordering::SeqCst) {
         source.check()?;
         // New connections are read on threads of their own.
@@ -1149,6 +1215,17 @@ fn host(
                 });
             }
             let pipeline = Pipeline::new(config, config.first());
+            // The encoders chosen now: a failed one may have been replaced
+            // since an earlier viewer connected.
+            let video: serde_json::Map<String, Value> = config
+                .probe
+                .lock()
+                .unwrap()
+                .chosen
+                .iter()
+                .filter(|(codec, _)| config.offered.contains(codec))
+                .map(|(codec, name)| (codec.name().to_string(), json!(name)))
+                .collect();
             let mut ready = json!({"type": "ready", "source": source.name(), "os": std::env::consts::OS, "view_only": config.view_only,
                 "frames": {"header": "aad-frame/1", "codec": config.offered[0].name(), "codecs": codecs},
                 "mode": pipeline.mode.describe(), "video": video});
@@ -1584,6 +1661,14 @@ enum Mode {
 }
 
 impl Mode {
+    /// The video codec this mode encodes with, if any.
+    fn video_codec(self) -> Option<Codec> {
+        match self {
+            Mode::Video(codec) | Mode::Adaptive(codec) => Some(codec),
+            Mode::Picture(_) | Mode::Tiles => None,
+        }
+    }
+
     /// The mode for a codec the viewer chose: tiles become adaptive when the
     /// viewer also takes a video codec this server offers.
     fn of(chosen: Codec, accept: &[Value], offered: &[Codec]) -> Mode {
@@ -1901,15 +1986,14 @@ impl<'a> Pipeline<'a> {
             self.video = None;
             self.order.retain(|next| *next != Next::Video);
             self.regions.clear();
-            let ffmpeg = self.config.probe.ffmpeg.as_ref().ok_or("no ffmpeg")?;
+            let ffmpeg = self.config.ffmpeg().ok_or("no ffmpeg")?;
             let name = self
                 .config
-                .probe
                 .encoder(codec)
                 .ok_or_else(|| format!("no {} encoder", codec.name()))?;
             self.video = Some(video::Encoder::start(
-                ffmpeg,
-                name,
+                &ffmpeg,
+                &name,
                 &self.config.video,
                 raw.width,
                 raw.height,
@@ -2003,9 +2087,29 @@ impl<'a> Pipeline<'a> {
         Ok(None)
     }
 
-    /// A video encoder failed: say so, and go on without video if the viewer
-    /// can.
+    /// A video encoder failed: forget the cached probe, try the same codec's
+    /// next encoder, and only when none is left go on without video if the
+    /// viewer can.
     fn fail(&mut self, error: &str, outbox: &Outbox) -> Result<()> {
+        if let Some(codec) = self.mode.video_codec() {
+            video::invalidate(self.config.cache.as_deref());
+            let failed = self
+                .video
+                .as_ref()
+                .map(|encoder| encoder.name.clone())
+                .or_else(|| self.config.encoder(codec));
+            if let Some(failed) = failed {
+                if let Some(name) = self.config.retry(codec, &failed, error) {
+                    self.video = None;
+                    self.order.retain(|next| *next != Next::Video);
+                    self.regions.clear();
+                    outbox.text(&json!({"type": "error",
+                        "message": format!("{error}; trying {name} instead")}));
+                    self.restart();
+                    return Ok(());
+                }
+            }
+        }
         let fallback = match self.mode {
             Mode::Adaptive(_) => Some(Mode::Tiles),
             Mode::Video(_) => self
@@ -2948,6 +3052,8 @@ const VIEWER: &str = include_str!("assist/viewer.html");
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::path::Path;
 
     /// A source that only keeps the input it was given.
     #[derive(Default)]
@@ -3248,5 +3354,144 @@ mod tests {
         // Video the server does not offer is not used.
         let pictures = [Codec::Tiles, Codec::Webp];
         assert_eq!(Mode::of(Codec::Tiles, &accept, &pictures), Mode::Tiles);
+    }
+
+    #[cfg(unix)]
+    fn video_settings() -> video::Settings {
+        video::Settings {
+            quality: 70,
+            bitrate: None,
+            gop: 0,
+            preset: None,
+            chroma444: false,
+            extra: Vec::new(),
+            fps: 30,
+            max_width: 0,
+            max_height: 0,
+        }
+    }
+
+    /// A pipeline whose probe cache chose `vp9_qsv`, with a fake ffmpeg that
+    /// fails to open a stream for each encoder in `broken`.
+    #[cfg(unix)]
+    fn failing_video(dir: &Path, broken: &[&str]) -> (Config, PathBuf, PathBuf) {
+        let log = dir.join("runs.log");
+        let ffmpeg = video::fake::ffmpeg(dir, &log, broken);
+        let settings = video_settings();
+        let cache = dir.join("probe.json");
+        let probed = video::probe_cached(
+            Some(&ffmpeg),
+            &[Codec::Vp9],
+            &[],
+            &settings,
+            false,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(probed.probe.encoder(Codec::Vp9), Some("vp9_qsv"));
+        let config = Config {
+            offered: vec![Codec::Vp9, Codec::Webp],
+            probe: Mutex::new(probed.probe),
+            cache: Some(cache.clone()),
+            encoders: Vec::new(),
+            video: settings,
+            quality: 80,
+            max_width: 0,
+            max_height: 0,
+            fps: None,
+            view_only: false,
+            video_area: 30,
+            video_rate: 8,
+            hide_cursor: true,
+            no_clipboard: true,
+            max_viewers: 1,
+            limits: transfer::Limits::new(0),
+        };
+        (config, cache, log)
+    }
+
+    #[cfg(unix)]
+    fn raw_picture(width: u32, height: u32) -> Picture {
+        Picture::Raw(Raw {
+            pixels: Arc::new(vec![0x30; (width * height * 4) as usize]),
+            width,
+            height,
+            format: PixelFormat::Bgra,
+            damage: None,
+        })
+    }
+
+    #[cfg(unix)]
+    fn outbox() -> Outbox {
+        let (sender, _) = mpsc::channel();
+        Outbox {
+            sender,
+            frames: Arc::new(AtomicUsize::new(0)),
+            failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_error(pipeline: &mut Pipeline) -> String {
+        for _ in 0..300 {
+            match pipeline.poll() {
+                Err(error) => return error,
+                Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("the encoder did not fail");
+    }
+
+    #[cfg(unix)]
+    fn wait_frame(pipeline: &mut Pipeline) -> Frame {
+        for _ in 0..300 {
+            match pipeline.poll().unwrap() {
+                Some(Output::Frame(frame)) => return frame,
+                Some(Output::Text(_)) | None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("no frame came out");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_stream_tries_the_next_encoder_and_forgets_the_cache() {
+        // Held until the pipeline and its fake ffmpeg are gone.
+        let _lock = video::tests::fake_ffmpeg_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (config, cache, log) = failing_video(dir.path(), &["vp9_qsv"]);
+        let mut pipeline = Pipeline::new(&config, Mode::Video(Codec::Vp9));
+        pipeline.feed(raw_picture(64, 64)).unwrap();
+        // The chosen encoder opened for the trial but not for the stream.
+        let error = wait_error(&mut pipeline);
+        assert!(error.contains("vp9_qsv"), "{error}");
+        pipeline.fail(&error, &outbox()).unwrap();
+        assert!(!cache.exists());
+        assert_eq!(config.encoder(Codec::Vp9).as_deref(), Some("libvpx-vp9"));
+        assert_eq!(pipeline.mode, Mode::Video(Codec::Vp9));
+        let frame = wait_frame(&mut pipeline);
+        assert_eq!(frame.codec, Codec::Vp9);
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("libvpx-vp9"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn all_stream_encoders_failing_falls_back_to_pictures() {
+        // Held until the pipeline and its fake ffmpeg are gone.
+        let _lock = video::tests::fake_ffmpeg_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (config, cache, _) = failing_video(dir.path(), &["vp9_qsv", "libvpx-vp9"]);
+        let mut pipeline = Pipeline::new(&config, Mode::Video(Codec::Vp9));
+        pipeline.feed(raw_picture(64, 64)).unwrap();
+        let first = wait_error(&mut pipeline);
+        pipeline.fail(&first, &outbox()).unwrap();
+        assert_eq!(pipeline.mode, Mode::Video(Codec::Vp9));
+        let second = wait_error(&mut pipeline);
+        pipeline.fail(&second, &outbox()).unwrap();
+        assert_eq!(pipeline.mode, Mode::Picture(Codec::Webp));
+        assert!(!cache.exists());
+        assert_eq!(config.encoder(Codec::Vp9), None);
     }
 }

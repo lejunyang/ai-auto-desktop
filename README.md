@@ -629,10 +629,20 @@ CPU 为 aad 加 ffmpeg 占单核的比例）：
 本项目不带编码器。按 `--ffmpeg PATH` → 环境变量 `AAD_FFMPEG` → PATH 上的 `ffmpeg` 的顺序找；找到后启动时
 对每种视频编码依次试编码器（先硬件后软件），**每一帧都必须在下一帧送进去之前编出来**才算可用，所以列在
 `ffmpeg -encoders` 里却用不了的（没有 NVIDIA 卡的 NVENC、没有 AMD 卡的 AMF）以及会攒帧的（Media Foundation
-的 H.264 要等输入结束才吐帧）都不会被选中。没有 ffmpeg 时只提供 WebP/JPEG，行为和以前一样。
+的 H.264 要等输入结束才吐帧）都不会被选中。试编时硬件编码器第一帧最多等 15 秒、第二帧 5 秒；软件编码器
+只等 1 秒：SVT-AV1 1.4.1 即使低延迟预测结构也要攒够 8 帧才出第一帧，不适合实时流，但仍保留为 AV1 候选，
+逐帧输出的是 libaom-av1。没有 ffmpeg 时只提供 WebP/JPEG，行为和以前一样。
+
+探测结果会缓存到用户缓存目录：Linux 为 `$XDG_CACHE_HOME`（默认 `~/.cache`）、macOS 为 `~/Library/Caches`、
+Windows 为 `%LOCALAPPDATA%`，文件是 `ai-auto-desktop/assist-video-probe.json`。缓存键包含 aad 版本、ffmpeg 的
+规范绝对路径/大小/mtime（纳秒）、每种视频编码的候选顺序和全部影响试编的参数（quality、bitrate、gop、preset、
+chroma、额外 ffmpeg 参数、fps、最大宽高）。**命中时启动完全不运行 ffmpeg，连 `-version` 和 `-encoders` 都不跑**；
+缓存读不出、解析失败或目录不可写都按未命中处理，只是重新探测。`--probe-video` 强制重新探测并刷新缓存。
+缓存选中的编码器若真正开流失败，会删除缓存、按候选顺序改试该编码的下一个编码器（跳过已失败的），全部失败
+才退回图片（自适应退回 tiles）。
 
 ```powershell
-aad assist --probe-video                                 # 只报告这台机器能用哪些视频编码器，然后退出
+aad assist --probe-video                                 # 重新探测并刷新缓存，报告这台机器能用哪些视频编码器，然后退出
 aad assist --desktop --codecs h264,webp                  # 优先 H.264，不支持视频的查看端退回 WebP
 aad assist --desktop --encoder libx264 --preset veryfast --bitrate 4000
 aad assist --browser-port 9222 --codecs vp9 --chroma 444 # 4:4:4，彩色小字更清楚
