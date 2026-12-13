@@ -316,6 +316,8 @@ test('an unconfigured MCP session retains policy from a short-lived CLI', {
   }
   const initial = await save();
   assert.equal(initial.result, true, JSON.stringify(initial));
+  // The script answers once the click is delivered. The page's POST reaches this server on its own.
+  for (let i=0; i<250 && writes === 0; i++) await delay(20);
   assert.equal(writes, 1);
 
   await promisify(execFile)(cli, ['apps'], {env:{...env,

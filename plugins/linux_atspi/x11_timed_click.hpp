@@ -218,27 +218,31 @@ int RunTimedClick(Display *display, unsigned long pid, Atom pid_atom,
 int TimedClickCommand(std::string_view command, int argc, char **argv,
                       const std::optional<WindowBinding> &binding, std::string_view token) {
     const auto args = ParsePairs(argc, argv, {"expected-pid", "deadline-monotonic-ns"});
-    const auto pid = args ? ParseUnsigned(Pair(*args, "expected-pid").value_or("")) : std::nullopt;
+    // A plain integer avoids GCC 11's std::optional false positive; a missing
+    // or unparsable pid becomes 0, which the preflight check rejects.
+    const auto pid = args ? ParseUnsigned(Pair(*args, "expected-pid").value_or("")).value_or(0) : 0;
     const auto deadline = args ? ParseUnsigned(Pair(*args, "deadline-monotonic-ns").value_or("")) : std::nullopt;
     auto fail = [](std::string_view problem, int code, Display *display = nullptr) {
         if (display) XCloseDisplay(display);
         EmitError(problem, "timed_click_preflight", false);
         return code;
     };
-    if (!pid || *pid == 0 || *pid > INT_MAX || !deadline || !binding || binding->proof.empty() ||
+    if (pid == 0 || pid > INT_MAX || !deadline || !binding || binding->proof.empty() ||
         (token.empty() != (command == "timed-click-origin")))
         return fail("invalid_arguments", kExitInvalid);
+    const auto expected_pid = static_cast<unsigned long>(pid);
+    const auto expected_deadline = *deadline;
     if (!SessionIsQualified()) return fail("unsupported_session", kExitUnavailable);
-    if (!PidBelongsToCurrentUser(*pid)) return fail("untrusted_process", kExitTargetMismatch);
+    if (!PidBelongsToCurrentUser(expected_pid)) return fail("untrusted_process", kExitTargetMismatch);
     std::optional<TimedClickPlan> plan;
     if (!token.empty()) {
         std::string body;
-        if (const auto problem = ReadTextFrame(8192, *deadline, &body); !problem.empty())
+        if (const auto problem = ReadTextFrame(8192, expected_deadline, &body); !problem.empty())
             return fail(problem, kExitInvalid);
         plan = TimedClickPlan::Parse(body);
         if (!plan) return fail("invalid_arguments", kExitInvalid);
     }
-    if (DeadlineExpired(*deadline)) return fail("deadline_exceeded", kExitTimeoutBeforeDispatch);
+    if (DeadlineExpired(expected_deadline)) return fail("deadline_exceeded", kExitTimeoutBeforeDispatch);
     XSetErrorHandler(HandleXError);
     Display *display = XOpenDisplay(nullptr);
     if (!display) return fail("display_unavailable", kExitUnavailable);
@@ -246,9 +250,9 @@ int TimedClickCommand(std::string_view command, int argc, char **argv,
     if (!XTestQueryExtension(display, &event_base, &error_base, &major, &minor))
         return fail("xtest_unavailable", kExitUnavailable, display);
     const Atom pid_atom = XInternAtom(display, "_NET_WM_PID", True);
-    if (pid_atom == None || !FocusMatchesWindow(display, *pid, pid_atom, binding))
+    if (pid_atom == None || !FocusMatchesWindow(display, expected_pid, pid_atom, binding))
         return fail("focus_owner_changed", kExitTargetMismatch, display);
-    if (plan) return RunTimedClick(display, *pid, pid_atom, *binding, *deadline, token, *plan);
+    if (plan) return RunTimedClick(display, expected_pid, pid_atom, *binding, expected_deadline, token, *plan);
     const auto pointer = TimedPointerState(display);
     if (!pointer) return fail("target_point_mismatch", kExitTargetMismatch, display);
     XCloseDisplay(display);
