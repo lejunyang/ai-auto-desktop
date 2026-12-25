@@ -639,7 +639,7 @@ MCP 工具为 `control_capabilities`, `control_targets`, `control_observe`, `con
 {"steps":[{"app":{"provider":"browser.cdp","title":"批处理示例"},"locator":{"role":"button","name":"添加"},"action":{"type":"click"}},{"app":{"provider":"browser.cdp","title":"批处理示例"},"locator":{"name":"已添加"},"check":{"present":true,"within_ms":3000}}]}
 ```
 每次调用可带 `request_id` 与 `timeout_ms`。`control_cancel` 的被取消请求字段名为 `target_request_id`；
-MCP 服务一次只处理一个调用，后面的排队；MCP cancellation notification 能取消正在执行的统一操作，排队中的调用被取消后不再执行，直接返回 `CONTROL.CANCELLED`（`not_applied`）。错误响应带 `hint`，说明可行的恢复方式。
+MCP 服务一次只处理一个调用，后面的排队；`control_cancel` 和 MCP cancellation notification 不排队，能取消正在执行的统一操作；`control_cancel` 当场回复是否接受，被取消的调用自己回报 `effect`。排队中的调用被取消后不再执行，直接返回 `CONTROL.CANCELLED`（`not_applied`）。错误响应带 `hint`，说明可行的恢复方式。
 原先按动作拆开的 Windows MCP 工具（`list_apps`、`describe_window`、`find_element`、`invoke` 等）已移除，
 能力并入上述工具；`run_workflow` 与 `control_act` 共用会话的 driver、串行锁和输入租约。
 远程 MCP 或指定 provider/resource 时只暴露统一工具，避免绕过授权。
@@ -722,8 +722,9 @@ page/frame/loader/document、节点连接状态及语义指纹。导航、frame 
 关闭、EOF、断连和到期撤销观察与输入权限。重新连接创建全新会话，必须重新发现和观察；
 **不会恢复输入、自动重放或自动重试 unknown 动作**。
 
-MCP（`aad mcp`）一次只处理一个调用：回复上一个请求之后才开始下一个，回复按请求顺序返回。
-只有 `notifications/cancelled` 会提前读取，作用于正在处理的那个控制调用；还没开始的调用不能取消。
+MCP（`aad mcp`）一次只处理一个调用：回复上一个请求之后才开始下一个。
+只有 `notifications/cancelled` 和 `control_cancel` 会提前处理，作用于正在处理或还在排队的控制调用；
+`control_cancel` 的回复可能先于更早请求的回复，客户端按 JSON-RPC id 对应。
 
 ## 远程授权与隔离
 

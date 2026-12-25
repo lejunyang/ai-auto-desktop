@@ -290,6 +290,79 @@ fn a_call_cancelled_while_it_waits_is_answered_without_running() {
     serving.join().unwrap().unwrap();
 }
 #[test]
+fn the_cancel_tool_is_answered_beside_the_action_it_stops() {
+    let (session, fake) = session("browser.cdp", true);
+    let (release, held) = mpsc::channel();
+    *fake.gate.lock().unwrap() = Some(held);
+    let (send, chunks) = mpsc::channel::<String>();
+    let (asked_tx, asked) = mpsc::channel();
+    let (replies_tx, replies) = mpsc::channel();
+    let serving = std::thread::spawn(move || {
+        aad_mcp::serve_with(
+            std::io::BufReader::new(Feed {
+                chunks,
+                asked: asked_tx,
+                pending: Vec::new(),
+            }),
+            Replies(replies_tx, Vec::new()),
+            Server::with_control(Arc::new(session)),
+        )
+    });
+    let feed = |chunk: String| {
+        send.send(chunk).unwrap();
+        asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    };
+    let reply = || replies.recv_timeout(Duration::from_secs(5)).unwrap();
+    asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    feed(line(
+        1,
+        "control_observe",
+        json!({"resource_id":"fixture:one"}),
+    ));
+    let target = payload(reply())["data"]["nodes"][0]["target"].clone();
+    let click = |request: &str| json!({"request_id":request,"target":target,"action":{"type":"click"}});
+
+    feed(line(2, "control_act", click("held")));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fake.calls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    feed(line(3, "control_act", click("waiting")));
+    // Both cancellations are answered while the first click still holds the line.
+    for (id, target) in [(4, "waiting"), (5, "held")] {
+        feed(line(
+            id,
+            "control_cancel",
+            json!({"target_request_id":target}),
+        ));
+        let cancelled = reply();
+        assert_eq!(cancelled["id"], id);
+        assert_eq!(payload(cancelled)["data"]["cancellation_requested"], true);
+    }
+    release.send(()).unwrap();
+
+    let held = reply();
+    assert_eq!(held["id"], 2);
+    assert_ne!(payload(held)["effect"], "not_applied");
+    let waiting = reply();
+    assert_eq!(waiting["id"], 3);
+    let waiting = payload(waiting);
+    assert_eq!(waiting["error"]["code"], "CONTROL.CANCELLED");
+    assert_eq!(waiting["effect"], "not_applied");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+    // A finished call can no longer be cancelled.
+    feed(line(
+        6,
+        "control_cancel",
+        json!({"target_request_id":"held"}),
+    ));
+    assert_eq!(payload(reply())["data"]["cancellation_requested"], false);
+    drop(send);
+    serving.join().unwrap().unwrap();
+}
+#[test]
 fn a_remote_connection_advertises_no_local_file_or_legacy_execution_tools() {
     let (server, _) = server("browser.cdp", false);
     let listed = server

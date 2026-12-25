@@ -10,6 +10,9 @@ use aad_control::{
 };
 use serde_json::{json, Map, Value};
 
+/// The one tool answered beside a running call instead of after it.
+pub const CANCEL: &str = "control_cancel";
+
 fn target_schema() -> Value {
     let mut properties = Map::new();
     for field in ["session_id", "resource_id", "observation_id", "node_id"] {
@@ -619,9 +622,11 @@ length in `characters`.",
             false,
         ),
         (
-            "control_cancel",
-            "Request cancellation of an in-flight control request. If input was already \
-dispatched, its effect is unknown; cancellation never means rollback.",
+            CANCEL,
+            "Request cancellation of an in-flight or waiting control request. Answered at once, \
+beside the call it stops: the reply says whether the cancellation was taken, and the cancelled \
+call reports its own effect. If input was already dispatched, that effect is unknown; \
+cancellation never means rollback.",
             json!({"target_request_id": {"type": "string"}}),
             vec!["target_request_id"],
             false,
