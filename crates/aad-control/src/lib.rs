@@ -1,6 +1,7 @@
 //! One session contract for native desktop providers and browser targets.
 //! No network listener: remote sessions inherit an authenticated SSH stdio pipe.
 
+pub mod background;
 pub mod browser;
 pub mod browser_access;
 pub mod browser_bidi;
@@ -152,6 +153,21 @@ pub trait Backend: Send + Sync {
             return Err(click_timing_unsupported());
         }
         Ok(())
+    }
+    /// How this action reaches this element without the person's pointer,
+    /// keyboard focus, window in front or clipboard. Only what was tried beside
+    /// someone typing in another window belongs here; the rest is refused.
+    fn background(
+        &self,
+        _snapshot: &Value,
+        _node: &Value,
+        _action: &Action,
+    ) -> std::result::Result<background::Channel, background::Reason> {
+        Err(background::Reason::UnverifiedApplication)
+    }
+    /// The process a window that comes to the front would belong to.
+    fn process_id(&self, _snapshot: &Value, _node: &Value) -> Option<u32> {
+        None
     }
     /// Whether `drag_between` can execute and revalidate both endpoints.
     fn supports_cross_resource_drag(&self) -> bool {
@@ -380,8 +396,11 @@ pub struct Policy {
     /// input and off by default: the clipboard often holds secrets.
     pub allow_clipboard_read: bool,
     /// Whether global_key may press keys anchored on no element. Needs
-    /// llow_input as well; off by default.
+    /// `allow_input` as well; off by default.
     pub allow_global_keys: bool,
+    /// What a request that names no execution runs as. In the background, one
+    /// that asks for the foreground is refused: a client only tightens this.
+    pub execution: Option<background::Execution>,
     /// Directories whose files an `upload` may hand to a page. Empty refuses
     /// every upload; a client can neither extend nor see past them.
     pub upload_roots: Vec<std::path::PathBuf>,
@@ -436,6 +455,7 @@ pub struct Context {
     browser_cancelled: Arc<AtomicBool>,
     deadline: Instant,
     mutating: bool,
+    execution: Option<background::Execution>,
 }
 
 // Backend screenshot APIs may only accept a duration. Bound their worker
@@ -492,7 +512,12 @@ impl Context {
             phase: AtomicU8::new(0),
             deadline: Instant::now() + timeout,
             mutating,
+            execution: None,
         }
+    }
+    /// Whether the person at the computer must not notice this request.
+    pub fn in_background(&self) -> bool {
+        self.execution == Some(background::Execution::Background)
     }
     /// Nonblocking browser-open cancellation. Publication and cancellation
     /// compete for this single terminal transition, independently of slow effects.
@@ -608,6 +633,8 @@ pub struct Session {
     leases: Mutex<BTreeMap<String, Arc<lease::InputLease>>>,
     /// The native providers behind this session, for saved workflows.
     providers: Vec<Arc<dyn aad_runtime::Provider>>,
+    /// Where the person's pointer, focus and clipboard are now.
+    interference: Arc<dyn Fn() -> aad_platform::interference::Sample + Send + Sync>,
     /// The browser provider, which can be pointed at a browser later.
     browser: Option<Arc<browser::BrowserBackend>>,
 }
@@ -636,6 +663,7 @@ impl Session {
             max_requests: 10_000,
             leases: Mutex::new(BTreeMap::new()),
             providers: Vec::new(),
+            interference: Arc::new(background::sample),
             browser: None,
         }
     }
@@ -1050,14 +1078,23 @@ impl Session {
     }
 
     pub fn with_providers(mut self, providers: Vec<Arc<dyn aad_runtime::Provider>>) -> Self {
+        let execution = self.policy.execution;
         self.providers = providers
             .into_iter()
-            .map(native::workflow_provider)
+            .map(|provider| native::workflow_provider(provider, execution))
             .collect();
         self
     }
     pub fn providers(&self) -> &[Arc<dyn aad_runtime::Provider>] {
         &self.providers
+    }
+    /// Read the person's pointer, focus and clipboard this way instead.
+    pub fn with_interference(
+        mut self,
+        read: impl Fn() -> aad_platform::interference::Sample + Send + Sync + 'static,
+    ) -> Self {
+        self.interference = Arc::new(read);
+        self
     }
     pub fn policy(&self) -> &Policy {
         &self.policy
@@ -1271,6 +1308,7 @@ impl Session {
                 "session is closed or expired",
             ));
         }
+        let execution = background::resolve(request.execution, self.policy.execution)?;
         // Register the replay guard and cancellation context under the same
         // admission lock. Otherwise cancel could see a seen ID with no active
         // context and incorrectly treat an admitted request as already finished.
@@ -1331,6 +1369,7 @@ impl Session {
             phase: AtomicU8::new(if cancelled { 2 } else { 0 }),
             deadline: Instant::now() + Duration::from_millis(request.timeout_ms),
             mutating: request.mutating(),
+            execution,
         });
         active.insert(request.request_id.clone(), context.clone());
         drop(active);
@@ -1850,12 +1889,18 @@ impl Session {
                     ));
                 }
                 context.remaining()?;
+                let channel = match context.in_background() {
+                    true => Some(self.background(backend.as_ref(), &observation, node, action)?),
+                    false => None,
+                };
                 let mut lease_keys = backend.lease_keys(&observation.raw)?;
                 if let Some((destination, _)) = &drag_destination {
                     lease_keys.extend(backend.lease_keys(&destination.raw)?);
                 }
                 let _lease = self.input_leases(&lease_keys)?;
+                let target_process = context.execution.and_then(|_| backend.process_id(&observation.raw, node));
                 context.remaining()?;
+                let watched = context.execution.map(|mode| (mode, Instant::now(), (self.interference)()));
                 let result = match secret {
                     Some(text) => backend
                         .secret_input(&observation.raw, node, text, context)
@@ -1888,19 +1933,47 @@ impl Session {
                     .unwrap()
                     .observations
                     .retain(|_, old| old.provider != observation.provider);
-                let value = result?;
+                let report = watched.map(|(mode, started, before)| {
+                    let read = &*self.interference;
+                    let seen = match context.in_background() {
+                        true => background::Interference::after(read, &before, started, target_process),
+                        false => background::Interference::between(&before, &read(), started, target_process),
+                    };
+                    (background::receipt(mode, channel), seen)
+                });
+                let value = match (result, &report) {
+                    (Err(failure), Some((receipt, seen))) => return Err(failure
+                        .with_detail("execution", receipt.clone())
+                        .with_detail("interference", seen.to_json())),
+                    (Ok(_), Some((receipt, seen))) if context.in_background() && seen.target_took_over => {
+                        return Err(error(background::INTERRUPTED, "the action was carried out, but its window came to the front of the person's; nothing was put back")
+                            .with_effect("applied")
+                            .with_retryable(false)
+                            .with_detail("operation", json!(action.name()))
+                            .with_detail("execution", receipt.clone())
+                            .with_detail("interference", seen.to_json()));
+                    }
+                    (result, _) => result?,
+                };
+                let reported = |mut answer: Value| {
+                    if let Some((receipt, seen)) = &report {
+                        answer["execution"] = receipt.clone();
+                        answer["interference"] = seen.to_json();
+                    }
+                    answer
+                };
                 drop(_lease);
                 if let Some(locator) = verify {
                     let verification = self.wait(&target.resource_id, locator, WaitCondition::Appears, None, observation.max_nodes, None, observation.scope.as_deref(), context);
-                    return Ok(match verification {
+                    return Ok(reported(match verification {
                         Ok(evidence) => json!({"submitted": true, "resource_id": observation.resource_id, "verified": true, "verification": "verified", "evidence": evidence, "backend_result": value}),
                         Err(failure) => json!({"submitted": true, "resource_id": observation.resource_id, "verified": false, "verification": if matches!(failure.code.as_str(), "CONTROL.WAIT_TIMEOUT" | "CONTROL.TIMEOUT") { "timeout_unconfirmed" } else { "unconfirmed" }, "diagnostics": self.verification_diagnostics(&target.resource_id), "verification_error": {"code": failure.code, "message": failure.message, "details": failure.details}, "backend_result": value}),
-                    });
+                    }));
                 }
                 context.remaining()?;
-                Ok(
+                Ok(reported(
                     json!({"submitted": true, "provider": observation.provider, "operation": action.name(), "resource_id": observation.resource_id, "backend_result": value, "requires_fresh_observation": true}),
-                )
+                ))
             }
             Operation::ReadCanvasObjects { target, options } => {
                 let (observation, node) = self.observed_node(target)?;
@@ -1976,6 +2049,9 @@ impl Session {
                             "no provider in this session can press global keys",
                         )
                     })?;
+                if context.in_background() {
+                    return Err(background::unavailable(background::Reason::SharedInput));
+                }
                 let _lease = self.input_lease("desktop-input")?;
                 context.remaining()?;
                 let sent = backend.global_key(keys, context)?;
@@ -2036,7 +2112,35 @@ impl Session {
         if self.policy.allow_input && self.policy.allow_global_keys {
             answer["global_keys"] = json!(true);
         }
+        if let Some(execution) = self.policy.execution {
+            answer["execution"] = json!(execution);
+        }
         answer
+    }
+
+    /// The way around the person for this action, or a refusal that names what
+    /// this element offers instead.
+    fn background(
+        &self,
+        backend: &dyn Backend,
+        observation: &Observation,
+        node: &Value,
+        action: &Action,
+    ) -> Result<background::Channel> {
+        backend
+            .background(&observation.raw, node, action)
+            .map_err(|reason| {
+                let offered = backend.node_capabilities(node);
+                let instead = background::alternatives(|other| {
+                    other.name() != action.name()
+                        && offered.iter().any(|name| name == other.name())
+                        && backend.background(&observation.raw, node, other).is_ok()
+                });
+                background::unavailable(reason)
+                    .with_detail("provider", json!(observation.provider))
+                    .with_detail("action", json!(action.name()))
+                    .with_detail("background_actions", json!(instead))
+            })
     }
 
     /// Start an allowlisted program and answer the windows it opens.
@@ -2060,6 +2164,12 @@ impl Session {
                 "that program is not on the server's launch allowlist",
             )
             .with_detail("allowlist", json!(self.policy.launch)));
+        }
+        if context.in_background() {
+            // A program puts its first window in front by itself.
+            return Err(background::unavailable(
+                background::Reason::RequiresForeground,
+            ));
         }
         let path = launch::resolve(program)?;
         let image = path

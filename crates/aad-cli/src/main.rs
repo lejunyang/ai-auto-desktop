@@ -1804,23 +1804,26 @@ fn durable_options(
     #[cfg(target_os = "linux")]
     if !providers.names().contains(&aad_linux::atspi::PROVIDER_NAME) {
         if let Ok(provider) = aad_linux::atspi::native_provider() {
-            providers.insert(aad_control::native::workflow_provider(std::sync::Arc::new(
-                provider,
-            )));
+            providers.insert(aad_control::native::workflow_provider(
+                std::sync::Arc::new(provider),
+                None,
+            ));
         }
     }
     #[cfg(target_os = "macos")]
     if !providers.names().contains(&aad_macos::ax::PROVIDER_NAME) {
         if let Ok(provider) = aad_macos::ax::native_provider() {
-            providers.insert(aad_control::native::workflow_provider(std::sync::Arc::new(
-                provider,
-            )));
+            providers.insert(aad_control::native::workflow_provider(
+                std::sync::Arc::new(provider),
+                None,
+            ));
         }
     }
     if let Ok(driver) = native_driver() {
-        providers.insert(aad_control::native::workflow_provider(std::sync::Arc::new(
-            driver,
-        )));
+        providers.insert(aad_control::native::workflow_provider(
+            std::sync::Arc::new(driver),
+            None,
+        ));
     }
     let mode = match execution.durable_actions {
         DurableActions::Deny => aad_runtime::durable_exec::DurableActionMode::Deny,

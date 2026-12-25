@@ -1,4 +1,5 @@
 //! Adapters over the existing native providers; no second OS implementation.
+use crate::background::{unavailable, Execution, Reason};
 use crate::{
     error, Action, Backend, BackendResource, Expect, Locator, Resource, Result, View, ViewMode,
     ACTION_NAMES,
@@ -28,35 +29,57 @@ pub struct NativeBackend {
 struct WorkflowProvider {
     inner: Arc<dyn Provider>,
     manifest: CapabilityManifest,
+    execution: Option<Execution>,
 }
 
 /// Keep private, server-resolved secret input out of arbitrary workflow calls.
-pub fn workflow_provider(inner: Arc<dyn Provider>) -> Arc<dyn Provider> {
-    Arc::new(WorkflowProvider::new(inner))
+/// In the background only what looks and does not touch may be called: such a
+/// call names a driver action, not an observed element, so nothing here can
+/// tell whether it leaves the person alone.
+pub fn workflow_provider(
+    inner: Arc<dyn Provider>,
+    execution: Option<Execution>,
+) -> Arc<dyn Provider> {
+    Arc::new(WorkflowProvider::new(inner, execution))
 }
 
 impl WorkflowProvider {
-    fn new(inner: Arc<dyn Provider>) -> Self {
+    fn new(inner: Arc<dyn Provider>, execution: Option<Execution>) -> Self {
         let mut manifest = inner.manifest().clone();
         manifest.actions.remove("secret_input");
         if let Some(actions) = manifest.raw["actions"].as_object_mut() {
             actions.remove("secret_input");
         }
-        Self { inner, manifest }
+        Self {
+            inner,
+            manifest,
+            execution,
+        }
     }
 
-    fn refuse_secret(action: &str) -> Result<()> {
+    fn check(&self, action: &str) -> Result<()> {
         let name = action
             .split('@')
             .next()
             .unwrap_or(action)
             .rsplit('.')
-            .next();
-        if name == Some("secret_input") {
+            .next()
+            .unwrap_or_default();
+        if name == "secret_input" {
             return Err(error(
                 "CONTROL.SECRET_WORKFLOW_DENIED",
                 "secret input cannot run through a workflow",
             ));
+        }
+        let looks = self
+            .manifest
+            .actions
+            .get(name)
+            .is_some_and(|contract| contract.risk_category.as_deref() == Some("observe"));
+        if self.execution == Some(Execution::Background) && !looks {
+            return Err(unavailable(Reason::UnverifiedAction)
+                .with_detail("provider", json!(self.manifest.name))
+                .with_detail("action", json!(name)));
         }
         Ok(())
     }
@@ -67,7 +90,7 @@ impl Provider for WorkflowProvider {
         &self.manifest
     }
     fn invoke(&self, action: &str, args: Value, timeout: Option<Duration>) -> Result<Value> {
-        Self::refuse_secret(action)?;
+        self.check(action)?;
         self.inner.invoke(action, args, timeout)
     }
     fn invoke_cancellable(
@@ -77,7 +100,7 @@ impl Provider for WorkflowProvider {
         timeout: Option<Duration>,
         cancellation: &aad_runtime::CancellationToken,
     ) -> Result<Value> {
-        Self::refuse_secret(action)?;
+        self.check(action)?;
         self.inner
             .invoke_cancellable(action, args, timeout, cancellation)
     }
@@ -88,7 +111,7 @@ impl Provider for WorkflowProvider {
         timeout: Option<Duration>,
         artifacts: &aad_runtime::ArtifactStore,
     ) -> Result<Value> {
-        Self::refuse_secret(action)?;
+        self.check(action)?;
         self.inner
             .invoke_with_artifacts(action, args, timeout, artifacts)
     }
@@ -104,7 +127,7 @@ impl NativeBackend {
     /// A workflow view sharing the native instance and snapshot store, with
     /// ephemeral secret input removed from discovery and dispatch.
     pub fn provider(&self) -> Arc<dyn Provider> {
-        workflow_provider(self.provider.clone())
+        workflow_provider(self.provider.clone(), None)
     }
     fn invoke(&self, action: &str, args: Value, timeout: Duration) -> Result<Value> {
         self.provider

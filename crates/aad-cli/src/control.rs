@@ -75,6 +75,7 @@ impl Grants {
         Ok(Policy {
             allow_input,
             allow_secret_input: self.allow_secret_input,
+            execution: None,
             secret_bindings: if self.secret_env.is_empty() {
                 SecretBindings::default()
             } else {
