@@ -179,6 +179,99 @@ fn a_window_that_comes_to_the_front_anyway_is_reported_and_not_retried() {
     assert_eq!(data["interference"]["target_took_over"], true);
 }
 
+struct Looks(aad_plugin::CapabilityManifest);
+impl aad_runtime::Provider for Looks {
+    fn manifest(&self) -> &aad_plugin::CapabilityManifest {
+        &self.0
+    }
+    fn invoke(&self, action: &str, _: Value, _: Option<Duration>) -> Result<Value> {
+        panic!("{action} was sent")
+    }
+}
+
+/// The rules for Windows programs, which need no Windows to be read.
+#[test]
+fn each_windows_toolkit_offers_what_it_was_seen_to_do() {
+    let control = |id: &str, parent: &str, role: &str, framework: Value, class: &str| {
+        json!({"node_id": id, "parent_id": parent, "role": role, "framework_id": framework,
+               "class_name": class})
+    };
+    let snapshot = json!({"nodes": [
+        control("form", "", "window", json!("WinForm"), "Form"),
+        control("edit", "form", "edit", json!("WinForm"), "WindowsForms10.EDIT.app.0.1"),
+        control("list", "form", "list", json!("WinForm"), "WindowsForms10.LISTBOX.app.0.1"),
+        // An item of a classic list names no toolkit.
+        control("item", "list", "list_item", Value::Null, ""),
+        control("combo", "form", "combo_box", json!("WinForm"), "WindowsForms10.COMBOBOX.app.0.1"),
+        control("wpf_list", "", "list", json!("WPF"), "ListBox"),
+        control("wpf_text", "", "edit", json!("WPF"), "TextBox"),
+        control("frame", "", "window", json!("Win32"), "Chrome_WidgetWin_1"),
+        control("menu", "frame", "button", json!("Chrome"), "BrowserAppMenuButton"),
+        control("page", "frame", "document", json!("Chrome"), ""),
+        control("save", "page", "button", json!("Chrome"), ""),
+        control("link", "page", "hyperlink", json!("Chrome"), ""),
+        control("game", "", "button", json!("Unity"), ""),
+    ]});
+    let backend = native::NativeBackend::new(
+        Arc::new(Looks(
+            aad_plugin::manifest::parse(&aad_plugin::manifest::document(
+                "desktop.windows_uia",
+                json!({"list_windows": {"contract_major": 1, "effect": {"default_class": "read_only"},
+                       "risk": {"category": "observe", "level": "low"}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            ))
+            .unwrap(),
+        )),
+        native::Flavor::Windows,
+    );
+    let decide = |id: &str, action: Value| {
+        let nodes = snapshot["nodes"].as_array().unwrap();
+        let node = nodes.iter().find(|node| node["node_id"] == id).unwrap();
+        backend.background(&snapshot, node, &serde_json::from_value(action).unwrap())
+    };
+    let text = json!({"type": "type_text", "text": "a"});
+    let invoke = json!({"type": "invoke"});
+    let fill = json!({"type": "fill", "value": "a"});
+    let down = json!({"type": "key", "keys": ["down"]});
+    let scroll = json!({"type": "scroll", "direction": "down"});
+    for (id, action, expected) in [
+        ("edit", &text, Ok(Channel::ControlMessages)),
+        ("edit", &fill, Ok(Channel::Accessibility)),
+        (
+            "edit",
+            &json!({"type": "key", "keys": ["ctrl", "a"]}),
+            Err(Reason::SharedInput),
+        ),
+        (
+            "edit",
+            &json!({"type": "paste", "text": "a"}),
+            Err(Reason::SharedClipboard),
+        ),
+        (
+            "edit",
+            &json!({"type": "focus"}),
+            Err(Reason::RequiresForeground),
+        ),
+        ("list", &down, Ok(Channel::ControlMessages)),
+        ("list", &scroll, Ok(Channel::Accessibility)),
+        ("item", &invoke, Ok(Channel::Accessibility)),
+        ("combo", &fill, Err(Reason::UnverifiedAction)),
+        ("combo", &invoke, Err(Reason::UnverifiedAction)),
+        ("wpf_list", &down, Err(Reason::SharedInput)),
+        ("wpf_text", &text, Err(Reason::SharedInput)),
+        ("wpf_text", &fill, Ok(Channel::Accessibility)),
+        ("menu", &invoke, Err(Reason::UnverifiedApplication)),
+        ("save", &invoke, Ok(Channel::Accessibility)),
+        ("save", &json!({"type": "click"}), Err(Reason::SharedInput)),
+        ("link", &invoke, Err(Reason::UnverifiedAction)),
+        ("game", &invoke, Err(Reason::UnverifiedApplication)),
+    ] {
+        assert_eq!(decide(id, action.clone()), expected, "{action} on {id}");
+    }
+}
+
 /// A workflow may call a driver directly, past the session's own check.
 #[test]
 fn a_workflow_in_the_background_only_looks() {
