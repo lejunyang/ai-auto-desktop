@@ -363,26 +363,71 @@ pub fn key_name_to_vk(name: &str) -> Option<VIRTUAL_KEY> {
     Some(vk)
 }
 
-/// Convert a virtual-screen point to the 0..65535 absolute coordinates SendInput
-/// expects with MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK.
-pub fn to_absolute(point: (i32, i32)) -> Result<(i32, i32)> {
-    let (origin_x, origin_y, width, height) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
-    };
-    if width <= 1 || height <= 1 {
-        return Err(Error::unavailable(
-            "the virtual screen has no usable extent",
-        ));
+/// The displays as one gesture sees them: every point of it is checked and
+/// converted against the same layout.
+pub struct Displays {
+    /// Left, top, width and height of each display.
+    monitors: Vec<(i32, i32, u32, u32)>,
+    origin: (i32, i32),
+    extent: (i32, i32),
+}
+
+impl Displays {
+    pub fn read() -> Result<Self> {
+        let (origin, extent) = unsafe {
+            (
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                ),
+                (
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                ),
+            )
+        };
+        let monitors: Vec<_> = crate::screen::monitors()
+            .into_iter()
+            .map(|(bounds, ..)| bounds)
+            .collect();
+        if extent.0 <= 1 || extent.1 <= 1 || monitors.is_empty() {
+            return Err(Error::unavailable("the display layout could not be read")
+                .with_detail("reason", serde_json::json!("display_layout_unavailable")));
+        }
+        Ok(Self {
+            monitors,
+            origin,
+            extent,
+        })
     }
-    Ok((
-        normalise(point.0, origin_x, width),
-        normalise(point.1, origin_y, height),
-    ))
+
+    /// The 0..65535 absolute coordinates SendInput expects for a virtual-screen
+    /// point with MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK.
+    ///
+    /// A point on no display is refused. Windows would move it to the nearest
+    /// edge, so the input would land somewhere nobody observed. The virtual
+    /// screen's bounding rectangle is not enough to tell: displays of different
+    /// sizes leave gaps in it.
+    pub fn to_absolute(&self, point: (i32, i32)) -> Result<(i32, i32)> {
+        let inside = |at: i32, start: i32, size: u32| {
+            let offset = i64::from(at) - i64::from(start);
+            offset >= 0 && offset < i64::from(size)
+        };
+        let shown = self.monitors.iter().any(|&(left, top, width, height)| {
+            inside(point.0, left, width) && inside(point.1, top, height)
+        });
+        match (
+            normalise(point.0, self.origin.0, self.extent.0),
+            normalise(point.1, self.origin.1, self.extent.1),
+        ) {
+            (Some(x), Some(y)) if shown => Ok((x, y)),
+            _ => Err(Error::new(
+                "DRIVER.OCCLUDED",
+                "the point on the element is outside every display; no input was sent",
+            )
+            .with_detail("reason", serde_json::json!("target_outside_display"))),
+        }
+    }
 }
 
 /// One axis of a virtual-screen pixel as a 0..=65535 absolute coordinate.
@@ -391,9 +436,12 @@ pub fn to_absolute(point: (i32, i32)) -> Result<(i32, i32)> {
 /// / 65536` (rounded down), so the coordinate chosen is the middle of the band
 /// that maps back onto the pixel: exact for every pixel, at any extent, and
 /// for an origin left of or above the primary monitor (negative offsets).
-pub fn normalise(pixel: i32, origin: i32, extent: i32) -> i32 {
-    let offset = i64::from((pixel - origin).clamp(0, extent - 1));
-    ((offset * 65_536 + 32_768) / i64::from(extent)).min(65_535) as i32
+/// None for a pixel outside the virtual screen.
+fn normalise(pixel: i32, origin: i32, extent: i32) -> Option<i32> {
+    let offset = i64::from(pixel) - i64::from(origin);
+    (0..i64::from(extent))
+        .contains(&offset)
+        .then(|| ((offset * 65_536 + 32_768) / i64::from(extent)).min(65_535) as i32)
 }
 
 /// One mouse INPUT at an absolute point with the given flags.
@@ -1145,7 +1193,7 @@ mod tests {
             (0, 5761),
         ] {
             for pixel in origin..origin + extent {
-                let absolute = normalise(pixel, origin, extent);
+                let absolute = normalise(pixel, origin, extent).unwrap();
                 assert!((0..=65_535).contains(&absolute));
                 assert_eq!(
                     denormalise(absolute, origin, extent),
@@ -1157,12 +1205,35 @@ mod tests {
     }
 
     #[test]
-    fn a_point_off_the_virtual_screen_is_clamped_to_its_edge() {
-        assert_eq!(
-            denormalise(normalise(-5000, -1920, 4480), -1920, 4480),
-            -1920
-        );
-        assert_eq!(denormalise(normalise(9000, -1920, 4480), -1920, 4480), 2559);
+    fn a_point_on_no_display_is_refused_instead_of_moved_to_an_edge() {
+        let refused = |displays: &Displays, point| {
+            let error = displays.to_absolute(point).unwrap_err();
+            assert_eq!(error.code, "DRIVER.OCCLUDED", "{point:?}");
+            assert_eq!(error.effect, "not_applied");
+            assert_eq!(error.details["reason"], "target_outside_display");
+        };
+        let single = Displays {
+            monitors: vec![(0, 0, 3840, 2400)],
+            origin: (0, 0),
+            extent: (3840, 2400),
+        };
+        for point in [(3934, 770), (3840, 0), (0, 2400), (-1, 5), (5, -1)] {
+            refused(&single, point);
+        }
+        for point in [(i32::MAX, 0), (i32::MIN, 0)] {
+            refused(&single, point);
+        }
+        assert!(single.to_absolute((3839, 2399)).is_ok());
+
+        // A shorter display left of the primary one leaves a gap below itself.
+        let pair = Displays {
+            monitors: vec![(0, 0, 2560, 1440), (-1920, 0, 1920, 1080)],
+            origin: (-1920, 0),
+            extent: (4480, 1440),
+        };
+        assert!(pair.to_absolute((-1500, 300)).is_ok());
+        refused(&pair, (-1500, 1200));
+        assert!(pair.to_absolute((0, 1200)).is_ok());
     }
 
     #[test]

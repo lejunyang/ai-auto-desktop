@@ -791,6 +791,11 @@ ones it takes, or take the node_id from an outline."
             "Regions are computed for Windows windows and browser pages, and the text view for \
 browser pages. Observe with view mode outline."
         }
+        "DRIVER.OCCLUDED" if details["reason"] == "target_outside_display" => {
+            "The point is off every display, so nothing was sent. Move the window back onto a \
+display, or give fx/fy for a part of the element that is on one, then observe again. invoke \
+(desktop) does not need the element on a display."
+        }
         "CONTROL.OCCLUDED" | "DRIVER.OCCLUDED" => {
             "Something is laid over the element, such as a dialog, a banner or a menu, so pointer input would land on that instead; nothing was sent. Observe again and deal with what covers it, or use invoke (desktop) or a plain click (browser DOM activation), which do not depend on what is on top."
         }
@@ -848,6 +853,12 @@ a very small or very large element reads poorly -- try its container or a smalle
             "macOS has not granted Screen Recording to MacOSAXHelper.app, so nothing was \
 captured. The person at the Mac grants it in System Settings > Privacy & Security > Screen \
 Recording; the helper never asks by itself."
+        }
+        "DRIVER.TARGET_DISABLED" => {
+            "The window or the element takes no input right now, and nothing was raised or sent. \
+For reason window_disabled a dialog of the same application is open: observe \
+details.blocking_window_id when it is given and deal with it first. For element_disabled wait \
+until it is enabled, then observe again."
         }
         "DRIVER.WINDOW_MINIMIZED" => {
             "The window is minimized, so it shows nothing. Restore it (the window node's \

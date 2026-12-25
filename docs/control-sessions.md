@@ -477,7 +477,12 @@ system aware）只按逻辑尺寸渲染，截图会按物理窗口尺寸缩放�
 （实测 fixture 的一次点击落到了 fixture 外面）。现在：指针手势发送前用 UIA `ElementFromPoint` 命中检查落点，
 必须是该元素、其内部或其容器（不是桌面、兄弟或别的窗口），否则 `DRIVER.OCCLUDED`、effect not_applied，
 且不说出遮挡者是谁（可能属于别的应用）；键盘（type_text、key、paste 的 Ctrl+V）发送前证明窗口在前台、
-焦点在元素内，否则 `DRIVER.FOCUS_LOST`，一个键也不发。前台切换失败时退而 `AttachThreadInput` 到前台线程，不合成任何输入。
+焦点在元素内，否则 `DRIVER.FOCUS_LOST`，一个键也不发。
+抬窗、改焦点和接管剪贴板之前还有一次只读的实时检查：窗口最小化报 `DRIVER.WINDOW_MINIMIZED`；窗口被自己的对话框禁用、
+或元素已禁用报 `DRIVER.TARGET_DISABLED`（`details.reason` 为 `window_disabled` / `element_disabled`，有对话框时给
+`blocking_window_id`）；元素已移走报 `DRIVER.STALE_HANDLE`；落点（拖拽含沿途各点）不在任何显示器上报 `DRIVER.OCCLUDED`、
+`details.reason=target_outside_display`，不再夹到屏幕边缘。这些拒绝都不改变前台、焦点和剪贴板。
+前台切换失败时退而 `AttachThreadInput` 到前台线程，不合成任何输入。
 
 **OCR。** Windows 自带的 Windows.Media.Ocr：离线、无需安装引擎，每个已安装的 OCR 语言包一个识别器
 （本机：en-US、ja、zh-Hans-CN）。没有对应语言包时 `DRIVER.OCR_UNAVAILABLE` 并在 `details.available_languages`
