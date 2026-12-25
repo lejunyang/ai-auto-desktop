@@ -320,8 +320,11 @@ pub struct ActionTracker {
     from: u64,
 }
 impl ActionTracker {
+    /// Where the action's own requests end. What a click starts reaches the gate
+    /// from another browser process, after the click itself has been answered.
+    /// With 12 ms a refused write now and then read as done.
     pub fn end(&self) -> u64 {
-        thread::sleep(TICK * 3);
+        thread::sleep(TICK * 15);
         self.gate.upgrade().map_or(self.from, |g| g.cursor())
     }
     /// The requests the action made that the gate refused, once it has decided

@@ -210,7 +210,8 @@ test('request gate covers browser traffic and reports policy decisions', {
   assert.ok(asked.at(-1).url.endsWith('/parallel'));
   // The unanswered decision outlasts the action, which ends with its own time.
   const expired=await waiting;
-  assert.match(expired.error.details.blocked_requests[0].message,/timed out/);
+  assert.equal(expired.error.code,'CONTROL.TIMEOUT',JSON.stringify(expired));
+  assert.equal(expired.error.details.request_gate_decided,false);
   stall=false;
   watch=[{host:'127.0.0.1',methods:['DELETE']}];revision++;
   for(let i=0;i<60 && !(await run('/changed','POST'));i++)await delay(250);
@@ -329,8 +330,8 @@ test('an unconfigured MCP session retains policy from a short-lived CLI', {
   // The idle MCP has had no opportunity to discover the owner in another action.
   await delay(100);
   assert.equal(await page.cdp.eval('fetch("/save",{method:"POST"}).then(()=>true,()=>false)'), false);
-  const {error} = await save();
-  assert.equal(error.code, 'BROWSER.REQUEST_BLOCKED');
+  const refused = await save(), {error} = refused;
+  assert.equal(error?.code, 'BROWSER.REQUEST_BLOCKED', JSON.stringify({refused, writes, decisions}));
   const [record] = error.details.blocked_requests;
   assert.equal(record.decision, 'deny');
   assert.equal(record.message, 'Saving is restricted');

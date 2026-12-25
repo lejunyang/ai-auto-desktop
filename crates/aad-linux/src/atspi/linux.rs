@@ -349,6 +349,9 @@ fn check_fcitx_text_input(session: &Connection) -> Result<(), AutomationError> {
     Ok(())
 }
 
+/// An application as listed, and why it did not answer when it did not.
+type ListedApplication = (Map<String, Value>, Option<AutomationError>);
+
 #[derive(Clone)]
 pub struct LinuxBackend {
     session_bus: Connection,
@@ -641,11 +644,7 @@ impl LinuxBackend {
 
     /// What an application says of itself, and why some of it is missing if it
     /// stopped answering by `until`.
-    async fn read_application(
-        &self,
-        target: &NativeRef,
-        until: Instant,
-    ) -> (Map<String, Value>, Option<AutomationError>) {
+    async fn read_application(&self, target: &NativeRef, until: Instant) -> ListedApplication {
         let process_id = self.process_id_async(&target.bus_name).await;
         // The executable's file name, as desktop launch matches a new window
         // of the same program when a launcher hands over to another process.
@@ -713,7 +712,7 @@ impl LinuxBackend {
         &self,
         targets: &[NativeRef],
         deadline: Instant,
-    ) -> Result<Vec<(Map<String, Value>, Option<AutomationError>)>, AutomationError> {
+    ) -> Result<Vec<ListedApplication>, AutomationError> {
         let left = remaining(deadline, false)?;
         let until = deadline - (left / 5).min(Duration::from_millis(200));
         let reads = targets

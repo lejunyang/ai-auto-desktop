@@ -193,6 +193,7 @@ impl Peer {
                 {
                     use std::os::windows::process::CommandExt;
                     command.creation_flags(0x08000000);
+                    aad_windows::process::keep_standard_streams();
                 }
                 let mut child = command
                     .arg("--aad-request-gate-owner")
@@ -244,6 +245,8 @@ fn serve_peer(
     address: &Address,
     state: &Mutex<Option<State>>,
 ) -> io::Result<()> {
+    // Windows hands the listener's non-blocking mode on to what it accepts.
+    s.set_nonblocking(false)?;
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
