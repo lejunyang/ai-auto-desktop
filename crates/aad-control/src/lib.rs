@@ -18,6 +18,7 @@ pub mod secrets;
 pub mod steps;
 pub mod table;
 pub mod transport;
+pub mod truncation;
 pub use model::*;
 pub use secrets::{valid_secret_ref, SecretBindings};
 
@@ -42,6 +43,27 @@ pub fn is_ambiguous(code: &str) -> bool {
 
 pub fn error(code: &str, message: impl Into<String>) -> AutomationError {
     AutomationError::new(code, message).with_effect("not_applied")
+}
+
+/// A truncated observation cannot authorize input or prove uniqueness. Name
+/// the limits the provider actually hit, so the recovery fits them.
+fn truncated(refusal: &str, observation: &Observation) -> AutomationError {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "truncation_reasons".into(),
+        observation
+            .raw
+            .get("truncation_reasons")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    );
+    details.insert("max_nodes".into(), json!(observation.max_nodes));
+    let found = truncation::Truncation::from_details(&Value::Object(details.clone()));
+    error(
+        "CONTROL.OBSERVATION_TRUNCATED",
+        format!("{refusal}: {} {}", found.facts(), found.recovery()),
+    )
+    .with_details(details)
 }
 
 fn click_timing_unsupported() -> AutomationError {
@@ -1595,9 +1617,9 @@ impl Session {
                     ));
                 }
                 if observation.raw["truncated"] == true {
-                    return Err(error(
-                        "CONTROL.OBSERVATION_TRUNCATED",
+                    return Err(truncated(
                         "truncated observation cannot authorize input",
+                        &observation,
                     ));
                 }
                 validate_action(action, &self.policy.browser_access)?;
@@ -1710,9 +1732,9 @@ impl Session {
                             ));
                         }
                         if destination.raw["truncated"] == true {
-                            return Err(error(
-                                "CONTROL.OBSERVATION_TRUNCATED",
+                            return Err(truncated(
                                 "truncated destination observation cannot authorize input",
+                                &destination,
                             ));
                         }
                         if destination_node["provenance"]["scope_context"] == true {
@@ -2370,9 +2392,9 @@ impl Session {
         context: &Context,
     ) -> Result<Value> {
         if observation.raw["truncated"] == true {
-            return Err(error(
-                "CONTROL.OBSERVATION_TRUNCATED",
+            return Err(truncated(
                 "truncated observation cannot prove uniqueness",
+                observation,
             ));
         }
         let backend = &self.backends[&observation.provider];

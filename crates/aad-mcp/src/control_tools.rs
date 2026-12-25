@@ -5,7 +5,9 @@
 //! observation returned. Every position is a fraction of an observed element's
 //! box, never a screen coordinate.
 use crate::tools::Tool;
-use aad_control::{transport::Endpoint, Operation, PointFailureStage, Request, Response};
+use aad_control::{
+    transport::Endpoint, truncation::Truncation, Operation, PointFailureStage, Request, Response,
+};
 use serde_json::{json, Map, Value};
 
 fn target_schema() -> Value {
@@ -775,10 +777,6 @@ gone, pass expect: optional."
             "This node does not offer that action; its `capabilities` in the observation \
 list what it does."
         }
-        "CONTROL.OBSERVATION_TRUNCATED" => {
-            "The capture hit its node budget, so uniqueness cannot be proven. Raise \
-max_nodes (up to 2000) or observe a smaller window."
-        }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
             "This provider does not evaluate one of the locator's fields (the message names \
 it). Linux AT-SPI accepts role, name and within. Drop the other fields, narrow with the \
@@ -956,6 +954,11 @@ and observe the field's current value before continuing with fill or type_text."
             )
         }
         (_, Some("DRIVER.TIMEOUT")) => typing_timeout_hint(details),
+        // The limit that was hit decides the recovery: more nodes never lift a
+        // depth limit.
+        (_, Some("CONTROL.OBSERVATION_TRUNCATED")) => {
+            Some(Truncation::from_details(details).recovery())
+        }
         (_, Some("DRIVER.CLIPBOARD_BUSY"))
             if matches!(
                 details["helper_code"].as_str(),
@@ -1439,6 +1442,60 @@ mod tests {
         assert!(payload(failure_response("CONTROL.SOMETHING_ELSE"))["error"]
             .get("hint")
             .is_none());
+    }
+
+    fn truncation_hint(details: Value) -> String {
+        let mut response = failure_response("CONTROL.OBSERVATION_TRUNCATED");
+        response.error.as_mut().unwrap()["details"] = details;
+        let refused = payload(response);
+        assert_eq!(refused["effect"], "not_applied");
+        refused["error"]["hint"].as_str().unwrap().into()
+    }
+
+    #[test]
+    fn truncation_hints_follow_the_limit_that_was_hit() {
+        // The Electron sample: 406 nodes, cut at max_depth 32 with max_nodes 2000.
+        let depth = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_depth","node_id":"n57","limit":32}],
+            "max_nodes": 2000
+        }));
+        assert!(depth.contains("does not lift max_depth"), "{depth}");
+        assert!(depth.contains("view.scope_target"), "{depth}");
+        assert!(
+            depth.contains(aad_control::truncation::WINDOW_ACTION),
+            "{depth}"
+        );
+        assert!(!depth.contains("Raise max_nodes"), "{depth}");
+
+        let below = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_nodes","limit":300}],
+            "max_nodes": 300
+        }));
+        assert!(below.starts_with("Raise max_nodes (up to 2000)"), "{below}");
+        let spent = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_nodes","limit":2000}],
+            "max_nodes": 2000
+        }));
+        assert!(spent.contains("already at its 2000 maximum"), "{spent}");
+        assert!(!spent.contains("Raise max_nodes"), "{spent}");
+
+        let several = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_depth","limit":32},
+                                   {"code":"max_nodes","limit":800},
+                                   {"code":"children_unavailable","node_id":"n4"}],
+            "max_nodes": 800
+        }));
+        assert!(several.contains("does not lift max_depth"), "{several}");
+        assert!(several.contains("stops changing"), "{several}");
+
+        for details in [
+            json!({}),
+            json!({"truncation_reasons": [], "max_nodes": 1000}),
+        ] {
+            let general = truncation_hint(details);
+            assert!(general.starts_with("Observe again"), "{general}");
+            assert!(!general.contains("Raise max_nodes"), "{general}");
+        }
     }
 
     #[test]
