@@ -303,6 +303,11 @@ impl Backend for NativeBackend {
         for key in ["format", "data", "width", "height", "clipped"] {
             answer.insert(key.into(), shot[key].clone());
         }
+        // Where the pixels came from, as the provider checked it; a provider
+        // that says nothing leaves it absent rather than claimed.
+        if let Some(provenance) = shot.get("provenance").filter(|v| v.is_object()) {
+            answer.insert("provenance".into(), provenance.clone());
+        }
         Ok(Value::Object(answer))
     }
     fn offers_global_keys(&self) -> bool {
