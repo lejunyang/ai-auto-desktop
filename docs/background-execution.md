@@ -74,6 +74,28 @@
 - **Windows 文本框**：在光标处插入，发完读回来核对；读不出变化时按错误返回。单个按键只确认送到了，效果要重新观察。
 - **网页确认框**：Windows 上可以在后台接受或关闭；Linux 上关掉它会把焦点还给浏览器，所以拒绝。
 
+## 独立桌面（Windows）
+
+想让 aad 自己开程序、又一个窗口都不想看见时，给它一张单独的桌面：
+
+```powershell
+aad mcp --own-desktop --allow-input --allow-launch charmap.exe
+```
+
+`aad control serve` 也支持。这张桌面不会显示出来，也收不到鼠标键盘：
+
+- 上面只有它自己启动的程序。你桌面上的窗口它看不到，你也看不到它的。
+- 能观察、截图和做上表里的后台动作；要用鼠标键盘的动作照样拒绝。
+- 可以启动程序，也可以打开带窗口的浏览器。平时的后台会话不行，因为新窗口会跑到最前面。
+- 服务结束时，上面的程序跟着结束，没保存的内容会丢。
+- 从那里读不到你的鼠标和最前面的窗口，回执里这几项是 `unknown`。
+
+有两件事它隔不开：
+
+- **剪贴板是共用的。** aad 不会去用，但程序自己可以改它。
+- **只开一份的程序会跑到你面前。** 已经在你桌面上运行的程序，再启动一次往往只是叫醒原来那个，窗口开在你的桌面上。
+  这时回答里是 `window_appeared: false`。新版记事本这类应用商店程序没有试过。
+
 ## 验证
 
 `crates/aad-control/tests/background_e2e.rs` 开一个“人”的窗口不停打字，同时执行每个动作，要求每个按键都到达、
@@ -84,9 +106,10 @@
 | Windows Server 2025 桌面，Chrome | 网页、WinForms、WPF、Chrome 窗口的无障碍接口 |
 | Ubuntu，X11，xfwm4 | 网页、GTK 3、Qt 5 |
 
-另外单独跑过：Windows Server 2022；Linux 的 openbox（不含 GTK）；Windows 11 上一个看不见的独立桌面（没有人打字，只核对动作生效）。
+另外单独跑过：Windows Server 2022；Linux 的 openbox（不含 GTK）；Windows 11 上一个看不见的独立桌面
+（没有人打字，只核对动作生效），那里还试过 VS Code 的切换标签、填写和按钮。
 
-还没有验证：macOS、Wayland、Qt 6、GTK 4、WinUI 和 UWP 程序、真实的 Electron 程序（用 Chrome 代替）、
+还没有验证：macOS、Wayland、Qt 6、GTK 4、WinUI 和 UWP 程序、
 Windows 客户端系统上有人打字的情形，以及离开电脑几分钟以后。
 
 本地运行（会在当前桌面上打字，要用没有人在用的桌面）：

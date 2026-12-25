@@ -306,6 +306,7 @@ aad resume job-1 workflow.yaml --store runs.sqlite3
 aad mcp                  # 只读：能看，不能动
 aad mcp --allow-input    # 由启动它的人授予输入
 aad mcp --allow-input --execution background   # 只许在后台做，不打扰人
+aad mcp --own-desktop --allow-input --allow-launch charmap.exe   # Windows：在看不见的独立桌面上开程序、操作
 ```
 
 在 stdio 上说 JSON-RPC 2.0，protocolVersion `2024-11-05`。工具分两类：

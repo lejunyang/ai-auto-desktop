@@ -17,7 +17,8 @@
 > **进展（2026-12-26）**：先落地了不依赖独立桌面的一层，即在用户自己的桌面上只放行验证过不打扰人的动作，
 > 见 [后台执行](../background-execution.md)。W-1 的地基也有了结果：在 `CreateDesktop` 建的桌面上（Windows 11），
 > 树枚举、Invoke、Toggle、SetValue、Scroll、列表选择对 WinForms、WPF 和 Edge 都生效，界面效果逐条核对过；
-> W-2 只确认了 Edge 在那里能打开、能操作，**没有测截图**。`aad` 还不能自己建桌面并把程序开在里面。
+> W-2 也成立：Edge 和字符映射表在那里能打开、能操作，按窗口截图内容完整。`aad mcp` 和 `aad control serve`
+> 的 `--own-desktop` 就是按这个做的；长时间空闲、锁屏后和应用商店程序没有测过。
 > §1.3 否决的“PostMessage 通用后备”仍然不做：窗口消息只用于 Win32 和 WinForms 自带的文本框、列表，发完读回核对。
 
 ## 0. 一句话结论
