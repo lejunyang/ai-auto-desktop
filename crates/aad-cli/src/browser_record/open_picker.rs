@@ -220,6 +220,7 @@ fn run(args: &PageArgs, selection: Selection<'_>) -> Outcome {
             allow_input: args.allow_input,
             upload_roots: roots,
             browser_access: BrowserAccess::new(&args.page_dirs, &[]).map_err(refused)?,
+            execution: crate::execution::floor(None),
             ..Policy::default()
         },
         Some(args.cdp_port),

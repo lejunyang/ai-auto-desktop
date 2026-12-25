@@ -15,6 +15,7 @@ mod browser_script;
 mod cdp_watch;
 mod control;
 mod desk;
+mod execution;
 mod recipe;
 mod run_recovery;
 mod run_review;
@@ -92,8 +93,7 @@ enum Command {
     /// repository root. Set `AAD_LINUX_CAPTURE_HELPER` to use a trusted helper path.
     Capture(desk::CaptureArgs),
     /// Find one element and act on it, in one step.
-    #[command(subcommand)]
-    Do(desk::DoCommand),
+    Do(desk::DoArgs),
     /// Check whether this machine can support desktop automation.
     Probe,
     /// List saved workflows, or show what one of them does.
@@ -393,6 +393,11 @@ struct RunArgs {
     /// Grant a permission declared by the workflow/provider.
     #[arg(long = "permission")]
     permissions: Vec<String>,
+    /// background: fail a step that would take the pointer, the keyboard focus,
+    /// the front window or the clipboard from the person at this computer.
+    /// Scripts and plugins you allow are not covered.
+    #[arg(long, value_name = "foreground|background")]
+    execution: Option<aad_control::background::Execution>,
 }
 
 fn main() -> ExitCode {
@@ -423,6 +428,10 @@ fn main() -> ExitCode {
         };
     }
     let mut cli = Cli::parse();
+    if let Err(message) = execution::environment() {
+        eprintln!("aad: {message}");
+        return ExitCode::from(EXIT_USAGE);
+    }
     // SAFETY: startup is single threaded, before service or browser workers.
     if let Some(url) = cli.request_gate_url.take() {
         unsafe { std::env::set_var("AAD_REQUEST_GATE_URL", url) }
@@ -540,7 +549,7 @@ fn dispatch(command: &Command) -> (Value, u8) {
         Command::Overview(args) => desk::overview(args),
         Command::Snapshot(args) => desk::snapshot(args),
         Command::Find(args) => desk::find(args),
-        Command::Do(command) => desk::act(command),
+        Command::Do(args) => desk::act(args),
         Command::Capture(args) => desk::capture(args),
         Command::Assist(args) => match assist::run(args) {
             Ok(value) => (value, EXIT_OK),
@@ -1606,6 +1615,7 @@ fn run_workflow(args: &RunArgs) -> (Value, u8) {
             allow_input,
             upload_roots: args.upload_dirs.clone(),
             save_roots: args.save_dirs.clone(),
+            execution: execution::floor(args.execution),
             ..Default::default()
         },
         browser_port,
@@ -1806,7 +1816,7 @@ fn durable_options(
         if let Ok(provider) = aad_linux::atspi::native_provider() {
             providers.insert(aad_control::native::workflow_provider(
                 std::sync::Arc::new(provider),
-                None,
+                execution::floor(None),
             ));
         }
     }
@@ -1815,14 +1825,14 @@ fn durable_options(
         if let Ok(provider) = aad_macos::ax::native_provider() {
             providers.insert(aad_control::native::workflow_provider(
                 std::sync::Arc::new(provider),
-                None,
+                execution::floor(None),
             ));
         }
     }
     if let Ok(driver) = native_driver() {
         providers.insert(aad_control::native::workflow_provider(
             std::sync::Arc::new(driver),
-            None,
+            execution::floor(None),
         ));
     }
     let mode = match execution.durable_actions {
@@ -2206,6 +2216,7 @@ mod tests {
         assert_eq!(from_validate["error"]["code"], "CLI.NOT_A_WORKFLOW");
 
         let (from_explain, _) = super::run_workflow(&RunArgs {
+            execution: None,
             recovery: Default::default(),
             file: path.clone(),
             inputs: None,
@@ -2563,6 +2574,7 @@ mod tests {
         );
 
         let (payload, code) = dispatch(&Command::Run(RunArgs {
+            execution: None,
             recovery: Default::default(),
             file: path.clone(),
             inputs: None,
@@ -2595,6 +2607,7 @@ mod tests {
         );
 
         let (payload, code) = dispatch(&Command::Run(RunArgs {
+            execution: None,
             recovery: Default::default(),
             file: path.clone(),
             inputs: Some(r#"{"who":"agent"}"#.to_string()),
@@ -2626,6 +2639,7 @@ mod tests {
 
         for bad in ["not json", "[1,2,3]"] {
             let (payload, code) = dispatch(&Command::Run(RunArgs {
+                execution: None,
                 recovery: Default::default(),
                 file: path.clone(),
                 inputs: Some(bad.to_string()),
@@ -2657,6 +2671,7 @@ mod tests {
         let _ = std::fs::remove_file(&journal);
 
         let (_, code) = dispatch(&Command::Run(RunArgs {
+            execution: None,
             recovery: Default::default(),
             file: path.clone(),
             inputs: None,
@@ -2693,6 +2708,7 @@ mod tests {
         );
 
         let (payload, code) = dispatch(&Command::Run(RunArgs {
+            execution: None,
             recovery: Default::default(),
             file: path.clone(),
             inputs: None,

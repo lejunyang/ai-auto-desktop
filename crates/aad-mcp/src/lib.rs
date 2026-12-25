@@ -938,6 +938,28 @@ mod tests {
     }
 
     #[test]
+    fn a_background_server_opens_no_window_in_front_of_the_person() {
+        let server = Server::local(aad_control::Session::new(
+            Vec::new(),
+            aad_control::Policy {
+                allow_input: true,
+                execution: Some(aad_control::background::Execution::Background),
+                ..Default::default()
+            },
+        ));
+        let answer = server
+            .handle(&request(
+                "tools/call",
+                json!({"name": "browser_open", "arguments": {"browser": "chrome"}}),
+            ))
+            .unwrap();
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(answer["result"]["isError"], true, "{text}");
+        assert!(text.contains("CONTROL.BACKGROUND_UNAVAILABLE"), "{text}");
+        assert!(text.contains("headless: true"), "{text}");
+    }
+
+    #[test]
     fn restricted_grants_hide_the_local_workflow_tools() {
         // A workflow finds its own windows by name, so a provider or resource
         // grant could not be enforced on it.

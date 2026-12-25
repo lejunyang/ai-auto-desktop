@@ -653,6 +653,16 @@ cancellation of all in-flight work.",
                 "timeout_ms".into(),
                 json!({"type":"integer","minimum":1,"maximum":30000,"default":10000}),
             );
+            if TAKES_EXECUTION.contains(&name) {
+                properties.insert(
+                    "execution".into(),
+                    json!({"enum":["foreground","background"],"description":"background: the \
+person at this computer keeps working in another window. What would take the pointer, the \
+keyboard focus, the front window or the clipboard from them is refused before anything is \
+sent, naming the actions that do work. Use it whenever they did not ask to watch; without \
+it an action may take over their screen."}),
+                );
+            }
             Tool {
                 name,
                 description,
@@ -662,6 +672,9 @@ cancellation of all in-flight work.",
         })
         .collect()
 }
+
+/// The tools whose actions can keep out of the person's way.
+const TAKES_EXECUTION: [&str; 2] = ["control_act", "control_collect_table"];
 
 /// The protocol method a session tool calls, or `None` for other tools.
 pub fn method(name: &str) -> Option<&str> {
@@ -700,6 +713,13 @@ pub fn prepare(name: &str, arguments: &Value, endpoint: &dyn Endpoint) -> Result
     }
     if let Some(timeout) = args.remove("timeout_ms") {
         request.timeout_ms = timeout.as_u64().ok_or("timeout_ms must be an integer")?;
+    }
+    if TAKES_EXECUTION.contains(&name) {
+        request.execution = args
+            .remove("execution")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| "execution must be foreground or background")?;
     }
     let method = method(name).ok_or("unknown control tool")?;
     if method == "cancel" {
@@ -873,6 +893,21 @@ being looked at. Observe again; control_wait keeps polling through this by itsel
             "Keyboard focus is not (or no longer) on the observed element, so further keys \
 would land elsewhere; details.typed says how many characters were sent. Observe again, \
 check the field's value, and continue with fill or type_text on the field's new target."
+        }
+        aad_control::background::UNAVAILABLE => match details["background_actions"].as_array() {
+            Some(actions) if !actions.is_empty() => {
+                "Nothing was sent. details.background_actions lists what this element takes \
+without disturbing the person: use one of those. If none does what is needed, ask the person \
+before acting in the foreground."
+            }
+            _ => {
+                "Nothing was sent. Look for another way to the same result, such as a different \
+element or the page in the browser. Otherwise ask the person before acting in the foreground."
+            }
+        },
+        aad_control::background::INTERRUPTED => {
+            "The action was carried out, then its window came to the front of the person's. Do \
+not repeat it: observe again, and tell the person what happened."
         }
         "CONTROL.OPTION_NOT_FOUND" => {
             "No option has that label or value. The observation lists the labels in the node's `options`."
@@ -1205,6 +1240,33 @@ mod tests {
             raw.operation,
             Operation::Observe { view, .. } if view.mode == aad_control::ViewMode::Nodes
         ));
+    }
+
+    #[test]
+    fn an_action_can_be_asked_to_stay_in_the_background() {
+        use aad_control::background::{Execution, INTERRUPTED, UNAVAILABLE};
+        let session = aad_control::Session::new(Vec::new(), Default::default());
+        let act = |execution: Value| {
+            let target = json!({"session_id": "s", "resource_id": "r", "observation_id": "o",
+                                "node_id": "n"});
+            let mut arguments = json!({"target": target, "action": {"type": "invoke"}});
+            if !execution.is_null() {
+                arguments["execution"] = execution;
+            }
+            prepare("control_act", &arguments, &session).map(|request| request.execution)
+        };
+        assert_eq!(act(json!("background")), Ok(Some(Execution::Background)));
+        assert_eq!(act(Value::Null), Ok(None));
+        // Not quietly run in front of the person.
+        assert!(act(json!("backgroud")).is_err());
+        let offers = |name| !tool(name).schema["properties"]["execution"].is_null();
+        assert!(offers("control_act") && offers("control_collect_table"));
+        assert!(!offers("control_observe"));
+        let some = json!({"background_actions": ["invoke"]});
+        assert_ne!(hint(UNAVAILABLE, &some), hint(UNAVAILABLE, &Value::Null));
+        assert!(hint(INTERRUPTED, &Value::Null)
+            .unwrap()
+            .contains("not repeat"));
     }
 
     #[test]

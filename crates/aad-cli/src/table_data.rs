@@ -432,6 +432,7 @@ pub fn collect(args: &CollectArgs) -> Result<Value> {
         vec![std::sync::Arc::new(BrowserBackend::new(args.browser_port))],
         Policy {
             allow_input: true,
+            execution: crate::execution::floor(None),
             ..Default::default()
         },
     );
