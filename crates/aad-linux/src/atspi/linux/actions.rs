@@ -1,6 +1,7 @@
 //! AT-SPI localized action labels are for display. Only GetName is the
 //! machine-readable action identifier; an empty translation is not an index.
 //! Labels are read per index: WebKitGTK never answers the bulk GetActions.
+//! Qt 5 has only the bulk call, and refuses the other at once.
 use super::*;
 
 const MAX_ACTIONS: usize = 64;
@@ -197,8 +198,26 @@ impl ActionSource for DbusActions<'_> {
     fn label(&self, index: i32) -> Result<atspi::Action, AutomationError> {
         self.check(false)?;
         let proxy = self.backend.action_proxy(self.target)?;
-        let name = zbus::block_on(proxy.get_localized_name(index))
-            .map_err(|error| native_failure("Action.GetLocalizedName", self.target, error))?;
+        let name = match zbus::block_on(proxy.get_localized_name(index)) {
+            Ok(name) => name,
+            Err(zbus::Error::MethodError(..)) => {
+                self.check(false)?;
+                let actions = zbus::block_on(proxy.get_actions())
+                    .map_err(|error| native_failure("Action.GetActions", self.target, error))?;
+                self.check(false)?;
+                return actions
+                    .into_iter()
+                    .nth(index as usize)
+                    .ok_or_else(unsupported);
+            }
+            Err(error) => {
+                return Err(native_failure(
+                    "Action.GetLocalizedName",
+                    self.target,
+                    error,
+                ))
+            }
+        };
         self.check(false)?;
         let description = zbus::block_on(proxy.get_description(index))
             .map_err(|error| native_failure("Action.GetDescription", self.target, error))?;
