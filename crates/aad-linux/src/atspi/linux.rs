@@ -3392,7 +3392,8 @@ fn parse_input_helper(
         Some(69) => ("DRIVER.UNAVAILABLE", "X11/XTest is unavailable", false),
         Some(74) => (
             "DRIVER.ACTION_UNSUPPORTED",
-            "current X11 keymap cannot represent the text",
+            "the current X11 keyboard group and lock state cannot produce the requested \
+             text or keys; nothing was sent and the layout was left unchanged",
             false,
         ),
         Some(75) => (

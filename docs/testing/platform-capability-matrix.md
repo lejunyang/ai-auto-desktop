@@ -107,6 +107,12 @@ pwsh -File tests/linux/verify-canonical-invoke.ps1 `
 # 显式 keys 模式只使用现有 XKB 键位，helper 声明 type-text-keys。
 # 此例对应本机已配置的 Fcitx5 微软双拼；测试不改输入法列表，并恢复原方法。
 pwsh -File tests/linux/verify-x11-physical-keys.ps1
+# 组合键按当前 XKB 组和锁定修饰选主键：us/de/ru × Caps/Num，中途变组、锁定、键表（含只改 Shift 层）时停止并只释放自身按键。
+pwsh -File tests/linux/verify-x11-key-chord-layout.ps1
+# 真实入口：Chromium textarea 上 CLI 与 control 的撤销/重做/全选，us/de/ru × Caps/Num；持 /tmp/aad-study-gui.lock 串行。
+# 另用 helper 包装在 CLI 观察握手期间、control 持键期间只改 de Z 键的 Shift 层，核拒绝/停止与 input_progress。
+dbus-run-session -- python3 tests/linux/verify_x11_key_chord_layout.py `
+  --aad target/debug/aad --helper /absolute/path/to/x11_xtest_helper --out /tmp/aad-key-chord-layout
 pwsh -File tests/linux/verify-fcitx-physical-keys.ps1 `
   -Aad target/debug/aad `
   -InputHelper /absolute/path/to/x11_xtest_helper `

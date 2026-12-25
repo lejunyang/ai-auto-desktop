@@ -97,6 +97,18 @@ Unicode 和 keys 模式按字符抓取 X 服务器，在同一段内复核焦点
 组合键及指针修饰键每次按下都在抓取内复核和提交。Ctrl+V 在同一段内提交，剪贴板服务在段外进行。
 持键等待、字符间隔和临时键表恢复都在抓取外。失焦时停在下一次按下前，仍会释放本动作已按下的键。
 
+`key_chord` 按当前 XKB 组和锁定修饰选键，不按 US 键位。修饰键要求键表中对应的真实修饰位
+（Ctrl 为 Control、Shift 为 Shift，Alt/Super 为 Mod1–Mod5 之一）。主键按“当前组 + 锁定修饰 +
+组合中除 Shift 外的修饰”翻译出的符号匹配，字母不分大小写；Shift 只选同一键的大小写或层级。
+同时记下该键在完整状态（含 Shift）下产生的符号，即应用实际读到的符号；字母在完整状态下也必须仍是
+所请求的字母（大小写皆可），否则拒绝。`shift,1`、`shift,tab` 仍指打出 1、Tab 的那个键。
+例如 us,de 停在 de 组时 `ctrl,z` 按 de 的 Z 键，应用收到 Ctrl+Z 而非 Ctrl+Y。
+当前状态产生不了的键（如 us,ru 停在 ru 组时的 `ctrl,a`）在首次按下前拒绝：
+`unsupported_keyboard_mapping`（`DRIVER.ACTION_UNSUPPORTED`），helper 不切组、不改锁定、不改键表。
+动作前已有外部按住或锁存的修饰键时以 `input_already_held` 拒绝，原持键保留。每次按下和持键期间
+复核组、锁定、键表（主键两种状态下的符号都要不变，只改 Shift 层也算变化）以及“当前按住的修饰位只来自本动作已按下的键”。任一变化即停止后续按下，
+只释放本动作按下的键，回执 `effect=unknown`。
+
 XTest 回执的 `input_progress` 包含 `unit`、`delivered`、`total`、`proven_window` 和 `released`。
 单位为字符、物理键、组合键、粘贴快捷键或按钮按下。`delivered` 记录已确认提交的笔数，控件实际内容仍以 fresh snapshot 为准。
 `proven_window` 是派发时已复核的 X11 窗口 ID，无窗口证明时为 `0`。`released` 由 X11 回读，表示本动作按下的键钮已松开。

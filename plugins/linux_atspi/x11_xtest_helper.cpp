@@ -727,20 +727,35 @@ struct PhysicalMap {
     PhysicalMap &operator=(const PhysicalMap &) = delete;
 };
 
-bool PhysicalSymbol(XkbDescPtr map, KeyCode code, unsigned group, unsigned modifiers,
-                    KeySym expected) {
+bool PhysicalKeyInMap(XkbDescPtr map, KeyCode code) {
+    return map && map->map && map->map->modmap &&
+           code >= map->min_key_code && code <= map->max_key_code;
+}
+
+// Real modifiers a key sets when down; 0 for ordinary keys and invalid codes.
+unsigned ModifierBits(XkbDescPtr map, KeyCode code) {
+    return PhysicalKeyInMap(map, code) ? map->map->modmap[code] : 0;
+}
+
+// The symbol a key produces in this group and modifier state, or NoSymbol.
+KeySym TranslatedSymbol(XkbDescPtr map, KeyCode code, unsigned group, unsigned modifiers) {
     unsigned consumed = 0;
     KeySym actual = NoSymbol;
-    return map && map->map && map->map->modmap && code >= map->min_key_code && code <= map->max_key_code &&
-           map->map->modmap[code] == 0 &&
-           XkbTranslateKeyCode(map, code, XkbBuildCoreState(modifiers, group),
-                               &consumed, &actual) && actual == expected;
+    if (!PhysicalKeyInMap(map, code) ||
+        !XkbTranslateKeyCode(map, code, XkbBuildCoreState(modifiers, group), &consumed, &actual)) {
+        return NoSymbol;
+    }
+    return actual;
+}
+
+bool PhysicalSymbol(XkbDescPtr map, KeyCode code, unsigned group, unsigned modifiers,
+                    KeySym expected) {
+    return PhysicalKeyInMap(map, code) && map->map->modmap[code] == 0 &&
+           TranslatedSymbol(map, code, group, modifiers) == expected;
 }
 
 bool PhysicalShift(XkbDescPtr map, KeyCode code) {
-    return map && map->map && map->map->modmap &&
-           code >= map->min_key_code && code <= map->max_key_code &&
-           map->map->modmap[code] == ShiftMask;
+    return ModifierBits(map, code) == ShiftMask;
 }
 
 // Private, single-request protocol. AX work happens in Rust; this process
@@ -1033,6 +1048,84 @@ bool IsModifier(KeySym symbol) {
            symbol == XK_Super_L;
 }
 
+// One key of a chord as resolved against the keyboard state at preflight.
+// A modifier is proven by the real modifier its key sets in the modifier map;
+// the main key twice. Its name picks the key by the symbol it produces with
+// the lock state and the chord's modifiers other than Shift, since Shift
+// selects the level of the named key ("shift,1" is the key that types "1",
+// "shift,tab" the Tab key). The symbol it produces with the full state, Shift
+// included, is what the application reads; it is recorded and must still be
+// produced at every press and through a hold. A letter must produce that
+// letter in either case in both states: Caps Lock or Shift may raise it, but
+// a level holding another symbol would turn the chord into another shortcut.
+struct ChordKey {
+    KeyCode code = 0;
+    KeySym symbol = NoSymbol;
+    unsigned mask = 0;          // real modifier set by a modifier key; 0 for the main key
+    KeySym produced = NoSymbol; // main key: symbol with the full chord state
+};
+
+bool ChordModifierBit(KeySym symbol, unsigned bits) {
+    if (symbol == XK_Control_L) return bits == ControlMask;
+    if (symbol == XK_Shift_L) return bits == ShiftMask;
+    // Alt and Super sit on whichever Mod1..Mod5 the keymap gives them.
+    return bits >= Mod1Mask && bits <= Mod5Mask && (bits & (bits - 1)) == 0;
+}
+
+bool ChordLetter(KeySym symbol) {
+    KeySym lower = NoSymbol, upper = NoSymbol;
+    XConvertCase(symbol, &lower, &upper);
+    return lower != upper;
+}
+
+bool ChordMainSymbol(KeySym actual, KeySym wanted) {
+    if (actual == NoSymbol) return false;
+    if (actual == wanted) return true;
+    KeySym actual_lower = NoSymbol, actual_upper = NoSymbol;
+    KeySym wanted_lower = NoSymbol, wanted_upper = NoSymbol;
+    XConvertCase(actual, &actual_lower, &actual_upper);
+    XConvertCase(wanted, &wanted_lower, &wanted_upper);
+    return wanted_lower != wanted_upper && actual_lower == wanted_lower;
+}
+
+// `locks` is the locked modifier state; `chord` the real modifiers set by the
+// chord's modifier keys. One check for preflight, every press and the hold.
+bool ChordKeyHolds(XkbDescPtr map, const ChordKey &key, unsigned group, unsigned locks, unsigned chord) {
+    if (key.mask != 0) {
+        return ModifierBits(map, key.code) == key.mask &&
+               TranslatedSymbol(map, key.code, group, locks) == key.symbol;
+    }
+    return PhysicalKeyInMap(map, key.code) && ModifierBits(map, key.code) == 0 &&
+           ChordMainSymbol(TranslatedSymbol(map, key.code, group, locks | (chord & ~ShiftMask)), key.symbol) &&
+           key.produced != NoSymbol &&
+           TranslatedSymbol(map, key.code, group, locks | chord) == key.produced;
+}
+
+// The key producing `symbol` now. The core mapping's choice is tried first so
+// the usual key is kept where it is right; a scan covers keys that only carry
+// the symbol in another group or column.
+std::optional<ChordKey> ResolveChordKey(Display *display, XkbDescPtr map, KeySym symbol,
+                                        bool modifier, unsigned group, unsigned locks, unsigned chord) {
+    auto proven = [&](KeyCode code) -> std::optional<ChordKey> {
+        ChordKey key{code, symbol, modifier ? ModifierBits(map, code) : 0, NoSymbol};
+        if (modifier && !ChordModifierBit(symbol, key.mask)) return std::nullopt;
+        if (!modifier) {
+            key.produced = TranslatedSymbol(map, code, group, locks | chord);
+            if (ChordLetter(symbol) && !ChordMainSymbol(key.produced, symbol)) return std::nullopt;
+        }
+        if (!ChordKeyHolds(map, key, group, locks, chord)) return std::nullopt;
+        return key;
+    };
+    if (const KeyCode core = XKeysymToKeycode(display, symbol); core != 0) {
+        if (auto key = proven(core)) return key;
+    }
+    if (!map) return std::nullopt;
+    for (int code = map->min_key_code; code <= map->max_key_code; ++code) {
+        if (auto key = proven(static_cast<KeyCode>(code))) return key;
+    }
+    return std::nullopt;
+}
+
 void SleepUntilOrDeadline(unsigned milliseconds, std::uint64_t deadline_ns) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
     while (std::chrono::steady_clock::now() < until && !DeadlineExpired(deadline_ns)) {
@@ -1094,22 +1187,46 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
         }
         modifiers.push_back(code);
     }
+    std::vector<ChordKey> chord_plan;
+    XkbStateRec chord_state{};
+    unsigned chord_modifiers = 0;  // real modifiers the chord's modifier keys set
     if (command == "key-chord") {
         // Modifiers first, then exactly one main key, as the protocol requires.
-        bool seen_main = false;
+        std::vector<KeySym> symbols;
         for (std::size_t index = 0; index < request.keys.size(); ++index) {
             const KeySym symbol = KeyNamed(request.keys[index]);
-            const KeyCode code = symbol == NoSymbol ? 0 : XKeysymToKeycode(display, symbol);
             const bool last = index + 1 == request.keys.size();
-            if (code == 0 || IsModifier(symbol) == last || seen_main ||
-                std::find(chord.begin(), chord.end(), code) != chord.end()) {
+            if (symbol == NoSymbol || IsModifier(symbol) == last ||
+                std::find(symbols.begin(), symbols.end(), symbol) != symbols.end()) {
                 return refuse("unsupported_key", "key_preflight", kExitInvalid);
             }
-            if ((held_keys[code / 8] & (1 << (code % 8))) != 0) {
+            symbols.push_back(symbol);
+        }
+        PhysicalMap map(display);
+        if (!map.value || !map.value->map || !map.value->map->modmap ||
+            XkbGetState(display, XkbUseCoreKbd, &chord_state) != Success) {
+            return refuse("keyboard_map_unavailable", "key_preflight", kExitUnavailable);
+        }
+        // A modifier held or latched outside this action would change the chord.
+        if (chord_state.base_mods != 0 || chord_state.latched_mods != 0) {
+            return refuse("input_already_held", "key_preflight", kExitTargetMismatch);
+        }
+        // Never switch the group, clear a lock or remap a key to fit the chord:
+        // a key the current state cannot produce is refused before any input.
+        for (std::size_t index = 0; index < symbols.size(); ++index) {
+            const bool modifier = index + 1 < symbols.size();
+            const auto key = ResolveChordKey(display, map.value, symbols[index], modifier, chord_state.group,
+                                             chord_state.locked_mods, chord_modifiers);
+            if (!key) return refuse("unsupported_keyboard_mapping", "key_preflight", kExitUnsupportedText);
+            if (std::find(chord.begin(), chord.end(), key->code) != chord.end()) {
+                return refuse("unsupported_key", "key_preflight", kExitInvalid);
+            }
+            if ((held_keys[key->code / 8] & (1 << (key->code % 8))) != 0) {
                 return refuse("input_already_held", "key_preflight", kExitTargetMismatch);
             }
-            seen_main = last;
-            chord.push_back(code);
+            chord_modifiers |= key->mask;
+            chord_plan.push_back(*key);
+            chord.push_back(key->code);
         }
     }
     if (request.hold_ms != 0 || !request.path.empty() || destination_binding) {
@@ -1206,13 +1323,35 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
         XSync(display, False);
         if (submitted && !g_x_error) ++progress.delivered;
     };
+    // The group, locks, keymap and the chord's own held modifiers must still be
+    // what preflight proved; any change could turn the chord into another
+    // shortcut. Only keys this chord pressed may be down as modifiers.
+    auto chord_problem = [&]() -> std::string_view {
+        XkbStateRec state{};
+        if (XkbGetState(display, XkbUseCoreKbd, &state) != Success) return "keyboard_map_unavailable";
+        unsigned held = 0;
+        for (std::size_t index = 0; index < pressed_chord.size(); ++index) held |= chord_plan[index].mask;
+        if (state.group != chord_state.group || state.locked_mods != chord_state.locked_mods ||
+            state.latched_mods != 0 || state.base_mods != held) {
+            return "keyboard_state_changed";
+        }
+        PhysicalMap current(display);
+        for (const auto &key : chord_plan) {
+            if (!ChordKeyHolds(current.value, key, state.group, state.locked_mods, chord_modifiers)) {
+                return "keyboard_mapping_changed";
+            }
+        }
+        return {};
+    };
     // A hold is one bounded transaction. Recheck live ownership while down;
     // cleanup releases only inputs this transaction pressed, even after loss.
     auto hold_problem = [&]() -> std::string_view {
         if (DeadlineExpired(deadline_ns)) return "deadline_exceeded";
         if (!submitted || g_x_error) return "x11_error";
         if (!PidBelongsToCurrentUser(static_cast<unsigned long>(expected_pid))) return "untrusted_process";
-        if (command != "key-chord") {
+        if (command == "key-chord") {
+            if (const auto problem = chord_problem(); !problem.empty()) return problem;
+        } else {
             if (destination_binding) {
                 const auto problem = straight_drag_problem(request.x, request.y, DragPhase::Source);
                 if (!problem.empty()) return problem;
@@ -1253,6 +1392,11 @@ int RunGesture(Display *display, std::string_view command, const GestureRequest 
             if (const auto focus = KeyboardFocusProblem(display, expected_pid, pid_atom, binding, deadline_ns);
                 !focus.empty()) return focus;
             if (command != "key-chord" && !endpoints_match()) return "target_point_mismatch";
+            if (command == "key-chord") {
+                if (const auto chord_state_problem = chord_problem(); !chord_state_problem.empty()) {
+                    return chord_state_problem;
+                }
+            }
             if (const auto keys = VerifyStrokeKeys(display, code); !keys.empty()) return keys;
             return DeadlineExpired(deadline_ns) ? "deadline_exceeded" : "";
         }, [&] {

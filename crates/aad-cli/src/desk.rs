@@ -525,6 +525,12 @@ each command takes a new observation."
             "Nothing matched. `aad describe` shows what is there; `aad find --optional` asks \
 whether something is gone."
         }
+        // The element offers the action; the X11 keyboard state cannot express it.
+        "DRIVER.ACTION_UNSUPPORTED" if details["helper_code"] == "unsupported_keyboard_mapping" => {
+            "The current keyboard layout group and lock state cannot produce this key or text, \
+so nothing was sent. aad never switches the layout or Caps Lock itself: switch to a layout \
+that has the key, or type text with the default unicode mode."
+        }
         "CONTROL.ACTION_UNSUPPORTED" | "DRIVER.ACTION_UNSUPPORTED" => {
             "The element does not offer that action; `aad find` lists its capabilities."
         }
@@ -1560,6 +1566,18 @@ mod tests {
         let recovery = hint("DRIVER.AMBIGUOUS", &Value::Null).unwrap();
         assert!(recovery.contains("Do not reuse node_id across CLI commands"));
         assert!(!recovery.contains("--in '<ancestor.name>'"));
+    }
+
+    #[test]
+    fn keyboard_mapping_refusal_does_not_blame_the_element() {
+        let mapping =
+            json!({"helper_code": "unsupported_keyboard_mapping", "helper_exit_code": 74});
+        let recovery = hint("DRIVER.ACTION_UNSUPPORTED", &mapping).unwrap();
+        assert!(recovery.contains("keyboard layout"), "{recovery}");
+        assert!(!recovery.contains("does not offer"), "{recovery}");
+        assert!(hint("DRIVER.ACTION_UNSUPPORTED", &Value::Null)
+            .unwrap()
+            .contains("does not offer that action"));
     }
 
     #[test]
