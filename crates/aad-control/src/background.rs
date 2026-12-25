@@ -158,6 +158,15 @@ pub fn alternatives(offered: impl Fn(&Action) -> bool) -> Vec<&'static str> {
     .collect()
 }
 
+/// Whether this program has a desktop to itself, which nobody looks at. Only
+/// Windows gives it one, see `aad_windows::own_desktop`.
+pub fn on_own_desktop() -> bool {
+    #[cfg(windows)]
+    return aad_windows::own_desktop::here();
+    #[cfg(not(windows))]
+    false
+}
+
 /// Where the person's pointer, focus and clipboard are, as this system tells.
 pub fn sample() -> Sample {
     #[cfg(windows)]

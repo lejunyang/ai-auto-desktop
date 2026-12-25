@@ -623,7 +623,10 @@ impl Browsers {
             }
         }
         let headless = arguments["headless"].as_bool().unwrap_or(false);
-        if session.policy().execution == Some(Execution::Background) && !headless {
+        if session.policy().execution == Some(Execution::Background)
+            && !headless
+            && !background::on_own_desktop()
+        {
             let mut error = background::unavailable(Reason::RequiresForeground).to_json();
             error["hint"] = json!("Pass headless: true, or ask the person to open the browser.");
             return Err(error);

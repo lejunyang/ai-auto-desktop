@@ -14,6 +14,7 @@ pub mod excel;
 pub mod input;
 pub mod interference;
 pub mod ocr;
+pub mod own_desktop;
 pub mod probe;
 pub mod process;
 mod screen;

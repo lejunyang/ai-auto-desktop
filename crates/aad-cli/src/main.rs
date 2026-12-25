@@ -400,6 +400,23 @@ struct RunArgs {
     execution: Option<aad_control::background::Execution>,
 }
 
+/// Run this command again where nobody sees it.
+fn own_desktop_exit() -> ExitCode {
+    #[cfg(windows)]
+    let done = aad_windows::own_desktop::run_again();
+    #[cfg(not(windows))]
+    let done: std::io::Result<u32> = Err(std::io::Error::other(
+        "only Windows has desktops to work on unseen; use --execution background",
+    ));
+    match done {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED)),
+        Err(error) => {
+            eprintln!("aad: --own-desktop: {error}");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)
@@ -442,6 +459,14 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         };
         unsafe { std::env::set_var("AAD_REQUEST_GATE_TOKEN", token) }
+    }
+    let own_desktop = match &cli.command {
+        Command::Mcp(args) => args.own_desktop(),
+        Command::Control(command) => command.own_desktop(),
+        _ => false,
+    };
+    if own_desktop && !aad_control::background::on_own_desktop() {
+        return own_desktop_exit();
     }
     let secret_variables = match &mut cli.command {
         Command::Mcp(args) => args.prepare_secrets(),

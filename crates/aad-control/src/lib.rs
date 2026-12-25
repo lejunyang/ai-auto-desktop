@@ -1221,7 +1221,13 @@ impl Session {
             if let Some(lease) = leases.get(key) {
                 result.push(lease.clone());
             } else {
-                let lease = Arc::new(lease::InputLease::acquire_for(key, &self.id)?);
+                // Nobody else sends input to a desktop of our own. A browser
+                // on it can still be reached from elsewhere.
+                let whose = match key == "desktop-input" && background::on_own_desktop() {
+                    true => format!("{key}@{}", std::process::id()),
+                    false => key.to_string(),
+                };
+                let lease = Arc::new(lease::InputLease::acquire_for(&whose, &self.id)?);
                 acquired.push((key.to_string(), lease.clone()));
                 result.push(lease);
             }
@@ -2115,6 +2121,9 @@ impl Session {
         if let Some(execution) = self.policy.execution {
             answer["execution"] = json!(execution);
         }
+        if background::on_own_desktop() {
+            answer["own_desktop"] = json!(true);
+        }
         answer
     }
 
@@ -2165,7 +2174,7 @@ impl Session {
             )
             .with_detail("allowlist", json!(self.policy.launch)));
         }
-        if context.in_background() {
+        if context.in_background() && !background::on_own_desktop() {
             // A program puts its first window in front by itself.
             return Err(background::unavailable(
                 background::Reason::RequiresForeground,

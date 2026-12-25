@@ -19,7 +19,11 @@ pub fn environment() -> Result<Option<Execution>, String> {
     }
 }
 
-/// The least a session of this process has to keep to.
+/// The least a session of this process has to keep to. On a desktop of its own
+/// there is no pointer or keyboard to use.
 pub fn floor(option: Option<Execution>) -> Option<Execution> {
+    if aad_control::background::on_own_desktop() {
+        return Some(Execution::Background);
+    }
     Execution::stricter(option, environment().unwrap_or(Some(Execution::Background)))
 }
