@@ -55,6 +55,9 @@ jobs:
         run: |
           plugins/linux_atspi/build_x11_xtest_helper.sh
           plugins/linux_atspi/build_x11_capture_helper.sh
+      - name: Type across keyboard layouts and lock states on X11
+        if: runner.os == 'Linux'
+        run: python3 tests/linux/verify_x11_type_layout.py
       - name: Build production macOS AX helper
         if: runner.os == 'macOS'
         run: plugins/macos_ax/build.sh
@@ -85,6 +88,9 @@ jobs:
       # here rather than in the middle of a release.
       - name: Build and test the workspace
         run: cargo test --workspace --exclude aad-gui --locked
+      - name: List applications while one of them does not answer AT-SPI
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- cargo test --locked -p aad-linux --test embedded_children_bus -- --ignored
       - name: Test the Rust subprocess plugin fixture
         run: cargo test --locked -p aad-plugin --features test-fixture --test process_plugin
 
