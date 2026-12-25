@@ -12,6 +12,7 @@ pub mod com;
 mod desktop;
 pub mod excel;
 pub mod input;
+pub mod interference;
 pub mod ocr;
 pub mod probe;
 pub mod process;
