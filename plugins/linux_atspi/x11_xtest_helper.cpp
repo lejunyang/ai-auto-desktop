@@ -35,6 +35,7 @@
 #include <string_view>
 #include <unordered_set>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -621,19 +622,9 @@ bool WindowAtPointBelongsToPid(Display *display, int x, int y, unsigned long exp
     return owner.has_value() && owner.value() == expected_pid;
 }
 
-struct KeyStroke {
-    KeyCode keycode = 0;
-    bool shift = false;
-};
-
 struct DynamicMapping {
     KeyCode keycode = 0;
     KeySym keysym = NoSymbol;
-};
-
-struct KeyPlan {
-    std::vector<KeyStroke> strokes;
-    std::vector<DynamicMapping> dynamic_mappings;
 };
 
 std::vector<KeyCode> FindUnusedKeycodes(Display *display, int minimum, int maximum,
@@ -668,48 +659,6 @@ std::vector<KeyCode> FindUnusedKeycodes(Display *display, int minimum, int maxim
         }
     }
     return result;
-}
-
-std::optional<KeyPlan> BuildKeyPlan(
-    const std::vector<std::uint32_t> &codepoints, int minimum,
-    int maximum, int symbols_per_code, KeySym *mapping,
-    const std::vector<KeyCode> &spares) {
-    KeyPlan plan;
-    plan.strokes.reserve(codepoints.size());
-    for (const std::uint32_t codepoint : codepoints) {
-        const KeySym wanted =
-            codepoint == '\n'
-                ? XK_Return
-                : (codepoint <= 0xff ? static_cast<KeySym>(codepoint)
-                                     : static_cast<KeySym>(0x01000000U | codepoint));
-        bool found = false;
-        for (int code = minimum; code <= maximum && !found; ++code) {
-            for (int level = 0; level < symbols_per_code && level < 2; ++level) {
-                if (mapping[(code - minimum) * symbols_per_code + level] == wanted) {
-                    plan.strokes.push_back({static_cast<KeyCode>(code), level == 1});
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if (!found) {
-            const auto existing = std::find_if(
-                plan.dynamic_mappings.begin(),
-                plan.dynamic_mappings.end(),
-                [wanted](const DynamicMapping &item) { return item.keysym == wanted; });
-            if (existing != plan.dynamic_mappings.end()) {
-                plan.strokes.push_back(KeyStroke{existing->keycode, false});
-                continue;
-            }
-            if (wanted == NoSymbol || plan.dynamic_mappings.size() >= spares.size()) {
-                return std::nullopt;
-            }
-            const KeyCode keycode = spares[plan.dynamic_mappings.size()];
-            plan.dynamic_mappings.push_back({keycode, wanted});
-            plan.strokes.push_back({keycode, false});
-        }
-    }
-    return plan;
 }
 
 struct PhysicalStroke {
@@ -756,6 +705,224 @@ bool PhysicalSymbol(XkbDescPtr map, KeyCode code, unsigned group, unsigned modif
 
 bool PhysicalShift(XkbDescPtr map, KeyCode code) {
     return ModifierBits(map, code) == ShiftMask;
+}
+
+KeySym SymbolOf(std::uint32_t codepoint) {
+    if (codepoint == '\n') return XK_Return;
+    if (codepoint == 8) return XK_BackSpace;
+    return codepoint <= 0xff ? static_cast<KeySym>(codepoint)
+                             : static_cast<KeySym>(0x01000000U | codepoint);
+}
+
+// The key that acts as Shift in this group and lock state, or 0.
+KeyCode ShiftKey(XkbDescPtr map, const XkbStateRec &state) {
+    for (int code = map->min_key_code; code <= map->max_key_code; ++code) {
+        if (!PhysicalShift(map, static_cast<KeyCode>(code))) continue;
+        const KeySym symbol = TranslatedSymbol(map, static_cast<KeyCode>(code), state.group,
+                                               state.locked_mods);
+        if (symbol == XK_Shift_L || symbol == XK_Shift_R) return static_cast<KeyCode>(code);
+    }
+    return 0;
+}
+
+// Whether a key types `wanted` as the layout and locks stand, without Shift if
+// possible: Caps Lock and a second layout group both change what a key types.
+std::optional<PhysicalStroke> StrokeOn(XkbDescPtr map, const XkbStateRec &state, KeyCode shift,
+                                       KeyCode code, KeySym wanted) {
+    for (const bool shifted : {false, true}) {
+        if (shifted && !shift) break;
+        if (PhysicalSymbol(map, code, state.group, state.locked_mods | (shifted ? ShiftMask : 0),
+                           wanted)) {
+            return PhysicalStroke{code, shifted, wanted};
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<PhysicalStroke> ExistingStroke(XkbDescPtr map, const XkbStateRec &state,
+                                             KeyCode shift, KeySym wanted) {
+    std::optional<PhysicalStroke> with_shift;
+    for (int code = map->min_key_code; code <= map->max_key_code; ++code) {
+        const auto stroke = StrokeOn(map, state, shift, static_cast<KeyCode>(code), wanted);
+        if (stroke && !stroke->shift) return stroke;
+        if (stroke && !with_shift) with_shift = stroke;
+    }
+    return with_shift;
+}
+
+// The state a plan was made in, and what its key types, still hold.
+std::string_view PlannedKeyProblem(Display *display, const XkbStateRec &planned,
+                                   const PhysicalStroke &stroke, KeyCode shift) {
+    XkbStateRec state{};
+    if (XkbGetState(display, XkbUseCoreKbd, &state) != Success) return "keyboard_map_unavailable";
+    if (state.group != planned.group || state.locked_mods != planned.locked_mods ||
+        state.latched_mods != 0 || state.base_mods != 0) {
+        return "keyboard_state_changed";
+    }
+    char down[32]{};
+    if (!XQueryKeymap(display, down)) return "x11_error";
+    if (std::any_of(std::begin(down), std::end(down), [](char keys) { return keys != 0; })) {
+        return "input_already_held";
+    }
+    PhysicalMap current(display);
+    if (!PhysicalSymbol(current.value, stroke.code, state.group,
+                        state.locked_mods | (stroke.shift ? ShiftMask : 0), stroke.symbol) ||
+        (stroke.shift && !PhysicalShift(current.value, shift))) {
+        return "keyboard_mapping_changed";
+    }
+    return {};
+}
+
+// Unused keycodes lent to characters the layout cannot type. The keyboard map
+// belongs to every client, so a guard process outside this one's group gives
+// them back if this process is killed.
+class LentKeys {
+    Display *display_;
+    std::vector<DynamicMapping> lent_;
+    int guard_ = -1;
+
+    // Leaves alone a key that someone else has remapped since.
+    static bool Return(Display *display, const std::vector<DynamicMapping> &lent) {
+        g_x_error = false;
+        XGrabServer(display);
+        for (const auto &entry : lent) {
+            int width = 0;
+            KeySym *row = XGetKeyboardMapping(display, entry.keycode, 1, &width);
+            if (row && std::find(row, row + width, entry.keysym) != row + width) {
+                std::vector<KeySym> unused(static_cast<std::size_t>(width), NoSymbol);
+                XChangeKeyboardMapping(display, entry.keycode, width, unused.data(), 1);
+            }
+            if (row) XFree(row);
+        }
+        XUngrabServer(display);
+        XSync(display, False);
+        return !g_x_error;
+    }
+
+    [[noreturn]] void Guard(int peer) const {
+        setsid();
+        // The caller reads our output to its end, and Xlib's connection is the
+        // parent's to use.
+        const int null = open("/dev/null", O_RDWR);
+        for (int stream = 0; null >= 0 && stream < 3; ++stream) dup2(null, stream);
+        close(ConnectionNumber(display_));
+        Display *own = XOpenDisplay(nullptr);
+        if (null < 0 || !own || write(peer, "r", 1) != 1) _exit(1);
+        char done = 0;
+        ssize_t count = 0;
+        while ((count = read(peer, &done, 1)) < 0 && errno == EINTR) {}
+        if (count != 1) {
+            // The last key's client may still have to look it up.
+            usleep(200'000);
+            Return(own, lent_);
+        }
+        XCloseDisplay(own);
+        _exit(0);
+    }
+
+public:
+    LentKeys(Display *display, std::vector<DynamicMapping> lent)
+        : display_(display), lent_(std::move(lent)) {}
+    ~LentKeys() { if (guard_ >= 0) close(guard_); }
+    LentKeys(const LentKeys &) = delete;
+    LentKeys &operator=(const LentKeys &) = delete;
+
+    bool Has(KeyCode code) const {
+        return std::any_of(lent_.begin(), lent_.end(),
+                           [code](const DynamicMapping &entry) { return entry.keycode == code; });
+    }
+
+    bool Install() {
+        if (lent_.empty()) return true;
+        int ends[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) != 0) return false;
+        const pid_t child = fork();
+        if (child == 0) {
+            close(ends[0]);
+            Guard(ends[1]);
+        }
+        close(ends[1]);
+        guard_ = ends[0];
+        pollfd ready{guard_, POLLIN, 0};
+        char mark = 0;
+        if (child < 0 || poll(&ready, 1, 2000) != 1 || read(guard_, &mark, 1) != 1) return false;
+        g_x_error = false;
+        for (const auto &entry : lent_) {
+            KeySym symbol = entry.keysym;
+            XChangeKeyboardMapping(display_, entry.keycode, 1, &symbol, 1);
+        }
+        XSync(display_, False);
+        if (g_x_error) return false;
+        // Let GTK/Qt consume the MappingNotify events before the first key.
+        usleep(50'000);
+        return true;
+    }
+
+    bool Restore() {
+        if (guard_ < 0) return true;
+        const bool returned = Return(display_, lent_);
+        // Without this word the guard tries once more by itself.
+        if (returned && write(guard_, "d", 1) != 1) { /* the guard is gone */ }
+        close(guard_);
+        guard_ = -1;
+        return returned;
+    }
+};
+
+struct KeyPlan {
+    std::vector<PhysicalStroke> strokes;
+    std::vector<DynamicMapping> lent;
+
+    // The server keeps a lone letter as its lower and upper case pair, so only
+    // the installed map says whether a lent key needs Shift.
+    bool Settle(Display *display, const XkbStateRec &state, KeyCode shift) {
+        PhysicalMap map(display);
+        if (!map.value) return false;
+        for (auto &stroke : strokes) {
+            const auto settled = StrokeOn(map.value, state, shift, stroke.code, stroke.symbol);
+            if (!settled) return false;
+            stroke = *settled;
+        }
+        return true;
+    }
+};
+
+std::optional<KeyPlan> BuildKeyPlan(Display *display, const std::vector<std::uint32_t> &codepoints,
+                                    XkbDescPtr map, const XkbStateRec &state, KeyCode shift) {
+    int minimum = 0, maximum = 0, per_code = 0;
+    XDisplayKeycodes(display, &minimum, &maximum);
+    KeySym *symbols = XGetKeyboardMapping(display, static_cast<KeyCode>(minimum),
+                                          maximum - minimum + 1, &per_code);
+    if (!symbols || per_code < 1) {
+        if (symbols) XFree(symbols);
+        return std::nullopt;
+    }
+    const auto spares = FindUnusedKeycodes(display, minimum, maximum, per_code, symbols);
+    XFree(symbols);
+    const auto lower_case = [](KeySym symbol) {
+        KeySym lower = NoSymbol, upper = NoSymbol;
+        XConvertCase(symbol, &lower, &upper);
+        return lower;
+    };
+    KeyPlan plan;
+    plan.strokes.reserve(codepoints.size());
+    for (const auto codepoint : codepoints) {
+        const KeySym wanted = SymbolOf(codepoint);
+        if (const auto stroke = ExistingStroke(map, state, shift, wanted)) {
+            plan.strokes.push_back(*stroke);
+            continue;
+        }
+        // One lent key types a letter in both cases.
+        auto lent = std::find_if(plan.lent.begin(), plan.lent.end(), [&](const DynamicMapping &entry) {
+            return lower_case(entry.keysym) == lower_case(wanted);
+        });
+        if (lent == plan.lent.end()) {
+            if (wanted == NoSymbol || plan.lent.size() >= spares.size()) return std::nullopt;
+            lent = plan.lent.insert(lent, {spares[plan.lent.size()], lower_case(wanted)});
+        }
+        plan.strokes.push_back({lent->keycode, false, wanted});
+    }
+    return plan;
 }
 
 // Private, single-request protocol. AX work happens in Rust; this process
@@ -854,59 +1021,19 @@ int RunPhysicalText(Display *display, const std::vector<std::uint32_t> &codepoin
     if (initial.base_mods != 0 || initial.latched_mods != 0) {
         return fail("input_already_held", kExitTargetMismatch);
     }
-    KeyCode shift = 0;
-    for (int code = initial_map.value->min_key_code; code <= initial_map.value->max_key_code; ++code) {
-        if (!PhysicalShift(initial_map.value, static_cast<KeyCode>(code))) continue;
-        unsigned consumed = 0;
-        KeySym symbol = NoSymbol;
-        if (XkbTranslateKeyCode(initial_map.value, static_cast<KeyCode>(code),
-                               XkbBuildCoreState(initial.locked_mods, initial.group),
-                               &consumed, &symbol) &&
-            (symbol == XK_Shift_L || symbol == XK_Shift_R)) {
-            shift = static_cast<KeyCode>(code); break;
-        }
-    }
+    const KeyCode shift = ShiftKey(initial_map.value, initial);
     std::vector<PhysicalStroke> plan;
     for (const auto cp : codepoints) {
-        const KeySym wanted = cp == '\n' ? XK_Return :
-            cp <= 0xff ? static_cast<KeySym>(cp) : static_cast<KeySym>(0x01000000U | cp);
-        bool found = false;
         // Prefer an unshifted existing key. Never substitute an unmapped code.
-        for (int shifted = 0; shifted <= 1 && !found; ++shifted) {
-            if (shifted && shift == 0) continue;
-            for (int code = initial_map.value->min_key_code; code <= initial_map.value->max_key_code; ++code) {
-                if (PhysicalSymbol(initial_map.value, static_cast<KeyCode>(code), initial.group,
-                                   initial.locked_mods | (shifted ? ShiftMask : 0), wanted)) {
-                    plan.push_back({static_cast<KeyCode>(code), shifted != 0, wanted});
-                    found = true; break;
-                }
-            }
-        }
-        if (!found) return fail("unsupported_keyboard_mapping", kExitUnsupportedText);
+        const auto stroke = ExistingStroke(initial_map.value, initial, shift, SymbolOf(cp));
+        if (!stroke) return fail("unsupported_keyboard_mapping", kExitUnsupportedText);
+        plan.push_back(*stroke);
     }
     auto verify = [&](const PhysicalStroke &stroke) -> std::string_view {
         if (!PidBelongsToCurrentUser(static_cast<unsigned long>(expected_pid))) return "untrusted_process";
         if (const auto problem = KeyboardFocusProblem(display, expected_pid, pid_atom, binding, deadline_ns);
             !problem.empty()) return problem;
-        XkbStateRec state{};
-        if (XkbGetState(display, XkbUseCoreKbd, &state) != Success) return "keyboard_map_unavailable";
-        if (state.group != initial.group || state.locked_mods != initial.locked_mods ||
-            state.latched_mods != 0 || state.base_mods != 0) {
-            return "keyboard_state_changed";
-        }
-        char down[32]{};
-        if (!XQueryKeymap(display, down)) return "x11_error";
-        if (std::any_of(std::begin(down), std::end(down), [](char keys) { return keys != 0; })) {
-            return "input_already_held";
-        }
-        PhysicalMap current(display);
-        if (!PhysicalSymbol(current.value, stroke.code, state.group,
-                            state.locked_mods | (stroke.shift ? ShiftMask : 0), stroke.symbol)) {
-            return "keyboard_mapping_changed";
-        }
-        if (stroke.shift && !PhysicalShift(current.value, shift)) {
-            return "keyboard_mapping_changed";
-        }
+        if (const auto problem = PlannedKeyProblem(display, initial, stroke, shift); !problem.empty()) return problem;
         return DeadlineExpired(deadline_ns) ? "deadline_exceeded" : "";
     };
     for (std::size_t index = 0; index < plan.size(); ++index) {
@@ -3879,91 +4006,39 @@ int main(int argc, char **argv) {
                                confirmation_in_ack);
     }
 
-    int minimum = 0;
-    int maximum = 0;
-    XDisplayKeycodes(display, &minimum, &maximum);
-    int symbols_per_code = 0;
-    KeySym *mapping =
-        XGetKeyboardMapping(display, static_cast<KeyCode>(minimum),
-                            maximum - minimum + 1, &symbols_per_code);
-    if (mapping == nullptr || symbols_per_code < 1) {
-        if (mapping != nullptr) {
-            XFree(mapping);
-        }
+    XkbStateRec initial{};
+    PhysicalMap initial_map(display);
+    if (!initial_map.value || XkbGetState(display, XkbUseCoreKbd, &initial) != Success) {
         return refuse("keyboard_map_unavailable", "text_preflight", kExitUnavailable, display);
     }
-    const auto spares =
-        FindUnusedKeycodes(display, minimum, maximum, symbols_per_code, mapping);
-    const auto plan = BuildKeyPlan(codepoints.value(), minimum, maximum,
-                                   symbols_per_code, mapping, spares);
+    if (initial.base_mods != 0 || initial.latched_mods != 0) {
+        return refuse("input_already_held", "text_preflight", kExitTargetMismatch, display);
+    }
+    const KeyCode shift = ShiftKey(initial_map.value, initial);
+    auto plan = BuildKeyPlan(display, codepoints.value(), initial_map.value, initial, shift);
     if (!plan.has_value()) {
-        XFree(mapping);
         return refuse("unsupported_keyboard_mapping", "text_preflight", kExitUnsupportedText, display);
     }
-    const KeyCode shift = XKeysymToKeycode(display, XK_Shift_L);
-    bool requires_shift = false;
-    for (const auto &stroke : plan->strokes) {
-        requires_shift = requires_shift || stroke.shift;
-    }
-    if (requires_shift && shift == 0) {
-        XFree(mapping);
-        return refuse("shift_unavailable", "text_preflight", kExitUnsupportedText, display);
-    }
-
-    std::vector<std::vector<KeySym>> original_mappings;
-    original_mappings.reserve(plan->dynamic_mappings.size());
-    for (const auto &dynamic : plan->dynamic_mappings) {
-        const int base = (static_cast<int>(dynamic.keycode) - minimum) * symbols_per_code;
-        original_mappings.emplace_back(
-            mapping + base, mapping + base + symbols_per_code);
-    }
-    XFree(mapping);
 
     bool dispatch_started = false;
-    bool dynamic_mapping_changed = false;
     unsigned long event_count = 0;
-    auto restore_mapping = [&]() {
-        if (dynamic_mapping_changed) {
-            g_x_error = false;
-            for (std::size_t index = 0; index < plan->dynamic_mappings.size(); ++index) {
-                XChangeKeyboardMapping(
-                    display, static_cast<int>(plan->dynamic_mappings[index].keycode),
-                    symbols_per_code, original_mappings[index].data(), 1);
-            }
-            XSync(display, False);
-            dynamic_mapping_changed = false;
-        }
-    };
+    LentKeys lent(display, plan->lent);
     auto finish_failure = [&](std::string_view code, std::string_view phase,
                               int pre_dispatch_exit) {
-        restore_mapping();
-        XSync(display, False);
+        lent.Restore();
         progress->Emit(display);
         XCloseDisplay(display);
         EmitError(code, phase, dispatch_started);
         return dispatch_started ? kExitUnknownEffect : pre_dispatch_exit;
     };
-    if (!plan->dynamic_mappings.empty()) {
-        g_x_error = false;
-        for (const auto &dynamic : plan->dynamic_mappings) {
-            std::vector<KeySym> replacement(
-                static_cast<std::size_t>(symbols_per_code), NoSymbol);
-            replacement[0] = dynamic.keysym;
-            XChangeKeyboardMapping(display, static_cast<int>(dynamic.keycode),
-                                   symbols_per_code, replacement.data(), 1);
-        }
-        dynamic_mapping_changed = true;
-        XSync(display, False);
-        if (g_x_error) {
-            return finish_failure("keyboard_map_failed", "text_preflight",
-                                  kExitUnsupportedText);
-        }
-        if (DeadlineExpired(deadline_ns.value())) {
-            return finish_failure("deadline_exceeded", "pre_dispatch",
-                                  kExitTimeoutBeforeDispatch);
-        }
-        // Let GTK/Qt consume the MappingNotify events before the first key.
-        usleep(50'000);
+    if (!lent.Install()) {
+        return finish_failure("keyboard_map_failed", "text_preflight", kExitUnsupportedText);
+    }
+    if (!plan->Settle(display, initial, shift)) {
+        return finish_failure("unsupported_keyboard_mapping", "text_preflight", kExitUnsupportedText);
+    }
+    if (DeadlineExpired(deadline_ns.value())) {
+        return finish_failure("deadline_exceeded", "pre_dispatch", kExitTimeoutBeforeDispatch);
     }
 
     auto intermediate_confirmation = kTextEventWait;
@@ -3983,15 +4058,15 @@ int main(int argc, char **argv) {
                                                         binding, deadline_ns.value()); !focus.empty()) {
                 return focus;
             }
-            if (const auto keys = VerifyStrokeKeys(display, stroke.keycode, stroke_shift); !keys.empty()) return keys;
+            if (const auto keys = PlannedKeyProblem(display, initial, stroke, shift); !keys.empty()) return keys;
             return DeadlineExpired(deadline_ns.value()) ? "deadline_exceeded" : "";
         }, [&] {
             attempted = true;
-            return SubmitKeystroke(display, stroke.keycode, stroke_shift);
-        }, [&] { ReleaseKeystroke(display, stroke.keycode, stroke_shift); });
+            return SubmitKeystroke(display, stroke.code, stroke_shift);
+        }, [&] { ReleaseKeystroke(display, stroke.code, stroke_shift); });
         if (attempted) {
             MarkDispatchStarted(dispatch_started);
-            progress->RecordKey(stroke.keycode, binding, stroke_shift);
+            progress->RecordKey(stroke.code, binding, stroke_shift);
         }
         if (!problem.empty()) {
             return finish_failure(problem, "keyboard_dispatch",
@@ -4002,18 +4077,14 @@ int main(int argc, char **argv) {
         // A native final stroke can close the target. A temporary keycode
         // must stay mapped until the client has processed it.
         const bool intermediate = index + 1 < plan->strokes.size();
-        const bool wait_for_client = intermediate ||
-            (event_barrier && std::any_of(plan->dynamic_mappings.begin(), plan->dynamic_mappings.end(),
-                                         [&](const DynamicMapping &mapping) { return mapping.keycode == stroke.keycode; }));
+        const bool wait_for_client = intermediate || lent.Has(stroke.code);
         if (const auto wait = FinishTextStroke(event_barrier, wait_for_client, display,
                                               *expected_pid, pid_atom, binding, *deadline_ns,
                                               intermediate ? intermediate_confirmation : kTextEventWait); !wait.empty()) {
             return finish_failure(wait, "keyboard_dispatch", kExitTargetMismatch);
         }
     }
-    restore_mapping();
-    XSync(display, False);
-    const bool final_error = g_x_error;
+    const bool final_error = !lent.Restore();
     progress->Emit(display);
     XCloseDisplay(display);
     if (final_error) {
