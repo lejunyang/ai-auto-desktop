@@ -5,8 +5,8 @@ mod occupancy;
 mod profile;
 pub use occupancy::ensure_available;
 pub use profile::{
-    browser_exe, browser_exe_for, copy_login_profile, copy_selected_profile, list_profiles, real_user_data,
-    select_profile, selected_profile, validate_copy_destination,
+    browser_exe, browser_exe_for, copy_login_profile, copy_selected_profile, list_profiles,
+    real_user_data, select_profile, selected_profile, validate_copy_destination,
 };
 
 use crate::{cdp::Client, connection::Connection, ws::WebSocket};

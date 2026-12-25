@@ -70,7 +70,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "CDP port is already occupied; choose another port (no browser was closed)".into(),
         );
     }
-    let exe = browser_exe_for(&args.browser, source.as_deref()).ok_or("selected browser executable not found")?;
+    let exe = browser_exe_for(&args.browser, source.as_deref())
+        .ok_or("selected browser executable not found")?;
     let work = args.profile_dir.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("aad-cdp-profile-{}", uuid::Uuid::new_v4()))
     });

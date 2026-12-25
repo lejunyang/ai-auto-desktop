@@ -99,7 +99,8 @@ fn action_schema() -> Value {
                 "after":{"type":"string"}, "before":{"type":"string"}, "digest":{"type":"string"}
             }}
         }), &["query"]),
-        variant("invoke", "Activate the element's default action, such as pressing a \
+        variant("invoke", "Activate the element's default action (on Windows a list item, tab or radio button is \
+    selected; open one with a double click), such as pressing a \
     button. Prefer this over click where offered: it does not depend on window position or \
     z-order.", json!({}), &[]),
         variant("click", "Click the element. A plain left click unless a button, a double \

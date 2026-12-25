@@ -322,7 +322,8 @@ fn the_cancel_tool_is_answered_beside_the_action_it_stops() {
         json!({"resource_id":"fixture:one"}),
     ));
     let target = payload(reply())["data"]["nodes"][0]["target"].clone();
-    let click = |request: &str| json!({"request_id":request,"target":target,"action":{"type":"click"}});
+    let click =
+        |request: &str| json!({"request_id":request,"target":target,"action":{"type":"click"}});
 
     feed(line(2, "control_act", click("held")));
     let deadline = Instant::now() + Duration::from_secs(2);

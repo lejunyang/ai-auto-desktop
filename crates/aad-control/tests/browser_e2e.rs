@@ -4611,7 +4611,12 @@ fn a_page_blocked_by_anothers_dialog_does_not_fail_the_listing() {
     assert_eq!(sibling["capabilities"], json!([]));
 
     // Answered in the same session, both pages work again.
-    let prompt = find(&session, &observe(&session, &main), "alertdialog", "Your name?");
+    let prompt = find(
+        &session,
+        &observe(&session, &main),
+        "alertdialog",
+        "Your name?",
+    );
     let accepted = act(&session, prompt, Action::Accept { text: None });
     assert!(accepted.error.is_none(), "{accepted:?}");
     let sibling = sibling_of(&targets(&session)).unwrap();

@@ -759,17 +759,17 @@ impl Browsers {
             if let Some(tracker) = tracker {
                 let end = tracker.end();
                 let left = context.remaining().unwrap_or_default();
-                let (decided, records) = tracker.finish(
-                    &started.page,
-                    end,
-                    std::time::Instant::now() + left,
-                    || context.cancellation().is_cancelled(),
-                );
+                let (decided, records) =
+                    tracker.finish(&started.page, end, std::time::Instant::now() + left, || {
+                        context.cancellation().is_cancelled()
+                    });
                 if !decided && records.is_empty() {
                     let _ = self.stop_recording();
                     return Err(match context.remaining() {
                         Err(ended) => ended.with_effect("unknown").to_json(),
-                        Ok(_) => failed("the request gate did not decide on the first page in time"),
+                        Ok(_) => {
+                            failed("the request gate did not decide on the first page in time")
+                        }
                     });
                 }
                 if !records.is_empty() {

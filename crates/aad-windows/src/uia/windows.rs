@@ -30,7 +30,7 @@ use crate::uia::model::{Bounds, Node, States, WindowInfo};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
-use windows::core::{implement, BSTR, PWSTR};
+use windows::core::{implement, Interface, BSTR, PWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, HWND, LPARAM, MAX_PATH, POINT, RECT, TRUE, WPARAM,
@@ -46,7 +46,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation,
+    CUIAutomation8,
     IUIAutomation,
+    IUIAutomation2,
     IUIAutomationElement,
     IUIAutomationEventHandler,
     IUIAutomationEventHandler_Impl,
@@ -54,6 +56,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationPropertyChangedEventHandler,
     IUIAutomationPropertyChangedEventHandler_Impl,
+    IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern,
     IUIAutomationValuePattern,
     IUIAutomationWindowPattern,
@@ -87,6 +90,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ProgressBarControlTypeId,
     UIA_RadioButtonControlTypeId,
     UIA_ScrollBarControlTypeId,
+    UIA_SelectionItemPatternId,
     UIA_SelectionItem_ElementSelectedEventId,
     UIA_SemanticZoomControlTypeId,
     UIA_SeparatorControlTypeId,
@@ -129,9 +133,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, IsWindowEnabled, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VIRTUAL_KEY,
-    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_LWIN, VK_MENU,
+    GetKeyState, GetKeyboardLayout, IsWindowEnabled, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_LWIN, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW,
@@ -141,8 +145,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindow, GetWindowLongW, IsWindow, IsZoomed, PostMessageW, ShowWindow, GWL_STYLE, GW_ENABLEDPOPUP, SHOW_WINDOW_CMD,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    GetWindow, GetWindowLongW, IsWindow, IsZoomed, PostMessageW, ShowWindow, GWL_STYLE,
+    GW_ENABLEDPOPUP, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_NORMAL, WM_PASTE};
 
@@ -181,8 +186,23 @@ fn dpi_awareness() -> &'static str {
 fn automation() -> Result<IUIAutomation> {
     ensure_dpi_awareness();
     ensure_com();
+    if let Ok(quiet) = quiet_automation() {
+        return Ok(quiet);
+    }
     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
         .map_err(|error| DriverError::unavailable(format!("UI Automation is unavailable: {error}")))
+}
+
+/// A client whose pattern calls leave the focus alone. By default Invoke and
+/// SetValue first focus their element, which brings its window to the front and
+/// sends what the person is typing elsewhere into it. Actions that do need the
+/// foreground take it themselves.
+fn quiet_automation() -> windows::core::Result<IUIAutomation> {
+    unsafe {
+        let client: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        client.SetAutoSetFocus(false)?;
+        client.cast()
+    }
 }
 
 /// The native Windows backend.
@@ -681,7 +701,10 @@ impl Backend for WindowsUiaBackend {
                     let t = f64::from(step) / f64::from(DRAG_STEPS);
                     a + (f64::from(b - a) * t).round() as i32
                 };
-                let point = (at(start_point.0, end_point.0), at(start_point.1, end_point.1));
+                let point = (
+                    at(start_point.0, end_point.0),
+                    at(start_point.1, end_point.1),
+                );
                 displays
                     .to_absolute(point)
                     .map_err(|error| error.with_detail("segment", serde_json::json!("path")))
@@ -1311,7 +1334,11 @@ fn describe_element(
         }
     }
     let has = |id| unsafe { element.GetCurrentPattern(id) }.is_ok();
-    if has(UIA_InvokePatternId) || has(UIA_TogglePatternId) || has(UIA_LegacyIAccessiblePatternId) {
+    if has(UIA_InvokePatternId)
+        || has(UIA_TogglePatternId)
+        || has(UIA_SelectionItemPatternId)
+        || (has(UIA_LegacyIAccessiblePatternId) && !selected_by_click(&role))
+    {
         actions.push("invoke".to_string());
     }
     if states.protected == Some(true)
@@ -1533,12 +1560,12 @@ fn ensure_ready(
         .with_detail("reason", serde_json::json!("element_disabled")));
     }
     if !points.is_empty() {
-        let live = unsafe { element.CurrentBoundingRectangle() }.map_err(|_| {
-            DriverError::stale("the element's current position could not be read")
-        })?;
-        if points.iter().any(|&(x, y)| {
-            x < live.left || x >= live.right || y < live.top || y >= live.bottom
-        }) {
+        let live = unsafe { element.CurrentBoundingRectangle() }
+            .map_err(|_| DriverError::stale("the element's current position could not be read"))?;
+        if points
+            .iter()
+            .any(|&(x, y)| x < live.left || x >= live.right || y < live.top || y >= live.bottom)
+        {
             return Err(DriverError::stale(
                 "the element moved after it was observed; observe it again",
             )
@@ -2539,6 +2566,43 @@ fn control_type_name(control_type: UIA_CONTROLTYPE_ID) -> String {
     name.to_string()
 }
 
+/// Roles whose accessible default action answers success without selecting.
+fn selected_by_click(role: &str) -> bool {
+    matches!(
+        role,
+        "list_item" | "tree_item" | "tab_item" | "data_item" | "radio_button"
+    )
+}
+
+/// Selects an item and waits to see it selected: neither success nor an error
+/// from Select says which of the two happened.
+fn select(pattern: &IUIAutomationSelectionItemPattern, control: &InputControl) -> Result<()> {
+    let selected = || unsafe { pattern.CurrentIsSelected() }.is_ok_and(|value| value.as_bool());
+    if selected() {
+        return Ok(());
+    }
+    control.check()?;
+    let answer = unsafe { pattern.Select() };
+    let deadline = Instant::now() + VALUE_SETTLE_TIMEOUT;
+    while !selected() {
+        control
+            .check()
+            .map_err(|error| error.with_effect("unknown"))?;
+        if Instant::now() >= deadline {
+            return Err(DriverError::new(
+                "DRIVER.ACTION_FAILED",
+                match answer {
+                    Ok(()) => "the item reported success but is not selected".to_string(),
+                    Err(error) => format!("select failed: {error}"),
+                },
+            )
+            .with_effect("unknown"));
+        }
+        std::thread::sleep(VALUE_POLL_INTERVAL);
+    }
+    Ok(())
+}
+
 // Controlled writes keep execution state explicit across every OS dispatch.
 impl WindowsUiaBackend {
     fn focus_input(&self, window_id: &str, node: &Node, control: &InputControl) -> Result<()> {
@@ -2556,6 +2620,15 @@ impl WindowsUiaBackend {
 
         // Prefer a real control pattern: it is far more reliable than input
         // synthesis and does not depend on the window being frontmost.
+        // Selecting comes first: list items often offer Invoke as well, whose
+        // success selects nothing (a Win32 list box, a navigation view).
+        if let Ok(pattern) = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        } {
+            return select(&pattern, control);
+        }
         if let Ok(pattern) = unsafe {
             element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         } {
@@ -2579,6 +2652,13 @@ impl WindowsUiaBackend {
                 UIA_LegacyIAccessiblePatternId,
             )
         } {
+            if selected_by_click(&node.role) {
+                return Err(DriverError::new(
+                    "DRIVER.ACTION_UNSUPPORTED",
+                    "this item offers no way to select it but a click, and its default \
+                     action would report success without selecting it; use click",
+                ));
+            }
             control.check()?;
             return unsafe { pattern.DoDefaultAction() }.map_err(|error| {
                 DriverError::new(

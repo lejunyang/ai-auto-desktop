@@ -654,7 +654,10 @@ impl LinuxBackend {
                 .ok()
                 .and_then(|path| path.file_name()?.to_str().map(str::to_string))
         });
-        let mut asked = Asked { until, silent: false };
+        let mut asked = Asked {
+            until,
+            silent: false,
+        };
         let (mut name, mut locale) = (None, None);
         if let Ok(accessible) = self.accessible_async(target).await {
             name = asked.read(accessible.name()).await;
@@ -737,9 +740,8 @@ impl LinuxBackend {
         // What the bus itself knows needs no answer from an application, so a
         // stuck one holds up only the selectors that could mean it.
         let mut targets = self.children(&Self::root_ref(), deadline)?;
-        let excluded = |key: &str, actual: Value| {
-            selector.get(key).is_some_and(|wanted| *wanted != actual)
-        };
+        let excluded =
+            |key: &str, actual: Value| selector.get(key).is_some_and(|wanted| *wanted != actual);
         targets.retain(|target| {
             !excluded("bus_name", json!(target.bus_name))
                 && !excluded("object_path", json!(target.object_path))

@@ -839,7 +839,10 @@ never skipped."
     details.insert("browser_port".into(), json!(failure.port));
     details.insert("recovery".into(), json!(recovery));
     let mut error = error("BROWSER.REQUEST_GATE", failure.summary()).with_details(details);
-    error.raw_cause = failure.cause.as_ref().map(|cause| json!({"message": cause}));
+    error.raw_cause = failure
+        .cause
+        .as_ref()
+        .map(|cause| json!({"message": cause}));
     error
 }
 
@@ -1061,15 +1064,17 @@ impl BrowserBackend {
                 .set_deadline(deadline.min(Instant::now() + RESPONSIVE));
             if let Err(e) = page.initialise() {
                 pages.remove(&target.id);
-                return Err(if e.code == "CONTROL.TIMEOUT" && Instant::now() < deadline {
-                    error(
-                        "BROWSER.PAGE_UNRESPONSIVE",
-                        "the page did not answer: a JavaScript dialog that opened before this \
+                return Err(
+                    if e.code == "CONTROL.TIMEOUT" && Instant::now() < deadline {
+                        error(
+                            "BROWSER.PAGE_UNRESPONSIVE",
+                            "the page did not answer: a JavaScript dialog that opened before this \
                          session attached, or a busy script, blocks it",
-                    )
-                } else {
-                    e
-                });
+                        )
+                    } else {
+                        e
+                    },
+                );
             }
         }
         let page = pages.get_mut(&target.id).unwrap();

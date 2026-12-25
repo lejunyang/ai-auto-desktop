@@ -105,7 +105,12 @@ pub(super) fn participate(port: u16) -> Result<fs::File, GateFailure> {
 }
 
 fn unreachable(port: u16, error: impl std::fmt::Display) -> GateFailure {
-    GateFailure::new(GateStage::GateOwnerConnect, "owner_unreachable", port, error)
+    GateFailure::new(
+        GateStage::GateOwnerConnect,
+        "owner_unreachable",
+        port,
+        error,
+    )
 }
 
 /// What the owner answers to the credentials: whether there is a gate, or why
@@ -421,6 +426,11 @@ mod tests {
     fn a_long_cause_is_cut_on_a_character_and_fits_the_reply() {
         let failure = GateFailure::configure(1, "\u{1}é".repeat(600));
         assert!(failure.cause.as_ref().unwrap().len() <= 512);
-        assert!(serde_json::to_vec(&json!({"error": failure})).unwrap().len() <= REPLY);
+        assert!(
+            serde_json::to_vec(&json!({"error": failure}))
+                .unwrap()
+                .len()
+                <= REPLY
+        );
     }
 }

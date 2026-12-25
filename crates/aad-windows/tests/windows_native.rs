@@ -26,11 +26,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState}
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetDlgItem, GetForegroundWindow,
     GetMessageW, IsIconic, IsWindow, IsZoomed, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED, CW_USEDEFAULT, ES_AUTOHSCROLL,
-    ES_PASSWORD, HMENU, MSG, SHOW_WINDOW_CMD, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE,
+    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED, CW_USEDEFAULT,
+    ES_AUTOHSCROLL, ES_PASSWORD, HMENU, MSG, SHOW_WINDOW_CMD, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSEXW, WS_BORDER,
+    WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
 const EDIT_ID: i32 = 1001;
@@ -476,6 +476,132 @@ fn native_driver_observes_and_operates_real_win32_controls() {
         .expect("click a real Win32 button through SendInput");
     captured = wait_for_node(&driver, &window_id, "text", POINTER_STATUS);
     assert!(has_node(&captured, "text", POINTER_STATUS));
+}
+
+const LIST_ID: i32 = 1101;
+const RADIO_ID: i32 = 1102;
+
+/// A window shown without being activated, so whatever the person is using
+/// keeps the focus.
+unsafe fn create_background(title: &str) -> Result<HWND, String> {
+    let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
+    let instance = HINSTANCE(module.0);
+    let class_name = wide(&format!("AadBackground_{}", uuid::Uuid::new_v4().simple()));
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(plain_window_proc),
+        hInstance: instance,
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut std::ffi::c_void),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    if RegisterClassExW(&class) == 0 {
+        return Err(windows::core::Error::from_win32().to_string());
+    }
+    let title = wide(title);
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        360,
+        260,
+        None,
+        None,
+        instance,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    let edit = WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    create_control(hwnd, instance, "EDIT", "", edit, 24, 16, 200, 28, EDIT_ID)?;
+    let list = create_control(
+        hwnd,
+        instance,
+        "LISTBOX",
+        "",
+        WS_TABSTOP | WS_BORDER,
+        24,
+        56,
+        200,
+        80,
+        LIST_ID,
+    )?;
+    for item in ["Item one", "Item two"] {
+        const LB_ADDSTRING: u32 = 0x0180;
+        let item = wide(item);
+        SendMessageW(
+            list,
+            LB_ADDSTRING,
+            WPARAM(0),
+            LPARAM(item.as_ptr() as isize),
+        );
+    }
+    // BS_AUTORADIOBUTTON
+    let radio = WS_TABSTOP | WINDOW_STYLE(9);
+    create_control(
+        hwnd, instance, "BUTTON", "Radio", radio, 24, 150, 200, 28, RADIO_ID,
+    )?;
+    // SW_SHOWNOACTIVATE
+    let _ = ShowWindow(hwnd, SHOW_WINDOW_CMD(4));
+    Ok(hwnd)
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop; CI opts in explicitly"]
+fn semantic_actions_take_effect_without_taking_the_foreground() {
+    let title = format!(
+        "AI Auto Desktop Background Fixture {}",
+        uuid::Uuid::new_v4()
+    );
+    let fixture = spawn_window({
+        let title = title.clone();
+        move || unsafe { create_background(&title) }
+    })
+    .expect("start background fixture");
+    let driver = native_driver().expect("create native UIA driver");
+    let window_id = wait_for_window(&driver, &title);
+    let ask = |id: i32, message: u32| unsafe {
+        let control = GetDlgItem(fixture.hwnd, id).unwrap();
+        SendMessageW(control, message, WPARAM(0), LPARAM(0)).0
+    };
+    const LB_GETCURSEL: u32 = 0x0188;
+    const BM_GETCHECK: u32 = 0x00F0;
+    assert_ne!(unsafe { GetForegroundWindow() }, fixture.hwnd);
+    assert_eq!(
+        (ask(LIST_ID, LB_GETCURSEL), ask(RADIO_ID, BM_GETCHECK)),
+        (-1, 0)
+    );
+
+    let act = |operation: &str, locator: Value, extra: Value| {
+        let captured = snapshot(&driver, &window_id);
+        let mut arguments = json!({"target": find(&driver, &captured, locator)["target"]});
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        driver
+            .call(operation, &arguments)
+            .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
+        unsafe { GetForegroundWindow() }
+    };
+    let foreground = act(
+        "set_value",
+        json!({"role": "edit"}),
+        json!({"value": "Written behind"}),
+    );
+    assert_ne!(foreground, fixture.hwnd);
+    // The second time it is selected already, which is also a success.
+    for _ in 0..2 {
+        let item = json!({"role": "list_item", "name": "Item two"});
+        assert_ne!(act("invoke", item, json!({})), fixture.hwnd);
+        assert_eq!(ask(LIST_ID, LB_GETCURSEL), 1);
+    }
+    // Win32 itself focuses a radio button to choose it.
+    let radio = json!({"role": "radio_button", "name": "Radio"});
+    act("invoke", radio, json!({}));
+    assert_eq!(ask(RADIO_ID, BM_GETCHECK), 1);
 }
 
 // ---------------------------------------------------------------------------

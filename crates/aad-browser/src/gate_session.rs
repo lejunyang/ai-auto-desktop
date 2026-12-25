@@ -2,9 +2,9 @@
 //! Policy I/O happens on separate threads, including while a tab is idle.
 use crate::{
     cdp::Client,
-    ws::CdpError,
     recording::network::redact_url,
     request_gate::{payload, Decision, Gate, ScopeRead},
+    ws::CdpError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,7 +97,9 @@ impl GateFailure {
                 format!("the request gate could not attach to the browser on port {port}")
             }
             GateStage::GateOwnerConnect => {
-                format!("the request gate's owner process for browser port {port} could not be reached")
+                format!(
+                    "the request gate's owner process for browser port {port} could not be reached"
+                )
             }
             GateStage::GateConfigure => {
                 format!("the request gate could not be set up on browser port {port}")

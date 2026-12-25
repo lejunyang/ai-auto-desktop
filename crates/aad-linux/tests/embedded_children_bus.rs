@@ -395,10 +395,16 @@ fn embedded_children_are_read_by_index_within_the_deadline_and_cancellation() {
     assert_eq!(paths(&healthy.unwrap()).len(), 2);
     assert!(took < Duration::from_secs(1), "{took:?}");
     // Asked for by a name it did not answer to, it may still be the one meant.
-    for selector in [json!({"bus_name": bus(&stuck)}), json!({"name": "Embedded"})] {
+    for selector in [
+        json!({"bus_name": bus(&stuck)}),
+        json!({"name": "Embedded"}),
+    ] {
         let (refused, took) = read(SNAPSHOT, of(selector), 10_000);
         let refused = refused.unwrap_err();
-        assert_eq!(refused.details["application_responding"], false, "{refused:?}");
+        assert_eq!(
+            refused.details["application_responding"], false,
+            "{refused:?}"
+        );
         assert_eq!(refused.details["bus_name"], bus(&stuck));
         assert!(took < Duration::from_secs(4), "{took:?}");
     }
