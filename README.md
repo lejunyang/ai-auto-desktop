@@ -342,7 +342,8 @@ aad mcp --allow-input --provider browser.firefox_bidi --browser-bidi-port 9223
 **Chromium 浏览器**（需要 `--allow-input`，`browser_profiles` 只读）：`browser_open` 启动一个浏览器并把会话接到它上面，
 之后 `control_targets` 就能列出它的页面。用户目录三选一：不给（临时目录，关掉即删）、`profile_dir`（工作目录，
 登录一次之后一直保留）、`copy_profile`（复制已有 profile 的登录文件，要启动服务时加 `--allow-profile-copy`；
-`browser_profiles` 列出可选的 profile）。占用中的浏览器只有传 `close_running` 才会被关掉。
+`browser_profiles` 列出可选的 profile，`profile_source` 是它们所在的浏览器：Linux 上没有 Chrome 的
+用户目录时改用 Chromium 的，并用 Chromium 打开）。占用中的浏览器只有传 `close_running` 才会被关掉。
 `browser_record_start` / `browser_record_stop` 记录一个页面：页面上的动作和引起的变化、网络请求与响应正文
 （默认保留原值，`redact_network` 才抹掉敏感字段）、WebSocket 消息和关键时刻的截图，停止时给出写入的目录和文件。
 `browser_open` 带 `record` 时在打开网址之前就开始记录。这些是过程数据，据此写技能、筛接口由 Agent 自己做。

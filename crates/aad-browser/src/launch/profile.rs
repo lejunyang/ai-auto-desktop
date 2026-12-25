@@ -87,6 +87,19 @@ pub fn selected_profile(root: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(selected)
 }
 
+/// The program to open a login copy of `source` with. Chrome and Chromium keep
+/// their cookie keys in separate keyring entries, so a copy of a Chromium
+/// profile prefers Chromium: Chrome would open it signed out.
+pub fn browser_exe_for(browser: &str, source: Option<&Path>) -> Option<PathBuf> {
+    let chromium = cfg!(target_os = "linux")
+        && browser == "chrome"
+        && source.and_then(Path::file_name) == Some("chromium".as_ref());
+    chromium
+        .then(|| find_browser("chromium"))
+        .flatten()
+        .or_else(|| browser_exe(Some(browser)))
+}
+
 pub fn browser_exe(browser: Option<&str>) -> Option<PathBuf> {
     let names: &[&str] = match browser {
         Some("edge") => &["edge"],
@@ -116,6 +129,7 @@ fn find_browser(name: &str) -> Option<PathBuf> {
                 "chromium",
                 "chromium-browser",
             ],
+            "chromium" => &["chromium", "chromium-browser"],
             _ => &["brave-browser", "brave-browser-stable"],
         };
         for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
@@ -149,7 +163,17 @@ fn find_browser(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// The browser's default user-data directory, when it exists. On Linux "chrome"
+/// also finds Chromium, as `browser_exe` does, when there is no Chrome profile.
 pub fn real_user_data(browser: &str) -> Option<PathBuf> {
+    let found = default_user_data(browser);
+    if found.is_none() && cfg!(target_os = "linux") && browser == "chrome" {
+        return default_user_data("chromium");
+    }
+    found
+}
+
+fn default_user_data(browser: &str) -> Option<PathBuf> {
     if !cfg!(windows) {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         let path = if cfg!(target_os = "macos") {
@@ -157,6 +181,7 @@ pub fn real_user_data(browser: &str) -> Option<PathBuf> {
                 .join(match browser {
                     "edge" => "Microsoft Edge",
                     "chrome" => "Google/Chrome",
+                    "chromium" => "Chromium",
                     "brave" => "BraveSoftware/Brave-Browser",
                     _ => return None,
                 })
@@ -174,6 +199,7 @@ pub fn real_user_data(browser: &str) -> Option<PathBuf> {
     let path = match browser.to_ascii_lowercase().as_str() {
         "edge" | "msedge" => local.join("Microsoft").join("Edge").join("User Data"),
         "chrome" | "googlechrome" => local.join("Google").join("Chrome").join("User Data"),
+        "chromium" => local.join("Chromium").join("User Data"),
         "brave" => local
             .join("BraveSoftware")
             .join("Brave-Browser")
@@ -199,6 +225,7 @@ pub(super) fn linux_default_root(
     Some(base.join(match browser {
         "edge" => "microsoft-edge",
         "chrome" => "google-chrome",
+        "chromium" => "chromium",
         "brave" => "BraveSoftware/Brave-Browser",
         _ => return None,
     }))

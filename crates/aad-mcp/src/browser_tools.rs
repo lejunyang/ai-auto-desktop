@@ -513,7 +513,7 @@ impl Browsers {
                     )
                 })?;
                 let profiles = launch::list_profiles(&root).map_err(failed)?;
-                Ok(json!({"browser": browser, "profiles": profiles}))
+                Ok(json!({"browser": browser, "profile_source": root, "profiles": profiles}))
             }
             "browser_open" => self.open(session, context, arguments),
             "browser_close" => {
