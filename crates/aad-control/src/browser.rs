@@ -1,4 +1,5 @@
 //! Explicit CDP page/frame resources. No arbitrary evaluation in the public API.
+use crate::background::{Channel, Reason};
 use crate::{
     error, native::resource_id, Action, Backend, BackendResource, Button, Direction,
     PointerModifier, Resource, Result, PAGE_ACTIONS, TAB_ACTIONS,
@@ -758,12 +759,21 @@ struct ElementScope {
 struct BrowserInput {
     instance: String,
     headless: bool,
+    /// The browser's main process, which its windows belong to.
+    process: Option<u32>,
 }
 
 #[derive(Clone)]
 struct SecretFrame {
     loader: Value,
     nodes: BTreeSet<i64>,
+}
+
+/// The main process among those a browser reports as its own.
+fn browser_process(answer: &Value) -> Option<u32> {
+    let processes = answer["processInfo"].as_array()?;
+    let main = processes.iter().find(|one| one["type"] == "browser")?;
+    u32::try_from(main["id"].as_u64()?).ok()
 }
 
 /// Only the browser process's own command line establishes isolation; a
@@ -786,6 +796,112 @@ fn verified_headless(command_line: &Value) -> bool {
                 "--headless" | "--headless=new" | "--headless=old"
             )
         })
+}
+
+/// Whether an action on this element is pointer input the browser sends. A
+/// plain DOM click works in any frame. Canvas handlers usually need pointer
+/// down/up; those and explicit gestures use trusted input.
+fn trusted_pointer(node: &Value, action: &Action) -> bool {
+    match action {
+        Action::Click { .. } => {
+            node["tag"] == "canvas" || node["surface"] == "closed_shadow" || !action.plain_click()
+        }
+        Action::ClickObject { .. }
+        | Action::Scroll { .. }
+        | Action::Hover { .. }
+        | Action::Drag { .. } => true,
+        _ => false,
+    }
+}
+
+/// How a browser window behind the person's own carries out an action.
+///
+/// Tried beside a person typing in another window (tests/background_e2e.rs):
+/// the browser raises its window for any pointer button it is sent, a tap
+/// included, and for a tab that opens in front, but not for keys, the wheel or
+/// a resting pointer. A dialog that closes hands the focus back to its window.
+fn in_background(node: &Value, action: &Action) -> std::result::Result<Channel, Reason> {
+    match action {
+        Action::Click {
+            hold_ms: None,
+            input_timing: None,
+            ..
+        } => Ok(Channel::Page),
+        Action::Key { keys, .. } if uses_clipboard(keys) => Err(Reason::SharedClipboard),
+        Action::Key { keys, .. } if opens_something(node, keys) => Err(Reason::UnverifiedAction),
+        Action::Key { .. }
+        | Action::TypeText { .. }
+        | Action::Scroll {
+            input_timing: None, ..
+        }
+        | Action::Hover { .. } => Ok(Channel::PageInput),
+        Action::Focus {}
+        | Action::Fill { .. }
+        | Action::SecretInput { .. }
+        | Action::Select { .. }
+        | Action::Check { .. }
+        | Action::Navigate { .. }
+        | Action::Back {}
+        | Action::Forward {}
+        | Action::Reload {}
+        | Action::OpenTab { .. }
+        | Action::ClosePage {}
+        | Action::Upload { .. }
+        | Action::Emulate { .. }
+        | Action::ClearSiteData {} => Ok(Channel::Page),
+        // Windows leaves the focus where it is when a window in the back goes.
+        Action::Accept { .. } | Action::Dismiss {} if cfg!(windows) => Ok(Channel::Page),
+        Action::ActivatePage {}
+        | Action::Accept { .. }
+        | Action::Dismiss {}
+        | Action::Click { .. }
+        | Action::Drag { .. } => Err(Reason::RequiresForeground),
+        _ => Err(Reason::UnverifiedAction),
+    }
+}
+
+/// Whether these keys press a link, a button or a list instead of writing. The
+/// page takes them for the person's own, so what opens then opens in front;
+/// a click made by the page does not.
+fn opens_something(node: &Value, keys: &[String]) -> bool {
+    let presses = ["enter", "return", "space", "alt", "f4"];
+    let pressed = keys
+        .iter()
+        .any(|key| presses.iter().any(|name| key.eq_ignore_ascii_case(name)));
+    pressed
+        && (matches!(node["role"].as_str(), Some("link" | "button"))
+            || matches!(node["tag"].as_str(), Some("a" | "button" | "select")))
+}
+
+/// Whether a chord copies, cuts or pastes: through the person's clipboard. On
+/// Linux, selecting text alone takes what a middle click pastes from them.
+fn uses_clipboard(keys: &[String]) -> bool {
+    let has = |names: &[&str]| {
+        keys.iter()
+            .any(|key| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
+    };
+    let command = has(&["ctrl", "control", "meta", "cmd", "command", "win"]);
+    let selects = command && has(&["a"])
+        || has(&["shift"])
+            && has(&[
+                "left",
+                "right",
+                "up",
+                "down",
+                "arrowleft",
+                "arrowright",
+                "arrowup",
+                "arrowdown",
+                "home",
+                "end",
+                "pageup",
+                "pagedown",
+                "page_up",
+                "page_down",
+            ]);
+    command && has(&["c", "x", "v", "insert"])
+        || has(&["shift"]) && has(&["insert", "delete"])
+        || cfg!(target_os = "linux") && selects
 }
 
 fn browser_input_keys(snapshot: &Value) -> Result<Vec<String>> {
@@ -1356,6 +1472,10 @@ impl BrowserBackend {
                 .command("Browser.getBrowserCommandLine", json!({}))
                 .ok()
                 .is_some_and(|command_line| verified_headless(&command_line));
+            let process = client
+                .command("SystemInfo.getProcessInfo", json!({}))
+                .ok()
+                .and_then(|answer| browser_process(&answer));
             let mut known = self.input_identity.lock().unwrap();
             // Process arguments are immutable. A transient query failure on
             // reconnect cannot revoke already established isolation.
@@ -1363,7 +1483,11 @@ impl BrowserBackend {
                 || known
                     .as_ref()
                     .is_some_and(|old| old.instance == instance && old.headless);
-            *known = Some(BrowserInput { instance, headless });
+            *known = Some(BrowserInput {
+                instance,
+                headless,
+                process,
+            });
             client.filter_events(&[DOWNLOAD_BEGIN, DOWNLOAD_PROGRESS], &[]);
             self.downloads.lock().unwrap().lost += 1;
             *slot = Some(client);
@@ -1431,12 +1555,39 @@ impl BrowserBackend {
     }
 
     /// Open, front or close a tab after the observed document was confirmed.
-    fn tab(&self, page_id: &str, action: &Action, deadline: Instant) -> Result<Value> {
+    /// The tab a link asked for, where the page left opening it to us.
+    fn opened_behind(
+        &self,
+        page_id: &str,
+        clicked: &Value,
+        context: &crate::Context,
+    ) -> Option<Result<Value>> {
+        let url = clicked["open_behind"].as_str()?.to_owned();
+        Some(context.remaining().and_then(|left| {
+            self.tab(
+                page_id,
+                &Action::OpenTab { url },
+                true,
+                Instant::now() + left,
+            )
+        }))
+    }
+
+    fn tab(
+        &self,
+        page_id: &str,
+        action: &Action,
+        behind: bool,
+        deadline: Instant,
+    ) -> Result<Value> {
         let unknown = |e: AutomationError| e.with_effect("unknown");
         self.with_browser(deadline, |client| match action {
             Action::OpenTab { url } => {
-                let created = command(client, "Target.createTarget", json!({"url": url}))
-                    .map_err(unknown)?;
+                let mut params = json!({"url": url});
+                if behind {
+                    params["background"] = json!(true);
+                }
+                let created = command(client, "Target.createTarget", params).map_err(unknown)?;
                 let id = created["targetId"].as_str().ok_or_else(|| {
                     error("BROWSER.BAD_RESULT", "the browser named no new page").with_effect("unknown")
                 })?;
@@ -2595,6 +2746,21 @@ impl Backend for BrowserBackend {
     fn lease_keys(&self, snapshot: &Value) -> Result<Vec<String>> {
         browser_input_keys(snapshot)
     }
+    fn background(
+        &self,
+        snapshot: &Value,
+        node: &Value,
+        action: &Action,
+    ) -> std::result::Result<Channel, Reason> {
+        // A browser without windows has nothing to disturb anyone with.
+        if snapshot["metadata"]["headless_input"] == true {
+            return Ok(Channel::Page);
+        }
+        in_background(node, action)
+    }
+    fn process_id(&self, _snapshot: &Value, _node: &Value) -> Option<u32> {
+        self.input_identity.lock().unwrap().as_ref()?.process
+    }
     fn name(&self) -> &str {
         PROVIDER
     }
@@ -3125,17 +3291,9 @@ impl BrowserBackend {
                 "node does not support this browser operation",
             ));
         }
-        // A plain DOM click works in any frame. Canvas handlers usually need
-        // pointer down/up; those and explicit gestures use trusted input.
-        let trusted = match action {
-            Action::Click { .. } => {
-                node["tag"] == "canvas"
-                    || node["surface"] == "closed_shadow"
-                    || !action.plain_click()
-            }
-            Action::Scroll { .. } | Action::Hover { .. } | Action::Drag { .. } => true,
-            _ => false,
-        };
+        let trusted = trusted_pointer(node, action);
+        // A window nobody sees may be used like any other.
+        let behind = action_context.in_background() && !input.headless;
         if self.downloads.lock().unwrap().launched {
             // A click may start a download: make sure it lands in the session directory.
             let _ = self.with_browser(Instant::now() + action_context.remaining()?, |_| Ok(()));
@@ -3169,7 +3327,8 @@ impl BrowserBackend {
             }
             // Trusted pointer input is addressed to the page; the owner
             // elements of enclosing frames are brought into view first.
-            let route=if trusted {Route::to(state,frame_id,&context)?} else {Route::default()};
+            let pressed_by_page=behind && trusted && matches!(action,Action::Click {..});
+            let route=if trusted && !pressed_by_page {Route::to(state,frame_id,&context)?} else {Route::default()};
             if let Action::Drag {to,fraction,to_fraction,button,modifiers,hold_ms,path,input_timing:_}=action {
                 if !path.is_empty() && node["tag"]!="canvas" && node["surface"]!="closed_shadow" {return Err(error("CONTROL.ACTION_UNSUPPORTED","browser drag paths require an observed canvas or closed-shadow surface"));}
                 let observed=|node_id:&str,fraction:&Option<crate::Fraction>,action:Value|{let mut args=json!({"document_token":snapshot["document_token"],"observation":snapshot["snapshot_id"],"node_id":node_id,"action":action,"frame_id":frame_id,"loader_id":meta["loader_id"]});if let Some(f)=fraction{args["fraction"]=json!({"fx":f.fx,"fy":f.fy});}args};
@@ -3186,6 +3345,18 @@ impl BrowserBackend {
                 Action::Check {checked}=>args["checked"]=json!(checked),
                 Action::Click {fraction:Some(f),..}|Action::Scroll {fraction:Some(f),..}|Action::Hover {fraction:Some(f),..}=>args["fraction"]=json!({"fx":f.fx,"fy":f.fy}),
                 _=>{}
+            }
+            args["behind"]=json!(behind);
+            if pressed_by_page {
+                if let Action::Click {button,count,modifiers,..}=action {
+                    args["button"]=json!(button.unwrap_or(Button::Left));
+                    args["count"]=json!(count.unwrap_or(1));
+                    args["modifiers"]=json!(modifiers);
+                }
+                context.check_input(client)?;
+                action_context.commit()?;
+                let result=checked(eval(client,&context,format!("globalThis.__aadControlV1.press({args})")).map_err(|e|e.with_effect("unknown"))?)?;
+                return self.opened_behind(page_id,&result,action_context).unwrap_or(Ok(result));
             }
             if trusted {
                 if guard.is_some() { args["noscroll"]=json!(true); }
@@ -3208,12 +3379,22 @@ impl BrowserBackend {
                 checked(eval(client,&context,format!("globalThis.__aadControlV1.confirm({args})"))?)?;
                 context.check_input(client)?;
                 action_context.commit()?;
-                return self.tab(page_id,action,Instant::now()+action_context.remaining()?);
+                return self.tab(page_id,action,behind,Instant::now()+action_context.remaining()?);
             }
             if PAGE_ACTIONS.contains(&action.name()) {
                 return page(client,&context,&args,action,action_context);
             }
             if matches!(action,Action::Key {..}|Action::TypeText {..}) {
+                if behind {
+                    // Keys sent to a page reach it whichever window is in
+                    // front; this tells the page that it has the focus. It
+                    // stays so for as long as the session looks at the page:
+                    // losing the focus after each action would close the
+                    // suggestions a field just opened.
+                    for session in [None,context.session.as_deref()] {
+                        run(client,session,"Emulation.setFocusEmulationEnabled",json!({"enabled":true}))?;
+                    }
+                }
                 keyboard(client,&context,&args,action,action_context)
             } else {
                 // Verification and DOM activation/fill happen in one JS turn in
@@ -3221,6 +3402,9 @@ impl BrowserBackend {
                 context.check_input(client)?;
                 action_context.commit()?;
                 let mut result=checked(eval(client,&context,format!("globalThis.__aadControlV1.act({args},{capture})")).map_err(|e|e.with_effect("unknown"))?)?;
+                if let Some(opened) = self.opened_behind(page_id,&result,action_context) {
+                    return opened;
+                }
                 if let Some(source) = download_source {
                     *source = result.as_object_mut()
                         .and_then(|result| result.remove("download_source"))
