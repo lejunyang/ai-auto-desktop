@@ -263,6 +263,36 @@ fn atspi_role_name(role: atspi::Role) -> &'static str {
     }
 }
 
+/// GTK 4.8 reports SENSITIVE for usable widgets but omits ENABLED, and its
+/// children usually omit SHOWING. Read Visible+Sensitive as usable only where
+/// that mapping was verified: GTK 4.8 on X11, and GTK 4 on Wayland.
+fn gtk4_semantic_states(
+    toolkit: Option<&str>,
+    version: &str,
+    wayland: bool,
+    states: Option<atspi::StateSet>,
+) -> bool {
+    let verified = if wayland {
+        version.starts_with("4.")
+    } else {
+        version == "4.8" || version.starts_with("4.8.")
+    };
+    toolkit == Some("GTK")
+        && verified
+        && states.is_some_and(|s| s.contains(State::Visible) && s.contains(State::Sensitive))
+}
+
+/// GTK 4.8 gives a masked single-line GtkEntry the same Text role, states and
+/// interfaces as a plain one; only MultiLine proves an ordinary text editor.
+fn gtk4_multiline_editor(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
+    native_role == atspi::Role::Text
+        && states.is_some_and(|s| {
+            s.contains(State::Editable)
+                && s.contains(State::MultiLine)
+                && !s.contains(State::ReadOnly)
+        })
+}
+
 fn canonical_role(native_role: atspi::Role, role_name: &str) -> String {
     // Qt 5 GetRoleName reports the base EditableText role ("text") even when
     // GetRole correctly returns PasswordText. The numeric protocol role is
@@ -1044,13 +1074,14 @@ impl LinuxBackend {
         let actionable = states.is_none_or(|states| {
             states.contains(State::Enabled) && states.contains(State::Sensitive)
         });
-        // GTK 4.8 reports sensitivity for enabled widgets but omits ENABLED.
         // Qualify only the target-addressed operations for which we can prove
         // the role. In particular a masked GtkEntry can have the Text role.
-        let gtk4_semantic = toolkit == Some("GTK")
-            && toolkit_version.starts_with("4.")
-            && crate::wayland_portal::is_wayland_session()
-            && states.is_some_and(|s| s.contains(State::Visible) && s.contains(State::Sensitive));
+        let gtk4_semantic = gtk4_semantic_states(
+            toolkit,
+            toolkit_version,
+            crate::wayland_portal::is_wayland_session(),
+            states,
+        );
         let mut actions = Vec::new();
         if actionable
             && states.is_none_or(|states| states.contains(State::Focusable))
@@ -1064,13 +1095,7 @@ impl LinuxBackend {
         {
             actions.push("invoke".into());
         }
-        let gtk4_editor = gtk4_semantic
-            && native_role == atspi::Role::Text
-            && states.is_some_and(|s| {
-                s.contains(State::Editable)
-                    && s.contains(State::MultiLine)
-                    && !s.contains(State::ReadOnly)
-            });
+        let gtk4_editor = gtk4_semantic && gtk4_multiline_editor(native_role, states);
         if (actionable || gtk4_editor) && interfaces.contains(Interface::EditableText) && !protected
         {
             actions.push("set_text".into());
@@ -4729,6 +4754,85 @@ mod capture_tests {
             .into_iter()
             .collect()
         )));
+    }
+
+    #[test]
+    fn gtk4_semantic_states_cover_verified_x11_and_wayland_releases_only() {
+        let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
+        // GTK 4.8.3 on X11 and Wayland: Sensitive+Visible, no Enabled/Showing.
+        let gtk48 = set(&[State::Sensitive, State::Visible, State::Focusable]);
+        assert!(gtk4_semantic_states(Some("GTK"), "4.8.3", false, gtk48));
+        assert!(gtk4_semantic_states(Some("GTK"), "4.8", false, gtk48));
+        assert!(gtk4_semantic_states(Some("GTK"), "4.8.3", true, gtk48));
+        // X11 mappings of other releases are unverified; Wayland keeps 4.x.
+        for version in ["4.10.1", "4.80.0", "4.", "", "5.0.0"] {
+            assert!(!gtk4_semantic_states(Some("GTK"), version, false, gtk48));
+        }
+        assert!(gtk4_semantic_states(Some("GTK"), "4.10.1", true, gtk48));
+        // A disabled widget drops Sensitive; hidden ones drop Visible.
+        let disabled = set(&[State::Visible, State::Focusable]);
+        let hidden = set(&[State::Sensitive]);
+        for wayland in [false, true] {
+            assert!(!gtk4_semantic_states(
+                Some("GTK"),
+                "4.8.3",
+                wayland,
+                disabled
+            ));
+            assert!(!gtk4_semantic_states(Some("GTK"), "4.8.3", wayland, hidden));
+            assert!(!gtk4_semantic_states(Some("GTK"), "4.8.3", wayland, None));
+            // GTK 3 reports toolkit "gtk" and keeps its Enabled-based rule.
+            assert!(!gtk4_semantic_states(Some("gtk"), "4.8.3", wayland, gtk48));
+            assert!(!gtk4_semantic_states(Some("Qt"), "4.8.3", wayland, gtk48));
+        }
+    }
+
+    #[test]
+    fn gtk4_editor_requires_an_editable_multiline_text_role() {
+        let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
+        let editor = set(&[State::Editable, State::MultiLine, State::Sensitive]);
+        assert!(gtk4_multiline_editor(atspi::Role::Text, editor));
+        // A masked GtkEntry is a single-line Text node indistinguishable from
+        // a plain one; GtkPasswordEntry has its own protected role.
+        let single = set(&[State::Editable, State::Sensitive, State::Visible]);
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, single));
+        assert!(!gtk4_multiline_editor(atspi::Role::PasswordText, editor));
+        assert!(!gtk4_multiline_editor(atspi::Role::Entry, editor));
+        let read_only = set(&[State::Editable, State::MultiLine, State::ReadOnly]);
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, read_only));
+        let not_editable = set(&[State::MultiLine, State::Sensitive]);
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, not_editable));
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, None));
+    }
+
+    #[test]
+    fn gtk48_single_line_entries_never_qualify_for_semantic_set_text() {
+        // GTK 4.8.3 (private Xvfb): a plain GtkEntry and a set_visibility(false)
+        // GtkEntry both report Text with these states, the same interfaces and
+        // the same "activate" action; only GtkPasswordEntry reports PasswordText.
+        let entry = [
+            State::Editable,
+            State::Focusable,
+            State::Sensitive,
+            State::Visible,
+        ]
+        .into_iter()
+        .collect::<atspi::StateSet>();
+        for wayland in [false, true] {
+            assert!(gtk4_semantic_states(
+                Some("GTK"),
+                "4.8.3",
+                wayland,
+                Some(entry)
+            ));
+            for role in [atspi::Role::Text, atspi::Role::PasswordText] {
+                assert!(!gtk4_multiline_editor(role, Some(entry)));
+            }
+        }
+        assert_eq!(
+            canonical_role(atspi::Role::PasswordText, "password text"),
+            "password_text"
+        );
     }
 
     #[test]
