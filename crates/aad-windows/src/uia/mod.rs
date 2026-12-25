@@ -7,6 +7,7 @@
 
 pub use aad_desktop::*;
 
+mod beside;
 pub mod observer_win;
 pub mod windows;
 

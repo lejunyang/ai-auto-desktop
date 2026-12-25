@@ -14,6 +14,7 @@ use crate::backend::{
     ensure_input_active, Backend, CaptureLimits, DriverError, ElementInput, InputControl, Pixels,
     PointerButton, PointerGesture, Result, ScrollDirection, ScrollSpec, SnapshotStore,
 };
+use crate::background::BackgroundInput;
 use crate::capture::{self, CapturedEvent};
 use crate::model::{Locator, Node, Snapshot, Target, NODE_ACTIONS, OUTLINE_BUDGET};
 use crate::observe_session::ObserveManager;
@@ -45,6 +46,7 @@ pub const WRITE_ACTIONS: &[&str] = &[
     "close_window",
     "activate",
     "paste",
+    "background_input",
     "global_key",
 ];
 
@@ -170,7 +172,7 @@ impl UiaDriver {
             }
             "focus" | "invoke" | "set_value" | "type_text" | "pointer_click" | "key_chord"
             | "pointer_gesture" | "drag" | "minimize" | "maximize" | "restore" | "close_window"
-            | "activate" | "paste" | "secret_input" => {
+            | "activate" | "paste" | "secret_input" | "background_input" => {
                 self.act(action, &args, deadline, cancellation)
             }
             "watch" => self.watch(&args),
@@ -648,7 +650,10 @@ impl UiaDriver {
         ensure_input_active(deadline, Some(&cancellation.shared_flag()))?;
 
         if node.states.protected == Some(true)
-            && matches!(action, "set_value" | "type_text" | "key_chord" | "paste")
+            && matches!(
+                action,
+                "set_value" | "type_text" | "key_chord" | "paste" | "background_input"
+            )
         {
             return Err(DriverError::new(
                 "DRIVER.PROTECTED_ELEMENT",
@@ -656,9 +661,19 @@ impl UiaDriver {
             ));
         }
 
+        let background = match action {
+            "background_input" => Some(crate::background::parse(args)?),
+            _ => None,
+        };
         // Refuse an action the element does not actually support, rather than
         // letting the backend fail in a less legible way.
-        if !node.actions.iter().any(|name| name == action) {
+        let needed = match background {
+            Some(BackgroundInput::Text(_)) => "type_text",
+            Some(BackgroundInput::Key(_)) => "key_chord",
+            Some(BackgroundInput::Scroll(_)) => "pointer_gesture",
+            None => action,
+        };
+        if !node.actions.iter().any(|name| name == needed) {
             return Err(DriverError::new(
                 "DRIVER.ACTION_UNSUPPORTED",
                 format!("the element does not support {action:?}"),
@@ -675,6 +690,24 @@ impl UiaDriver {
             self.backend
                 .element_input_controlled(&window_id, &node, action, &control)
         };
+        if let Some(asked) = background {
+            if matches!(asked, BackgroundInput::Text(text) if text.chars().count() > MAX_TYPE_TEXT_CHARS)
+            {
+                return Err(DriverError::invalid(format!(
+                    "text exceeds {MAX_TYPE_TEXT_CHARS} characters"
+                )));
+            }
+            let sent = self
+                .backend
+                .background_input(&window_id, &node, asked, &control)?;
+            return Ok(json!({
+                "applied": true,
+                "action": action,
+                "node_id": node.node_id,
+                "window_id": window_id,
+                "sent": sent,
+            }));
+        }
         match action {
             "secret_input" => {
                 let text = args
@@ -1475,6 +1508,15 @@ fn action_contracts() -> Map<String, Value> {
         "key_chord".into(),
         write(
             "Press a key combination on the focused element, e.g. Ctrl+C or F5.",
+            "input",
+            "medium",
+            "non_idempotent",
+        ),
+    );
+    actions.insert(
+        "background_input".into(),
+        write(
+            "Send text, one key or a scroll to one control only, without the focus or the pointer.",
             "input",
             "medium",
             "non_idempotent",

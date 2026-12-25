@@ -307,6 +307,15 @@ fn rebuild_children(nodes: &mut [Node]) {
 }
 
 impl Backend for WindowsUiaBackend {
+    fn background_input(
+        &self,
+        window_id: &str,
+        node: &Node,
+        input: aad_desktop::background::BackgroundInput<'_>,
+        control: &InputControl,
+    ) -> Result<serde_json::Value> {
+        super::beside::send(self, window_id, node, input, control)
+    }
     fn element_input_controlled(
         &self,
         window_id: &str,
@@ -1188,7 +1197,11 @@ impl WindowsUiaBackend {
         Ok(None)
     }
 
-    fn require(&self, window_id: &str, node: &Node) -> Result<IUIAutomationElement> {
+    pub(super) fn automation(&self) -> &IUIAutomation {
+        &self.automation
+    }
+
+    pub(super) fn require(&self, window_id: &str, node: &Node) -> Result<IUIAutomationElement> {
         self.locate(window_id, node)?
             .ok_or_else(|| DriverError::stale("the element is no longer present in the window"))
     }
@@ -2057,7 +2070,7 @@ unsafe extern "system" fn collect_window(handle: HWND, param: LPARAM) -> BOOL {
     TRUE
 }
 
-fn parse_window_id(window_id: &str) -> Result<HWND> {
+pub(super) fn parse_window_id(window_id: &str) -> Result<HWND> {
     let raw = window_id.strip_prefix("hwnd:").unwrap_or(window_id);
     raw.parse::<isize>()
         .map(|value| HWND(value as *mut std::ffi::c_void))
