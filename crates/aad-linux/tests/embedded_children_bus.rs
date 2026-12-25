@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use zbus::zvariant::OwnedObjectPath;
 
 const SNAPSHOT: &str = "desktop.linux_atspi.snapshot@1";
+const APPLICATIONS: &str = "desktop.linux_atspi.list_applications@1";
 const NULL: &str = "/org/a11y/atspi/null";
 
 /// One accessible object. Children are `(bus, path)`; an empty bus means the
@@ -30,6 +31,8 @@ struct Node {
     by_index: Vec<(String, String)>,
     index_delay: Duration,
     index_called: Option<Arc<AtomicBool>>,
+    /// Answers nothing about itself, as a frozen application.
+    stuck: bool,
 }
 
 struct Accessible {
@@ -50,7 +53,10 @@ impl Accessible {
 #[zbus::interface(name = "org.a11y.atspi.Accessible")]
 impl Accessible {
     #[zbus(property)]
-    fn name(&self) -> String {
+    async fn name(&self) -> String {
+        if self.node.stuck {
+            async_io::Timer::after(Duration::from_secs(30)).await;
+        }
         self.node.name.clone()
     }
     #[zbus(property)]
@@ -255,7 +261,7 @@ fn embedded_children_are_read_by_index_within_the_deadline_and_cancellation() {
         listed: applications.to_vec(),
         ..Node::default()
     };
-    let _registry = serve(
+    let registry_bus = serve(
         &[("/org/a11y/atspi/accessible/root", registry)],
         Some("org.a11y.atspi.Registry"),
     );
@@ -335,4 +341,65 @@ fn embedded_children_are_read_by_index_within_the_deadline_and_cancellation() {
         "{:?}",
         returned.duration_since(cancelled_at)
     );
+
+    // One application stops answering. The others stay as quick to reach.
+    let stuck = serve(
+        &[(
+            "/app",
+            Node {
+                name: "Stuck".into(),
+                role: frame,
+                stuck: true,
+                ..Node::default()
+            },
+        )],
+        None,
+    );
+    let bus = |of: &zbus::blocking::Connection| of.unique_name().unwrap().to_string();
+    let listed = [
+        vec![(bus(&stuck), "/app".to_string())],
+        applications.to_vec(),
+    ]
+    .concat();
+    let root = "/org/a11y/atspi/accessible/root";
+    let server = registry_bus.object_server();
+    assert!(server.remove::<Accessible, _>(root).unwrap());
+    let node = Node {
+        child_count: listed.len() as i32,
+        listed: listed.clone(),
+        ..Node::default()
+    };
+    let own = bus(&registry_bus);
+    server.at(root, Accessible { node, own }).unwrap();
+    let read = |operation: &str, input: Value, timeout: u64| {
+        let started = Instant::now();
+        let result = provider.invoke(operation, input, Some(Duration::from_millis(timeout)));
+        (result, started.elapsed())
+    };
+    let of = |selector: Value| json!({"application": selector, "max_nodes": 50});
+
+    // The list is complete, and tells which one did not say its name.
+    for (timeout, limit) in [(10_000, 4_000), (1_000, 1_000)] {
+        let (list, took) = read(APPLICATIONS, json!({}), timeout);
+        let list = list.unwrap();
+        eprintln!("list with {timeout} ms: {took:?}");
+        let list = list["applications"].as_array().unwrap();
+        assert_eq!(list.len(), listed.len(), "{list:#?}");
+        assert_eq!(list[0]["bus_name"], bus(&stuck));
+        assert_eq!(list[0]["name"], Value::Null);
+        assert!(list[0]["process_id"].is_u64());
+        assert_eq!(list[1]["name"], "Embedded");
+        assert!(took < Duration::from_millis(limit), "{took:?}");
+    }
+    let (healthy, took) = read(SNAPSHOT, of(json!({"bus_name": bus(&embedded)})), 10_000);
+    assert_eq!(paths(&healthy.unwrap()).len(), 2);
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // Asked for by a name it did not answer to, it may still be the one meant.
+    for selector in [json!({"bus_name": bus(&stuck)}), json!({"name": "Embedded"})] {
+        let (refused, took) = read(SNAPSHOT, of(selector), 10_000);
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.details["application_responding"], false, "{refused:?}");
+        assert_eq!(refused.details["bus_name"], bus(&stuck));
+        assert!(took < Duration::from_secs(4), "{took:?}");
+    }
 }

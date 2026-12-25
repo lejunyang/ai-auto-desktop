@@ -639,33 +639,14 @@ impl LinuxBackend {
         .ok()
     }
 
-    fn application_info(
+    /// What an application says of itself, and why some of it is missing if it
+    /// stopped answering by `until`.
+    async fn read_application(
         &self,
         target: &NativeRef,
-        deadline: Instant,
-    ) -> Result<Map<String, Value>, AutomationError> {
-        remaining(deadline, false)?;
-        let accessible = self.accessible(target)?;
-        let name = zbus::block_on(accessible.name()).ok();
-        let locale = zbus::block_on(accessible.locale()).ok();
-        let application = ApplicationProxy::builder(self.connection.inner())
-            .destination(target.bus_name.as_str())
-            .and_then(|builder| builder.path(target.object_path.as_str()))
-            .map(|builder| builder.cache_properties(zbus::proxy::CacheProperties::No));
-        let (toolkit_name, toolkit_version, atspi_version, application_id) = match application {
-            Ok(builder) => match zbus::block_on(builder.build()) {
-                Ok(proxy) => (
-                    zbus::block_on(proxy.toolkit_name()).ok(),
-                    zbus::block_on(proxy.version()).ok(),
-                    zbus::block_on(proxy.atspi_version()).ok(),
-                    zbus::block_on(proxy.id()).ok(),
-                ),
-                Err(_) => (None, None, None, None),
-            },
-            Err(_) => (None, None, None, None),
-        };
-        remaining(deadline, false)?;
-        let process_id = self.process_id(&target.bus_name);
+        until: Instant,
+    ) -> (Map<String, Value>, Option<AutomationError>) {
+        let process_id = self.process_id_async(&target.bus_name).await;
         // The executable's file name, as desktop launch matches a new window
         // of the same program when a launcher hands over to another process.
         let process_name = process_id.and_then(|pid| {
@@ -673,35 +654,79 @@ impl LinuxBackend {
                 .ok()
                 .and_then(|path| path.file_name()?.to_str().map(str::to_string))
         });
-        Ok(Map::from_iter([
+        let mut asked = Asked { until, silent: false };
+        let (mut name, mut locale) = (None, None);
+        if let Ok(accessible) = self.accessible_async(target).await {
+            name = asked.read(accessible.name()).await;
+            locale = asked.read(accessible.locale()).await;
+        }
+        let application = ApplicationProxy::builder(self.connection.inner())
+            .destination(target.bus_name.as_str())
+            .and_then(|builder| builder.path(target.object_path.as_str()))
+            .map(|builder| builder.cache_properties(zbus::proxy::CacheProperties::No));
+        let application = match application {
+            Ok(builder) => builder.build().await.ok(),
+            Err(_) => None,
+        };
+        let (mut toolkit_name, mut toolkit_version) = (None, None);
+        let (mut atspi_version, mut application_id) = (None, None);
+        if let Some(proxy) = application {
+            toolkit_name = asked.read(proxy.toolkit_name()).await;
+            toolkit_version = asked.read(proxy.version()).await;
+            atspi_version = asked.read(proxy.atspi_version()).await;
+            application_id = asked.read(proxy.id()).await;
+        }
+        let info = Map::from_iter([
             ("bus_name".into(), json!(target.bus_name)),
             ("object_path".into(), json!(target.object_path)),
             ("name".into(), optional_text(name)),
-            (
-                "process_id".into(),
-                process_id.map_or(Value::Null, |value| json!(value)),
-            ),
+            ("process_id".into(), json!(process_id)),
             ("process_name".into(), optional_text(process_name)),
             ("toolkit_name".into(), optional_text(toolkit_name)),
             ("toolkit_version".into(), optional_text(toolkit_version)),
             ("atspi_version".into(), optional_text(atspi_version)),
-            (
-                "application_id".into(),
-                application_id.map_or(Value::Null, |value| json!(value)),
-            ),
+            ("application_id".into(), json!(application_id)),
             ("locale".into(), optional_text(locale)),
-        ]))
+        ]);
+        let silent = asked.silent.then(|| {
+            native_failure("Application properties", target, "timed out")
+                .with_detail("application_responding", json!(false))
+        });
+        (info, silent)
+    }
+
+    fn application_info(
+        &self,
+        target: &NativeRef,
+        deadline: Instant,
+    ) -> Result<Map<String, Value>, AutomationError> {
+        let read = async { Ok(self.read_application(target, deadline).await) };
+        Ok(self.bounded_read(deadline, read)?.0)
+    }
+
+    /// Reads the applications side by side, so that one which does not answer
+    /// costs its own wait only, and leaves some of the time for the caller.
+    fn read_applications(
+        &self,
+        targets: &[NativeRef],
+        deadline: Instant,
+    ) -> Result<Vec<(Map<String, Value>, Option<AutomationError>)>, AutomationError> {
+        let left = remaining(deadline, false)?;
+        let until = deadline - (left / 5).min(Duration::from_millis(200));
+        let reads = targets
+            .iter()
+            .map(|target| self.read_application(target, until));
+        let reads = side_by_side(reads.collect());
+        self.bounded_read(deadline, async { Ok(reads.await) })
     }
 
     fn applications(&self, deadline: Instant) -> Result<Vec<ApplicationEntry>, AutomationError> {
-        let mut result = Vec::new();
-        for target in self.children(&Self::root_ref(), deadline)? {
-            remaining(deadline, false)?;
-            if let Ok(info) = self.application_info(&target, deadline) {
-                result.push((target, info));
-            }
-        }
-        Ok(result)
+        let targets = self.children(&Self::root_ref(), deadline)?;
+        let read = self.read_applications(&targets, deadline)?;
+        Ok(targets
+            .into_iter()
+            .zip(read.into_iter().map(|(info, _)| info))
+            .collect())
     }
 
     fn resolve_application(
@@ -709,26 +734,51 @@ impl LinuxBackend {
         selector: &Map<String, Value>,
         deadline: Instant,
     ) -> Result<(NativeRef, Map<String, Value>), AutomationError> {
-        let candidates = self
-            .applications(deadline)?
-            .into_iter()
-            .filter(|(_, info)| {
-                selector
-                    .iter()
-                    .all(|(key, value)| info.get(key) == Some(value))
-            })
-            .collect::<Vec<_>>();
-        match candidates.as_slice() {
-            [one] => Ok(one.clone()),
-            [] => Err(driver_error(
-                "DRIVER.NOT_FOUND",
-                "application selector matched no AT-SPI application",
-            )),
-            many => Err(driver_error(
+        // What the bus itself knows needs no answer from an application, so a
+        // stuck one holds up only the selectors that could mean it.
+        let mut targets = self.children(&Self::root_ref(), deadline)?;
+        let excluded = |key: &str, actual: Value| {
+            selector.get(key).is_some_and(|wanted| *wanted != actual)
+        };
+        targets.retain(|target| {
+            !excluded("bus_name", json!(target.bus_name))
+                && !excluded("object_path", json!(target.object_path))
+                && !(selector.contains_key("process_id")
+                    && excluded("process_id", json!(self.process_id(&target.bus_name))))
+        });
+        let (mut matched, mut unanswered) = (Vec::new(), None);
+        for (target, (info, silent)) in targets
+            .iter()
+            .zip(self.read_applications(&targets, deadline)?)
+        {
+            let differs = selector.iter().any(|(key, wanted)| {
+                let actual = info.get(key);
+                let unread = silent.is_some() && actual.is_some_and(Value::is_null);
+                actual != Some(wanted) && !unread
+            });
+            if differs {
+                continue;
+            }
+            match silent {
+                // It may be the one that was meant: never settle for another.
+                Some(error) => unanswered = unanswered.or(Some(error)),
+                None => matched.push((target.clone(), info)),
+            }
+        }
+        if matched.len() > 1 {
+            return Err(driver_error(
                 "DRIVER.AMBIGUOUS",
                 "application selector matched multiple AT-SPI applications",
             )
-            .with_detail("candidate_count", json!(many.len()))),
+            .with_detail("candidate_count", json!(matched.len())));
+        }
+        match (unanswered, matched.pop()) {
+            (Some(error), _) => Err(error),
+            (None, Some(one)) => Ok(one),
+            (None, None) => Err(driver_error(
+                "DRIVER.NOT_FOUND",
+                "application selector matched no AT-SPI application",
+            )),
         }
     }
 
@@ -3693,6 +3743,60 @@ fn unavailable(
         .with_detail("reason", json!("session_or_bus_unavailable"))
         .with_detail("session", Value::Object(session.clone()))
         .with_detail("cause", json!(error.to_string()))
+}
+
+/// Optional reads from one application. After one goes unanswered the others
+/// are not tried: each would wait as long again.
+struct Asked {
+    until: Instant,
+    silent: bool,
+}
+
+impl Asked {
+    async fn read<T>(
+        &mut self,
+        read: impl std::future::Future<Output = zbus::Result<T>>,
+    ) -> Option<T> {
+        if self.silent {
+            return None;
+        }
+        let late = async {
+            async_io::Timer::at(self.until).await;
+            Err(zbus::Error::InputOutput(Arc::new(
+                std::io::ErrorKind::TimedOut.into(),
+            )))
+        };
+        match futures_lite::future::race(read, late).await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.silent = matches!(&error, zbus::Error::InputOutput(cause)
+                    if cause.kind() == std::io::ErrorKind::TimedOut);
+                None
+            }
+        }
+    }
+}
+
+/// Runs the reads concurrently and returns their results in order.
+async fn side_by_side<T>(reads: Vec<impl std::future::Future<Output = T>>) -> Vec<T> {
+    let mut reads: Vec<_> = reads.into_iter().map(Box::pin).collect();
+    let mut results: Vec<Option<T>> = reads.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        for (read, result) in reads.iter_mut().zip(&mut results) {
+            if result.is_none() {
+                if let std::task::Poll::Ready(value) = read.as_mut().poll(context) {
+                    *result = Some(value);
+                }
+            }
+        }
+        if results.iter().all(Option::is_some) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
 }
 
 fn native_failure(
