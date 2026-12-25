@@ -260,27 +260,7 @@ impl LinuxBackend {
         };
         // The bus connection's method timeout may be longer than the time
         // left for this request. Keep both deadline and cancellation bounded.
-        self.bounded_keyboard_read(deadline, proof)
-    }
-
-    pub(super) fn bounded_keyboard_read<T>(
-        &self,
-        deadline: Instant,
-        proof: impl std::future::Future<Output = Result<T, AutomationError>>,
-    ) -> Result<T, AutomationError> {
-        let interrupted = async {
-            loop {
-                self.check_cancelled(false)?;
-                let left = remaining(deadline, false)?;
-                let delay = if self.cancellation.is_some() {
-                    left.min(ANCHOR_POLL)
-                } else {
-                    left
-                };
-                async_io::Timer::after(delay).await;
-            }
-        };
-        zbus::block_on(futures_lite::future::race(proof, interrupted))
+        self.bounded_read(deadline, proof)
     }
 }
 

@@ -124,7 +124,7 @@ impl LinuxBackend {
         target: &NativeRef,
         deadline: Instant,
     ) -> Result<TextState, AutomationError> {
-        self.bounded_keyboard_read(deadline, async {
+        self.bounded_read(deadline, async {
             self.check_typo_input_method().await?;
             let accessible = self
                 .accessible_async(target)

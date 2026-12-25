@@ -1,5 +1,6 @@
-//! AT-SPI GetActions contains localized labels. Only GetName is the
+//! AT-SPI localized action labels are for display. Only GetName is the
 //! machine-readable action identifier; an empty translation is not an index.
+//! Labels are read per index: WebKitGTK never answers the bulk GetActions.
 use super::*;
 
 const MAX_ACTIONS: usize = 64;
@@ -16,7 +17,7 @@ trait ActionSource {
     fn role(&self) -> Result<atspi::Role, AutomationError>;
     fn count(&self) -> Result<i32, AutomationError>;
     fn name(&self, index: i32) -> Result<String, AutomationError>;
-    fn localized(&self) -> Result<Vec<atspi::Action>, AutomationError>;
+    fn label(&self, index: i32) -> Result<atspi::Action, AutomationError>;
     fn dispatch(&self, index: i32) -> Result<bool, AutomationError>;
 }
 
@@ -35,16 +36,13 @@ fn read(source: &impl ActionSource) -> Result<Vec<NativeAction>, AutomationError
     if count == 0 {
         return Ok(Vec::new());
     }
-    let localized = source.localized()?;
-    if localized.len() != count {
-        return Err(unsupported());
-    }
     let mut result = Vec::with_capacity(count);
-    for (index, label) in localized.into_iter().enumerate() {
-        let name = source.name(index as i32)?;
+    for index in 0..count as i32 {
+        let name = source.name(index)?;
         if name.len() > 128 || name.chars().any(char::is_control) {
             return Err(unsupported());
         }
+        let label = source.label(index)?;
         result.push(NativeAction {
             name,
             localized_name: label.name,
@@ -196,12 +194,23 @@ impl ActionSource for DbusActions<'_> {
         Ok(name)
     }
 
-    fn localized(&self) -> Result<Vec<atspi::Action>, AutomationError> {
+    fn label(&self, index: i32) -> Result<atspi::Action, AutomationError> {
         self.check(false)?;
-        let actions = zbus::block_on(self.backend.action_proxy(self.target)?.get_actions())
-            .map_err(|error| native_failure("Action.GetActions", self.target, error))?;
+        let proxy = self.backend.action_proxy(self.target)?;
+        let name = zbus::block_on(proxy.get_localized_name(index))
+            .map_err(|error| native_failure("Action.GetLocalizedName", self.target, error))?;
         self.check(false)?;
-        Ok(actions)
+        let description = zbus::block_on(proxy.get_description(index))
+            .map_err(|error| native_failure("Action.GetDescription", self.target, error))?;
+        self.check(false)?;
+        let keybinding = zbus::block_on(proxy.get_key_binding(index))
+            .map_err(|error| native_failure("Action.GetKeyBinding", self.target, error))?;
+        self.check(false)?;
+        Ok(atspi::Action {
+            name,
+            description,
+            keybinding,
+        })
     }
 
     fn dispatch(&self, index: i32) -> Result<bool, AutomationError> {
@@ -360,16 +369,12 @@ mod tests {
             }
             Ok(self.names[index as usize].clone())
         }
-        fn localized(&self) -> Result<Vec<atspi::Action>, AutomationError> {
-            Ok(self
-                .localized
-                .iter()
-                .map(|name| atspi::Action {
-                    name: name.clone(),
-                    description: String::new(),
-                    keybinding: String::new(),
-                })
-                .collect())
+        fn label(&self, index: i32) -> Result<atspi::Action, AutomationError> {
+            Ok(atspi::Action {
+                name: self.localized[index as usize].clone(),
+                description: String::new(),
+                keybinding: String::new(),
+            })
         }
         fn dispatch(&self, index: i32) -> Result<bool, AutomationError> {
             self.dispatched.borrow_mut().push(index);
