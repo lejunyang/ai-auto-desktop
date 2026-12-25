@@ -4610,6 +4610,18 @@ fn dialogs_block_the_page_until_accepted_or_dismissed() {
         },
     );
     assert!(accepted.error.is_none(), "{accepted:?}");
+    // The receipt names the answered resource, page, frame and dialog as
+    // observed, and does not echo the prompt answer.
+    let receipt = accepted.data.unwrap();
+    assert_eq!(receipt["resource_id"], main.as_str(), "{receipt}");
+    let answered = &receipt["backend_result"];
+    let observed = &blocked["metadata"];
+    assert_eq!(answered["page_id"], fixture.page_id.as_str(), "{receipt}");
+    for key in ["page_id", "frame_id", "dialog_id"] {
+        assert!(answered[key].is_string(), "{receipt}");
+        assert_eq!(answered[key], observed[key], "{key}: {receipt}");
+    }
+    assert!(!receipt.to_string().contains("Ada"), "{receipt}");
     assert_eq!(status(&observe(&session, &main)), "answer:Ada");
 
     // A confirm: text is refused, dismiss answers false.

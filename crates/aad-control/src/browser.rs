@@ -3220,9 +3220,13 @@ impl BrowserBackend {
             command(&mut page.client, "Page.handleJavaScriptDialog", params)
                 .map_err(|e| e.with_effect("unknown"))?;
             page.dialog = None;
+            // Name what was answered: the tab this connection belongs to, the
+            // observed frame, and the dialog matched above. Never the prompt text.
             Ok(
                 json!({"submitted": true, "native_operation": "Page.handleJavaScriptDialog",
-                "accepted": accept, "dialog_type": dialog["type"]}),
+                "accepted": accept, "dialog_type": dialog["type"],
+                "page_id": page.target.id, "frame_id": meta["frame_id"],
+                "dialog_id": dialog["dialog_id"]}),
             )
         })
     }

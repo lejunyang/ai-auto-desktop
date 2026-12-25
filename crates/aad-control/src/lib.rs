@@ -1830,13 +1830,13 @@ impl Session {
                 if let Some(locator) = verify {
                     let verification = self.wait(&target.resource_id, locator, WaitCondition::Appears, None, observation.max_nodes, None, observation.scope.as_deref(), context);
                     return Ok(match verification {
-                        Ok(evidence) => json!({"submitted": true, "verified": true, "verification": "verified", "evidence": evidence, "backend_result": value}),
-                        Err(failure) => json!({"submitted": true, "verified": false, "verification": if matches!(failure.code.as_str(), "CONTROL.WAIT_TIMEOUT" | "CONTROL.TIMEOUT") { "timeout_unconfirmed" } else { "unconfirmed" }, "diagnostics": self.verification_diagnostics(&target.resource_id), "verification_error": {"code": failure.code, "message": failure.message, "details": failure.details}, "backend_result": value}),
+                        Ok(evidence) => json!({"submitted": true, "resource_id": observation.resource_id, "verified": true, "verification": "verified", "evidence": evidence, "backend_result": value}),
+                        Err(failure) => json!({"submitted": true, "resource_id": observation.resource_id, "verified": false, "verification": if matches!(failure.code.as_str(), "CONTROL.WAIT_TIMEOUT" | "CONTROL.TIMEOUT") { "timeout_unconfirmed" } else { "unconfirmed" }, "diagnostics": self.verification_diagnostics(&target.resource_id), "verification_error": {"code": failure.code, "message": failure.message, "details": failure.details}, "backend_result": value}),
                     });
                 }
                 context.remaining()?;
                 Ok(
-                    json!({"submitted": true, "provider": observation.provider, "operation": action.name(), "backend_result": value, "requires_fresh_observation": true}),
+                    json!({"submitted": true, "provider": observation.provider, "operation": action.name(), "resource_id": observation.resource_id, "backend_result": value, "requires_fresh_observation": true}),
                 )
             }
             Operation::ReadCanvasObjects { target, options } => {
