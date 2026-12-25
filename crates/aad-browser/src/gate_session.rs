@@ -322,16 +322,26 @@ impl ActionTracker {
         thread::sleep(TICK * 3);
         self.gate.upgrade().map_or(self.from, |g| g.cursor())
     }
-    pub fn finish(self, page: &str, end: u64, cancelled: impl Fn() -> bool) -> Vec<Value> {
-        let until = Instant::now() + Duration::from_secs(126);
+    /// The requests the action made that the gate refused, once it has decided
+    /// on all of them; false when `deadline` or a cancellation came first. The
+    /// gate goes on deciding then: a late approval still lets a request out.
+    pub fn finish(
+        self,
+        page: &str,
+        end: u64,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> (bool, Vec<Value>) {
+        // The gate itself gives up on an unanswered decision before this.
+        let until = deadline.min(Instant::now() + Duration::from_secs(126));
         loop {
             let Some(gate) = self.gate.upgrade() else {
-                return Vec::new();
+                return (true, Vec::new());
             };
             let (pending, records) = gate.window(page, self.from, end);
             drop(gate);
             if !pending || cancelled() || Instant::now() >= until {
-                return records;
+                return (!pending, records);
             }
             thread::sleep(TICK * 3);
         }

@@ -1374,12 +1374,40 @@ impl Session {
             (result, tracked)
         };
         if let Some((tracker, page, end)) = tracked {
-            let records = tracker.finish(&page, end, || context.cancellation().is_cancelled());
-            if !records.is_empty() {
-                let mut failure=error("BROWSER.REQUEST_BLOCKED","The request gate blocked a browser request. See blocked_requests for the decision and next step.").with_effect("unknown");
+            let cancelled = || context.cancellation().is_cancelled();
+            let (decided, records) = tracker.finish(&page, end, context.deadline, cancelled);
+            let failure = if !records.is_empty() {
+                Some(error("BROWSER.REQUEST_BLOCKED","The request gate blocked a browser request. See blocked_requests for the decision and next step."))
+            } else if !decided {
+                let (code, what) = if cancelled() {
+                    ("CONTROL.CANCELLED", "The call was cancelled")
+                } else {
+                    ("CONTROL.TIMEOUT", "The call's time ran out")
+                };
+                Some(error(code, format!("{what} while the request gate was still deciding on a request the action made. The request goes out if it is approved later, so read the result (observe, or browser_network) before trying again.")))
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                let mut failure = failure.with_effect("unknown");
+                if !records.is_empty() {
+                    failure
+                        .details
+                        .insert("blocked_requests".into(), json!(records));
+                }
                 failure
                     .details
-                    .insert("blocked_requests".into(), json!(records));
+                    .insert("request_gate_decided".into(), json!(decided));
+                match result {
+                    // What was done stays countable though the call failed.
+                    Ok(done) => {
+                        let actions = done["actions"].as_u64().unwrap_or(1);
+                        failure
+                            .details
+                            .insert("completed_actions".into(), json!(actions));
+                    }
+                    Err(earlier) => failure = failure.with_cause(earlier),
+                }
                 result = Err(failure);
             }
         }

@@ -416,7 +416,6 @@ fn wait_for_handshake(
 }
 
 pub struct RemoteClient {
-    request_gate: bool,
     id: String,
     writer: mpsc::SyncSender<Packet>,
     pending: Pending,
@@ -462,7 +461,6 @@ impl RemoteClient {
         let closed = Arc::new(AtomicBool::new(false));
         let (writer, queue) = mpsc::sync_channel::<Packet>(MAX_IN_FLIGHT);
         let mut client = Self {
-            request_gate: false,
             id: String::new(),
             writer,
             pending: pending.clone(),
@@ -533,10 +531,6 @@ impl RemoteClient {
         let response =
             wait_for_handshake(startup_events, deadline, client.child.get_mut().unwrap())?;
         let _ = accept_handshake.send(());
-        client.request_gate = response
-            .data
-            .as_ref()
-            .is_some_and(|data| data["request_gate"] == true);
         client.id = response.session_id;
         let (heartbeat, closed, id) = (
             client.writer.clone(),
@@ -658,14 +652,8 @@ impl RemoteClient {
                 false,
             );
         }
-        let transport_slack =
-            if self.request_gate && matches!(request.operation, Operation::Act { .. }) {
-                Duration::from_secs(127)
-            } else {
-                TRANSPORT_SLACK
-            };
         match rx.recv_timeout(
-            Duration::from_millis(request.timeout_ms.min(crate::MAX_TIMEOUT_MS)) + transport_slack,
+            Duration::from_millis(request.timeout_ms.min(crate::MAX_TIMEOUT_MS)) + TRANSPORT_SLACK,
         ) {
             Ok(response) => {
                 if !self.id.is_empty() && response.session_id != self.id {

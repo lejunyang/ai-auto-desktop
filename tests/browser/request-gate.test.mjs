@@ -200,12 +200,15 @@ test('request gate covers browser traffic and reports policy decisions', {
   assert.match(lost.error.details.blocked_requests[0].message,/unavailable/);
   disconnect=false;
   stall=true;
-  const waiting=script('page.click({name:"Save"});');
-  await delay(100);
+  const before=asked.length, waiting=script('page.click({name:"Save"});');
+  for(let i=0;i<500 && asked.length===before;i++) await delay(20);
+  // Past the moment in which a request still counts as the click's own.
+  await delay(200);
   assert.equal(await run('/other-during-approval'),true);
   stall=false;
   assert.equal(await run('/parallel','POST'),false);
   assert.ok(asked.at(-1).url.endsWith('/parallel'));
+  // The unanswered decision outlasts the action, which ends with its own time.
   const expired=await waiting;
   assert.match(expired.error.details.blocked_requests[0].message,/timed out/);
   stall=false;
@@ -377,13 +380,44 @@ async function scriptActors(t, page, decide) {
         return report;
       }
     },
-    async mcp(source) {
-      const reply = await tool('browser_script', {source,url:page.url});
+    async mcp(source, extra = {}) {
+      const reply = await tool('browser_script', {source,url:page.url,...extra});
       return JSON.parse(reply.content[0].text);
     },
     tool
   };
 }
+
+test('an action still being decided on ends with its own time', {
+  skip: !process.env.AAD_TEST_CHROME, timeout:30000
+}, async t => {
+  const arrivals = [];
+  const page = await fixture((req,res) => {
+    if (req.method === 'POST') arrivals.push(req.url);
+    res.setHeader('Content-Type','text/html');
+    res.end('<title>Fixture</title><button onclick="fetch(\'/save\',{method:\'POST\'}).catch(()=>{})">Save</button>');
+  });
+  t.after(() => page.close());
+  let release;
+  const decided = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const actors = await scriptActors(t, page, async () => {
+    await decided;
+    return {decision:'allow'};
+  });
+  const started = Date.now();
+  const report = await actors.mcp('page.click({role:"button",name:"Save"}); return true;', {timeout_ms:4000});
+  assert.ok(Date.now()-started < 8000, 'took '+(Date.now()-started)+' ms');
+  assert.equal(report.error?.code, 'CONTROL.TIMEOUT', JSON.stringify(report));
+  assert.equal(report.error.effect, 'unknown');
+  assert.equal(report.error.details.request_gate_decided, false);
+  // The click was made, and a later approval still lets its request out.
+  assert.equal(report.error.details.completed_actions, 1);
+  assert.deepEqual(arrivals, []);
+  release();
+  for (let i=0; i<100 && !arrivals.length; i++) await delay(20);
+  assert.deepEqual(arrivals, ['/save']);
+});
 
 test('actions report policy decisions on later redirect hops', {
   skip: !process.env.AAD_TEST_CHROME, timeout:30000

@@ -4570,8 +4570,17 @@ fn a_page_blocked_by_anothers_dialog_does_not_fail_the_listing() {
     let ready = wait_until(&session, &main, "Name", WaitCondition::Appears);
     assert!(ready.error.is_none(), "{ready:?}");
     // Opened by the page, so it shares the renderer the prompt will block.
+    // A popup needs a user gesture, so the click is trusted pointer input.
     let popup = find(&session, &observe(&session, &main), "button", "Popup");
-    assert!(act(&session, popup, Action::click()).error.is_none());
+    let gesture = Action::Click {
+        input_timing: None,
+        hold_ms: None,
+        modifiers: Vec::new(),
+        button: None,
+        count: None,
+        fraction: Some(Fraction { fx: 0.5, fy: 0.5 }),
+    };
+    assert!(act(&session, popup, gesture).error.is_none());
     let sibling_of = |listed: &[Value]| {
         listed
             .iter()
