@@ -193,6 +193,9 @@ const MAX_CHILD_FRAMES: usize = 64;
 
 struct Page {
     connection_failed: bool,
+    /// Whether the connection's domains are enabled. A dialog that opens
+    /// meanwhile interrupts that; it is finished once the dialog is gone.
+    initialised: bool,
     client: Client,
     target: Target,
     /// The JavaScript dialog blocking this page, as the browser announced it.
@@ -527,6 +530,31 @@ impl Page {
 
     /// Follow nested out-of-process frames.
     /// A frame that went away meanwhile is dropped by its detach event.
+    /// Enable what the page's connection needs. A dialog opening meanwhile is
+    /// not a failure: only the connection that saw it open can answer it, so
+    /// the connection is kept with the dialog known.
+    fn initialise(&mut self) -> Result<()> {
+        for (method, params) in [
+            // Dialog events need the Page domain. Enabling it waits for the
+            // renderer, which a dialog opened before this connection blocks
+            // for good.
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            // Cross-origin frames run in their own renderer: follow them as
+            // flattened child sessions on this connection.
+            ("Target.setAutoAttach", AUTO_ATTACH.clone()),
+        ] {
+            if let Err(e) = self.client.command(method, params) {
+                self.sync_dialog();
+                if self.dialog.is_some() {
+                    return Ok(());
+                }
+                return Err(cdp_error(e));
+            }
+        }
+        self.initialised = true;
+        Ok(())
+    }
     fn adopt(&mut self) {
         self.sync_dialog();
         while self.dialog.is_none() && !self.fresh.is_empty() {
@@ -783,8 +811,37 @@ fn browser_input_keys(snapshot: &Value) -> Result<Vec<String>> {
     Ok(keys)
 }
 
-use aad_browser::gate_session::{GateParticipant, GateSession};
-type GateOwner = std::result::Result<GateParticipant, &'static str>;
+use aad_browser::gate_session::{GateFailure, GateParticipant, GateSession, GateStage};
+type GateOwner = std::result::Result<GateParticipant, GateFailure>;
+
+fn gate_error(failure: &GateFailure) -> AutomationError {
+    let recovery = match failure.stage {
+        GateStage::CdpAttach => {
+            "Nothing usable answers CDP on that port. Check which browser it belongs to (its \
+profile's DevToolsActivePort). A browser already open without a debugging port stays as it is: \
+drive its window through the native desktop provider, or open another one with a temporary \
+profile and a debugging port when the page itself has to be reached."
+        }
+        GateStage::GateOwnerConnect => {
+            "Check that the current user owns ~/.aad-request-gates (on Windows \
+%LOCALAPPDATA%\\.aad-request-gates) and that no other account can read it. The gate is never \
+skipped."
+        }
+        GateStage::GateConfigure => {
+            "Check that the browser is still running and that AAD_REQUEST_GATE_URL and \
+AAD_REQUEST_GATE_TOKEN (or OMEM_URL and OMEM_TOKEN) are both set, then attach again. The gate is \
+never skipped."
+        }
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("failed_stage".into(), json!(failure.stage));
+    details.insert("reason".into(), json!(failure.reason));
+    details.insert("browser_port".into(), json!(failure.port));
+    details.insert("recovery".into(), json!(recovery));
+    let mut error = error("BROWSER.REQUEST_GATE", failure.summary()).with_details(details);
+    error.raw_cause = failure.cause.as_ref().map(|cause| json!({"message": cause}));
+    error
+}
 
 pub struct BrowserBackend {
     request_gate: Mutex<GateOwner>,
@@ -884,9 +941,9 @@ impl BrowserBackend {
             .lock()
             .unwrap()
             .as_ref()
-            .map_err(|e| error("BROWSER.REQUEST_GATE", *e))?
+            .map_err(gate_error)?
             .current()
-            .map_err(|e| error("BROWSER.REQUEST_GATE", e))
+            .map_err(|e| gate_error(&e))
     }
 
     pub(crate) fn gate_configured(&self) -> bool {
@@ -932,7 +989,7 @@ impl BrowserBackend {
                     pages.remove(&id);
                 }
             }
-            let mut client = Client::attach_bare_until(target, deadline).map_err(cdp_error)?;
+            let client = Client::attach_bare_until(target, deadline).map_err(cdp_error)?;
             client.filter_events(
                 &[
                     "Page.frameNavigated",
@@ -951,30 +1008,6 @@ impl BrowserBackend {
                 ],
                 &[DIALOG_OPENING],
             );
-            // Dialog events need the Page domain. Enabling it waits for the
-            // renderer, which a dialog opened before this connection blocks
-            // for good: the browser only lets the connection that saw a
-            // dialog open answer it. Fail fast rather than hang.
-            let patience = deadline.min(Instant::now() + RESPONSIVE);
-            client.set_deadline(patience);
-            if let Err(e) = client.command("Page.enable", json!({})) {
-                return Err(
-                    if e.interrupted_by().is_none() && Instant::now() < deadline {
-                        error(
-                            "BROWSER.PAGE_UNRESPONSIVE",
-                            "the page did not answer: a JavaScript dialog that opened before this \
-                         session attached, or a busy script, blocks it",
-                        )
-                    } else {
-                        cdp_error(e)
-                    },
-                );
-            }
-            client.set_deadline(deadline);
-            command(&mut client, "Runtime.enable", json!({}))?;
-            // Cross-origin frames run in their own renderer: follow them as
-            // flattened child sessions on this connection.
-            command(&mut client, "Target.setAutoAttach", AUTO_ATTACH.clone())?;
             let history = {
                 let mut histories = self.histories.lock().unwrap();
                 if histories.len() >= 64 && !histories.contains_key(&target.id) {
@@ -1001,6 +1034,7 @@ impl BrowserBackend {
                 target.id.clone(),
                 Page {
                     connection_failed: false,
+                    initialised: false,
                     client,
                     target: target.clone(),
                     dialog: None,
@@ -1016,6 +1050,27 @@ impl BrowserBackend {
                     history,
                 },
             );
+        }
+        let page = pages.get_mut(&target.id).unwrap();
+        if !page.initialised {
+            page.sync_dialog();
+        }
+        if !page.initialised && page.dialog.is_none() {
+            // Fail fast rather than hang on a page that cannot answer.
+            page.client
+                .set_deadline(deadline.min(Instant::now() + RESPONSIVE));
+            if let Err(e) = page.initialise() {
+                pages.remove(&target.id);
+                return Err(if e.code == "CONTROL.TIMEOUT" && Instant::now() < deadline {
+                    error(
+                        "BROWSER.PAGE_UNRESPONSIVE",
+                        "the page did not answer: a JavaScript dialog that opened before this \
+                         session attached, or a busy script, blocks it",
+                    )
+                } else {
+                    e
+                });
+            }
         }
         let page = pages.get_mut(&target.id).unwrap();
         page.client.set_deadline(deadline);
@@ -2430,6 +2485,12 @@ impl Route {
 }
 
 impl Backend for BrowserBackend {
+    fn connection(&self) -> Option<Value> {
+        Some(match self.attached_port() {
+            Some(port) => json!({"state": "configured", "browser_port": port}),
+            None => json!({"state": "not_configured"}),
+        })
+    }
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.port.store(0, Ordering::SeqCst);
@@ -2594,24 +2655,28 @@ impl Backend for BrowserBackend {
                 });
                 continue;
             }
+            // Listed, so a person can be told, but nothing is offered on it.
+            let unresponsive = |frame_id: &str, stage: &str| {
+                let selector = browser_selector(&target.id, frame_id);
+                BackendResource {
+                    resource: Resource {
+                        resource_id: resource_id(PROVIDER, &selector),
+                        provider: PROVIDER.into(),
+                        kind: "browser".into(),
+                        name: target.title.clone(),
+                        capabilities: Vec::new(),
+                        metadata: json!({"page_id": target.id, "frame_id": frame_id,
+                            "url": target.url, "main_frame": true, "responsive": false,
+                            "unresponsive_stage": stage,
+                            "opener_page_id": opener.map(|pair| &pair.0)}),
+                    },
+                    selector,
+                }
+            };
             let page = match self.page(&mut pages, target, deadline) {
                 Ok(page) => page,
                 Err(e) if e.code == "BROWSER.PAGE_UNRESPONSIVE" => {
-                    // Listed, so a person can be told, but nothing is offered on it.
-                    let selector = browser_selector(&target.id, &target.id);
-                    resources.push(BackendResource {
-                        resource: Resource {
-                            resource_id: resource_id(PROVIDER, &selector),
-                            provider: PROVIDER.into(),
-                            kind: "browser".into(),
-                            name: target.title.clone(),
-                            capabilities: Vec::new(),
-                            metadata: json!({"page_id": target.id, "frame_id": target.id,
-                                "url": target.url, "main_frame": true, "responsive": false,
-                                "opener_page_id": opener.map(|pair| &pair.0)}),
-                        },
-                        selector,
-                    });
+                    resources.push(unresponsive(&target.id, "attach"));
                     continue;
                 }
                 // A tab being closed is still listed for a moment after its
@@ -2621,6 +2686,34 @@ impl Backend for BrowserBackend {
                     continue;
                 }
                 Err(e) => return Err(e),
+            };
+            // One page that cannot answer, such as another page of a renderer
+            // that a dialog blocks, must not take the others' time.
+            let patience = deadline.min(Instant::now() + RESPONSIVE);
+            let map = if page.dialog.is_some() {
+                None
+            } else {
+                page.client.set_deadline(patience);
+                let map = frame_map(page);
+                page.client.set_deadline(deadline);
+                if map.is_err() {
+                    page.sync_dialog();
+                }
+                match map {
+                    Ok(map) => Some(map),
+                    // The dialog opened while the frames were being asked for.
+                    Err(_) if page.dialog.is_some() => None,
+                    Err(_) if self.closing(&target.id, deadline) => {
+                        pages.remove(&target.id);
+                        continue;
+                    }
+                    Err(e) if e.code == "CONTROL.TIMEOUT" && Instant::now() < deadline => {
+                        let frame = page.main_frame.as_deref().unwrap_or(&target.id);
+                        resources.push(unresponsive(frame, "frame_tree"));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             if let Some(dialog) = &page.dialog {
                 // The renderer is blocked: list the page by its last known
@@ -2642,14 +2735,7 @@ impl Backend for BrowserBackend {
                 });
                 continue;
             }
-            let map = match frame_map(page) {
-                Ok(map) => map,
-                Err(_) if self.closing(&target.id, deadline) => {
-                    pages.remove(&target.id);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let map = map.expect("a page without a dialog listed its frames");
             let Some(main) = ready_main_frame(&map) else {
                 let frame_id = map
                     .iter()

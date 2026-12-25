@@ -314,6 +314,8 @@ fn the_cancel_tool_is_answered_beside_the_action_it_stops() {
     };
     let reply = || replies.recv_timeout(Duration::from_secs(5)).unwrap();
     asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    feed(line(0, "control_targets", json!({})));
+    reply();
     feed(line(
         1,
         "control_observe",

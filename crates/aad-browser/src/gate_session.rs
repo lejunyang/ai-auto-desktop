@@ -2,9 +2,11 @@
 //! Policy I/O happens on separate threads, including while a tab is idle.
 use crate::{
     cdp::Client,
+    ws::CdpError,
     recording::network::redact_url,
     request_gate::{payload, Decision, Gate, ScopeRead},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
@@ -36,6 +38,85 @@ struct History {
     blocked: VecDeque<(Origin, Value)>,
 }
 
+/// Where joining the request gate stopped.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateStage {
+    /// Attaching to the browser's CDP port.
+    CdpAttach,
+    /// Reaching the process that owns the gate for that port.
+    GateOwnerConnect,
+    /// Reading the gate's configuration or installing it on the browser.
+    GateConfigure,
+}
+
+/// Why the request gate did not take hold of a browser. It also crosses from
+/// the owner process to the caller that asked for the gate.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GateFailure {
+    pub stage: GateStage,
+    pub reason: String,
+    pub port: u16,
+    pub cause: Option<String>,
+}
+
+impl GateFailure {
+    const MAX_CAUSE: usize = 512;
+
+    fn new(stage: GateStage, reason: &str, port: u16, cause: impl std::fmt::Display) -> Self {
+        let mut cause = cause.to_string();
+        let end = (0..=Self::MAX_CAUSE.min(cause.len()))
+            .rev()
+            .find(|at| cause.is_char_boundary(*at))
+            .unwrap_or(0);
+        cause.truncate(end);
+        Self {
+            stage,
+            reason: reason.into(),
+            port,
+            cause: Some(cause),
+        }
+    }
+    fn configure(port: u16, cause: impl std::fmt::Display) -> Self {
+        Self::new(GateStage::GateConfigure, "not_installed", port, cause)
+    }
+    fn attach(port: u16, error: &CdpError) -> Self {
+        let reason = match error {
+            // A refused port is one or the other, depending on the system.
+            CdpError::Connect(_) | CdpError::Io(_) => "endpoint_unreachable",
+            CdpError::CommandTimeout | CdpError::TransportTimeout(_) => "timeout",
+            CdpError::Protocol(_) | CdpError::BadUrl | CdpError::Interrupted(_) => "protocol_error",
+        };
+        Self::new(GateStage::CdpAttach, reason, port, error)
+    }
+    /// The failure without its cause, for a report that carries that apart.
+    pub fn summary(&self) -> String {
+        let port = self.port;
+        match self.stage {
+            GateStage::CdpAttach => {
+                format!("the request gate could not attach to the browser on port {port}")
+            }
+            GateStage::GateOwnerConnect => {
+                format!("the request gate's owner process for browser port {port} could not be reached")
+            }
+            GateStage::GateConfigure => {
+                format!("the request gate could not be set up on browser port {port}")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for GateFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.summary())?;
+        match &self.cause {
+            Some(cause) => write!(formatter, ": {cause}"),
+            None => Ok(()),
+        }
+    }
+}
+impl std::error::Error for GateFailure {}
+
 #[path = "gate_peer.rs"]
 mod peer;
 pub use peer::{enable_shared_owner, serve_owner};
@@ -63,11 +144,11 @@ enum Participation {
 }
 
 impl GateParticipant {
-    pub fn join(port: u16) -> Result<Self, &'static str> {
+    pub fn join(port: u16) -> Result<Self, GateFailure> {
         if port == 0 {
             return Ok(Self::default());
         }
-        let gate = Gate::from_environment()?;
+        let gate = Gate::from_environment().map_err(|e| GateFailure::configure(port, e))?;
         let participant = if peer::enabled() {
             let membership = peer::participate(port)?;
             let active = match gate {
@@ -91,7 +172,7 @@ impl GateParticipant {
         Ok(Self(participant))
     }
 
-    pub fn current(&self) -> Result<Option<Arc<GateSession>>, &'static str> {
+    pub fn current(&self) -> Result<Option<Arc<GateSession>>, GateFailure> {
         match &self.0 {
             Participation::Detached => Ok(None),
             Participation::Local(gate) => Ok(Some(gate.clone())),
@@ -157,12 +238,12 @@ impl Local {
             .map_err(|_| "request gate disconnected")?;
         rx.recv().map_err(|_| "request gate disconnected")?
     }
-    pub fn start(port: u16, gate: Gate) -> Result<Self, &'static str> {
+    pub fn start(port: u16, gate: Gate) -> Result<Self, GateFailure> {
         let scope = gate.read_scope();
         ScopeRead::diagnose(&scope);
         let (client, identity) =
             Client::browser_with_identity_until(port, Instant::now() + Duration::from_secs(5))
-                .map_err(|_| "request gate could not attach")?;
+                .map_err(|e| GateFailure::attach(port, &e))?;
         let events = client.connection.subscribe(&[
             "Target.targetCreated",
             "Target.targetDestroyed",
@@ -188,13 +269,16 @@ impl Local {
         driver
             .client
             .command("Target.setDiscoverTargets", json!({"discover":true}))
-            .map_err(|_| "request gate discovery failed")?;
+            .map_err(|e| GateFailure::configure(port, e))?;
         driver
             .client
             .command(ATTACH, attach())
-            .map_err(|_| "request gate auto-attach failed")?;
+            .map_err(|e| GateFailure::configure(port, e))?;
         let (done, answers) = mpsc::channel();
-        while driver.events(&done)? {}
+        while driver
+            .events(&done)
+            .map_err(|e| GateFailure::configure(port, e))?
+        {}
         let replies = done.clone();
         let worker = thread::spawn(move || driver.run(rx, done, answers));
         Ok(Self {

@@ -112,6 +112,11 @@ fn push_retained_within(retained: &mut Vec<Value>, within: Value) -> Result<()> 
 pub trait Backend: Send + Sync {
     fn close(&self) {}
     fn name(&self) -> &str;
+    /// Whether this session gave the backend something to connect to, for one
+    /// that lists nothing until it has. Says nothing about whether it answers.
+    fn connection(&self) -> Option<Value> {
+        None
+    }
     /// Replace an observed protected field from a server-owned binding. A
     /// backend must revalidate protection, editability and target identity.
     /// This is separate from ordinary text input and never uses the clipboard.
@@ -1419,6 +1424,7 @@ impl Session {
             Operation::Targets { provider } => {
                 let mut resources = BTreeMap::new();
                 let mut unavailable = self.failures.clone();
+                let mut connections = serde_json::Map::new();
                 if let Some(provider) = provider {
                     if !self.allowed_provider(provider) {
                         return Err(error("POLICY.DENIED", "target provider is outside this session's grant"));
@@ -1430,6 +1436,9 @@ impl Session {
                     .values()
                     .filter(|b| self.allowed_provider(b.name()) && provider.as_deref().is_none_or(|name| name == b.name()))
                 {
+                    if let Some(connection) = backend.connection() {
+                        connections.insert(backend.name().into(), connection);
+                    }
                     match backend.resources(context.remaining()?) {
                         Ok(items) => {
                             for item in items {
@@ -1477,7 +1486,11 @@ impl Session {
                 // network reads do not lose a granted frame's collected
                 // requests; document-level revocation still filters them.
                 state.granted_resources.extend(grants);
-                Ok(json!({"resources": public, "unavailable": unavailable}))
+                let mut listed = json!({"resources": public, "unavailable": unavailable});
+                if !connections.is_empty() {
+                    listed["connections"] = Value::Object(connections);
+                }
+                Ok(listed)
             }
             Operation::Observe {
                 resource_id,
