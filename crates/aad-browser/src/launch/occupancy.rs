@@ -19,6 +19,7 @@ fn refresh(system: &mut System) {
     );
 }
 
+/// The product a process runs, which decides its default profile directory.
 fn browser_family(name: &str) -> Option<&'static str> {
     // Linux preserves /proc/<pid>/exe after an upgrade replaces the binary.
     #[cfg(target_os = "linux")]
@@ -26,9 +27,8 @@ fn browser_family(name: &str) -> Option<&'static str> {
     let name = name.to_ascii_lowercase();
     match name.as_str() {
         "msedge" | "msedge.exe" | "microsoft edge" | "microsoft-edge" => Some("edge"),
-        "chrome" | "chrome.exe" | "google chrome" | "chromium" | "chromium-browser" => {
-            Some("chrome")
-        }
+        "chrome" | "chrome.exe" | "google chrome" => Some("chrome"),
+        "chromium" | "chromium-browser" => Some("chromium"),
         "brave" | "brave.exe" | "brave browser" | "brave-browser" => Some("brave"),
         _ => None,
     }

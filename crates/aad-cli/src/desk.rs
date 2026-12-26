@@ -6,11 +6,13 @@
 //! process rather than taking a reference from an earlier `find`: a reference
 //! into a session that has exited would point at nothing.
 use aad_control::{
+    truncation::{self, Truncation},
     Action, Expect, Locator, Operation, PointFailureStage, Policy, Request, Response, Session,
     View, ViewMode,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::{failure, EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -456,13 +458,15 @@ fn control_outcome(response: Response) -> Outcome {
                 Some(PointFailureStage::BeforeDispatch) => Some(
                     "The center-point hit could not be confirmed inside the target; no input was sent. \
 Run `aad describe` again and narrow the locator to a specific leaf, or scroll and retry. \
-Use a keyboard action only if the target offers it.",
+Use a keyboard action only if the target offers it."
+                        .into(),
                 ),
                 Some(PointFailureStage::AfterDispatch) => Some(
                     "The drag stopped after input dispatch started because an endpoint could no \
 longer be confirmed. Check details.input_progress.delivered and details.input_progress.released \
 when present. Run `aad describe` to observe the drag source and target again and verify the \
-result before deciding whether to retry.",
+result before deciding whether to retry."
+                        .into(),
                 ),
                 None => error["code"]
                     .as_str()
@@ -477,8 +481,11 @@ result before deciding whether to retry.",
 }
 
 /// What the CLI user can do about a failure, in this command line's terms.
-fn hint(code: &str, details: &Value) -> Option<&'static str> {
-    Some(match code {
+fn hint(code: &str, details: &Value) -> Option<Cow<'static, str>> {
+    if code == "CONTROL.OBSERVATION_TRUNCATED" {
+        return Some(truncation_hint(details).into());
+    }
+    Some(Cow::Borrowed(match code {
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {
             "The interface changed while the command ran. Run it again."
         }
@@ -525,11 +532,14 @@ each command takes a new observation."
             "Nothing matched. `aad describe` shows what is there; `aad find --optional` asks \
 whether something is gone."
         }
+        // The element offers the action; the X11 keyboard state cannot express it.
+        "DRIVER.ACTION_UNSUPPORTED" if details["helper_code"] == "unsupported_keyboard_mapping" => {
+            "The current keyboard layout group and lock state cannot produce this key or text, \
+so nothing was sent. aad never switches the layout or Caps Lock itself: switch to a layout \
+that has the key, or type text with the default unicode mode."
+        }
         "CONTROL.ACTION_UNSUPPORTED" | "DRIVER.ACTION_UNSUPPORTED" => {
             "The element does not offer that action; `aad find` lists its capabilities."
-        }
-        "CONTROL.OBSERVATION_TRUNCATED" => {
-            "The window has more elements than were captured. Raise --max-nodes (up to 2000)."
         }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
             "This platform matches --role and --name exactly; Linux AT-SPI also accepts \
@@ -548,7 +558,43 @@ alongside `aad`, or run `plugins/linux_atspi/build_x11_capture_helper.sh` from t
 root for a source build. Set `AAD_LINUX_CAPTURE_HELPER` to use a trusted helper path."
         }
         _ => return None,
-    })
+    }))
+}
+
+/// A truncated capture, by the limit it hit. Each command captures the whole
+/// window afresh, so only a persistent session can root a capture lower.
+fn truncation_hint(details: &Value) -> String {
+    let found = Truncation::from_details(details);
+    let mut steps = vec![found.facts()];
+    let scoped =
+        "Use a persistent `aad control serve` or MCP session: observe, observe again with \
+view.scope_target set to an observed node that contains the element, and act on a target from \
+that capture.";
+    if found.needs_scope() {
+        let flag = if found.max_depth.is_some() {
+            "a larger --max-nodes does not lift max_depth"
+        } else {
+            "--max-nodes is already at its 2000 maximum"
+        };
+        steps.push(format!(
+            "Each `aad` command captures the whole window and cannot start lower, and {flag}. \
+{scoped} {}",
+            truncation::WINDOW_ACTION
+        ));
+    } else if found.max_nodes.is_some() {
+        steps.push("Raise --max-nodes (up to 2000).".into());
+    }
+    if found.unstable {
+        steps.push("Run the command again once the window stops changing.".into());
+    }
+    if found.unexplained && steps.len() == 1 {
+        steps.push(format!(
+            "Run the command again. If it stays incomplete, narrow a browser page with --scope-id; \
+for a desktop window, {}",
+            scoped.replacen("Use", "use", 1)
+        ));
+    }
+    steps.join(" ")
 }
 
 impl LocatorArgs {
@@ -1535,6 +1581,76 @@ mod tests {
     }
 
     #[test]
+    fn truncation_hints_follow_the_limit_that_was_hit() {
+        let refused = |details: Value| {
+            let response = Response {
+                protocol_version: "aad-control/1".into(),
+                request_id: "r".into(),
+                session_id: "s".into(),
+                effect: "not_applied".into(),
+                commit_state: aad_control::CommitState::NotCommitted,
+                data: None,
+                error: Some(json!({"code": "CONTROL.OBSERVATION_TRUNCATED", "details": details})),
+            };
+            let Err((value, code)) = control_outcome(response) else {
+                panic!("a truncated capture is a failure");
+            };
+            assert_eq!(code, EXIT_FAILED);
+            value["error"]["hint"].as_str().unwrap().to_string()
+        };
+        // The Electron sample: cut at max_depth 32 with --max-nodes 2000.
+        let depth = refused(json!({
+            "truncation_reasons": [{"code":"max_depth","node_id":"n57","limit":32}],
+            "max_nodes": 2000
+        }));
+        assert!(depth.contains("max_depth 32"), "{depth}");
+        assert!(depth.contains("does not lift max_depth"), "{depth}");
+        assert!(depth.contains("aad control serve"), "{depth}");
+        assert!(depth.contains("view.scope_target"), "{depth}");
+        assert!(
+            depth.contains(aad_control::truncation::WINDOW_ACTION),
+            "{depth}"
+        );
+        assert!(!depth.contains("Raise --max-nodes"), "{depth}");
+
+        let below = refused(json!({
+            "truncation_reasons": [{"code":"max_nodes","limit":1000}],
+            "max_nodes": 1000
+        }));
+        assert!(below.contains("max_nodes 1000"), "{below}");
+        assert!(
+            below.ends_with("Raise --max-nodes (up to 2000)."),
+            "{below}"
+        );
+        let spent = refused(json!({
+            "truncation_reasons": [{"code":"max_nodes","limit":2000}],
+            "max_nodes": 2000
+        }));
+        assert!(spent.contains("already at its 2000 maximum"), "{spent}");
+        assert!(!spent.contains("Raise --max-nodes"), "{spent}");
+
+        let several = refused(json!({
+            "truncation_reasons": [{"code":"max_depth","limit":32},
+                                   {"code":"max_nodes","limit":600},
+                                   {"code":"child_count_changed","node_id":"n2"}],
+            "max_nodes": 600
+        }));
+        for part in ["max_depth 32", "max_nodes 600", "stops changing"] {
+            assert!(several.contains(part), "{part}: {several}");
+        }
+
+        for details in [
+            Value::Null,
+            json!({"truncation_reasons": [], "max_nodes": 1000}),
+        ] {
+            let general = refused(details);
+            assert!(general.contains("Run the command again"), "{general}");
+            assert!(general.contains("--scope-id"), "{general}");
+            assert!(!general.contains("Raise --max-nodes"), "{general}");
+        }
+    }
+
+    #[test]
     fn ambiguous_hint_points_at_a_container_filter_by_layer() {
         // A leaf repeated across the scope: candidates carry their ancestor,
         // so the hint names a copyable --in/--in-role filter.
@@ -1560,6 +1676,18 @@ mod tests {
         let recovery = hint("DRIVER.AMBIGUOUS", &Value::Null).unwrap();
         assert!(recovery.contains("Do not reuse node_id across CLI commands"));
         assert!(!recovery.contains("--in '<ancestor.name>'"));
+    }
+
+    #[test]
+    fn keyboard_mapping_refusal_does_not_blame_the_element() {
+        let mapping =
+            json!({"helper_code": "unsupported_keyboard_mapping", "helper_exit_code": 74});
+        let recovery = hint("DRIVER.ACTION_UNSUPPORTED", &mapping).unwrap();
+        assert!(recovery.contains("keyboard layout"), "{recovery}");
+        assert!(!recovery.contains("does not offer"), "{recovery}");
+        assert!(hint("DRIVER.ACTION_UNSUPPORTED", &Value::Null)
+            .unwrap()
+            .contains("does not offer that action"));
     }
 
     #[test]

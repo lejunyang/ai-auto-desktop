@@ -14,6 +14,7 @@ pub mod excel;
 pub mod input;
 pub mod ocr;
 pub mod probe;
+pub mod process;
 mod screen;
 pub mod uia;
 

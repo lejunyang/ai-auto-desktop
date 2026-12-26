@@ -268,12 +268,13 @@ fn destination_is_checked_for_completeness_scope_membership_and_capability() {
     for (resource, overrides, expected) in [
         (
             "fixture:0",
-            json!({"truncated": true}),
+            json!({"truncated": true, "truncation_reasons": [{"code": "max_nodes", "limit": 1000}]}),
             "CONTROL.OBSERVATION_TRUNCATED",
         ),
+        // The destination refusal names the destination's own limit.
         (
             "fixture:1",
-            json!({"truncated": true}),
+            json!({"truncated": true, "truncation_reasons": [{"code": "max_depth", "node_id": "surface", "limit": 32}]}),
             "CONTROL.OBSERVATION_TRUNCATED",
         ),
         (
@@ -300,7 +301,26 @@ fn destination_is_checked_for_completeness_scope_membership_and_capability() {
             .insert(resource.into(), overrides);
         let source = observe(&session, "fixture:0");
         let destination = observe(&session, "fixture:1");
-        assert_code(drag(&session, &source, &destination), expected);
+        let response = drag(&session, &source, &destination);
+        if expected == "CONTROL.OBSERVATION_TRUNCATED" {
+            let error = response.error.clone().unwrap();
+            let refused = &backend.overrides.lock().unwrap()[resource];
+            assert_eq!(
+                error["details"]["truncation_reasons"], refused["truncation_reasons"],
+                "{resource}"
+            );
+            assert_eq!(error["effect"], "not_applied");
+            let limit = if resource == "fixture:1" {
+                "max_depth 32"
+            } else {
+                "max_nodes 1000"
+            };
+            assert!(
+                error["message"].as_str().unwrap().contains(limit),
+                "{error}"
+            );
+        }
+        assert_code(response, expected);
         assert!(backend.calls.lock().unwrap().is_empty());
     }
 }

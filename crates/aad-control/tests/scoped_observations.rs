@@ -47,7 +47,7 @@ impl Backend for Scoped {
         let mut snapshot = subtree();
         snapshot.as_object_mut().unwrap().remove("scope_id");
         snapshot["truncated"] = json!(true);
-        snapshot["truncation_reasons"] = json!([{"reason":"max_depth","node_id":"n0"}]);
+        snapshot["truncation_reasons"] = json!([{"code":"max_depth","node_id":"n0","limit":32}]);
         Ok(snapshot)
     }
     fn observe_target_scope(
@@ -115,18 +115,43 @@ fn code(response: Response) -> String {
 #[test]
 fn incomplete_tree_can_be_recaptured_at_an_observed_root_and_verified_after_input() {
     let (session, backend, initial) = setup(true);
-    assert_eq!(initial["truncation_reasons"][0]["reason"], "max_depth");
-    assert_eq!(
-        code(call(
-            &session,
-            Operation::Act {
-                target: target(&initial, 1),
-                action: Action::click(),
-                verify: None,
-            }
-        )),
-        "CONTROL.OBSERVATION_TRUNCATED"
+    assert_eq!(initial["truncation_reasons"][0]["code"], "max_depth");
+    let refused = call(
+        &session,
+        Operation::Act {
+            target: target(&initial, 1),
+            action: Action::click(),
+            verify: None,
+        },
     );
+    let error = refused.error.unwrap();
+    assert_eq!(error["code"], "CONTROL.OBSERVATION_TRUNCATED");
+    assert_eq!(error["effect"], "not_applied");
+    // The refusal names the depth limit that was hit, and the budget that was not.
+    assert_eq!(
+        error["details"],
+        json!({"truncation_reasons": initial["truncation_reasons"], "max_nodes": 100})
+    );
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("max_depth 32"), "{message}");
+    assert!(message.contains("view.scope_target"), "{message}");
+    assert!(!message.contains("Raise max_nodes"), "{message}");
+    assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    let unproven = call(
+        &session,
+        Operation::Find {
+            observation_id: initial["observation_id"].as_str().unwrap().into(),
+            locator: Box::new(Locator {
+                name: Some("Save".into()),
+                ..Default::default()
+            }),
+            expect: Expect::One,
+        },
+    )
+    .error
+    .unwrap();
+    assert_eq!(unproven["code"], "CONTROL.OBSERVATION_TRUNCATED");
+    assert_eq!(unproven["details"]["truncation_reasons"][0]["limit"], 32);
     let scoped = observe(
         &session,
         "first",

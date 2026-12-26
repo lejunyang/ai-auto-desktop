@@ -1,6 +1,6 @@
 //! Standalone startup for legacy watch users, with explicit profile selection.
 use aad_browser::launch::{
-    browser_exe, copy_selected_profile, ensure_available, list_profiles, real_user_data,
+    browser_exe_for, copy_selected_profile, ensure_available, list_profiles, real_user_data,
     select_profile,
 };
 use clap::Parser;
@@ -70,7 +70,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "CDP port is already occupied; choose another port (no browser was closed)".into(),
         );
     }
-    let exe = browser_exe(Some(&args.browser)).ok_or("selected browser executable not found")?;
+    let exe = browser_exe_for(&args.browser, source.as_deref())
+        .ok_or("selected browser executable not found")?;
     let work = args.profile_dir.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("aad-cdp-profile-{}", uuid::Uuid::new_v4()))
     });

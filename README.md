@@ -342,7 +342,8 @@ aad mcp --allow-input --provider browser.firefox_bidi --browser-bidi-port 9223
 **Chromium 浏览器**（需要 `--allow-input`，`browser_profiles` 只读）：`browser_open` 启动一个浏览器并把会话接到它上面，
 之后 `control_targets` 就能列出它的页面。用户目录三选一：不给（临时目录，关掉即删）、`profile_dir`（工作目录，
 登录一次之后一直保留）、`copy_profile`（复制已有 profile 的登录文件，要启动服务时加 `--allow-profile-copy`；
-`browser_profiles` 列出可选的 profile）。占用中的浏览器只有传 `close_running` 才会被关掉。
+`browser_profiles` 列出可选的 profile，`profile_source` 是它们所在的浏览器：Linux 上没有 Chrome 的
+用户目录时改用 Chromium 的，并用 Chromium 打开）。占用中的浏览器只有传 `close_running` 才会被关掉。
 `browser_record_start` / `browser_record_stop` 记录一个页面：页面上的动作和引起的变化、网络请求与响应正文
 （默认保留原值，`redact_network` 才抹掉敏感字段）、WebSocket 消息和关键时刻的截图，停止时给出写入的目录和文件。
 `browser_open` 带 `record` 时在打开网址之前就开始记录。这些是过程数据，据此写技能、筛接口由 Agent 自己做。
@@ -384,7 +385,7 @@ aad mcp --browser-port 9222 --allow-input \
 
 - **范围**　客户端用 GET 读取 `revision` 和 `watch`，每 10 秒刷新。主机可取精确名称、`*.example.com`（仅子域）或 `null`。方法列表为 `null` 时匹配任意方法。空范围关闭 Fetch 拦截。已暂停的请求先完成裁决。通过 `OMEM_URL` 和 `OMEM_TOKEN` 自动配置时，如果范围 GET 返回 404 或 405，客户端暂时关闭拦截，输出只含状态和原因的诊断，每 10 秒重试。读到有效范围后，立即按该范围处理请求。显式配置（含启动参数）遇到 404 或 405，以及两种配置遇到其他读取错误时，沿用已有有效范围；尚无有效范围时拒绝全部 HTTP(S) 请求，直到读到有效范围。
 - **裁决**　命中后用 POST 提交方法、完整 URL、页面地址和标题、浏览器实例标识。文本、JSON 和 URL 编码表单的正文按 UTF-8 边界截到 64 KiB，截断时带 `bodyTruncated`。策略服务可读取这些业务数据。
-- **结果**　`allow` 继续发送。另两种决定均让请求以 `BlockedByClient` 失败。`deny` 表示规则禁止，不要换路径绕过。`pending` 带 `askId`，等本人批准后重做该步。401、连不上、无效响应或超过 125 秒也会阻断请求。CLI 和 MCP 动作错误的 `details.blocked_requests` 列出决定、原因和恢复提示。网络诊断和录制里的请求带 `request_gate`。
+- **结果**　`allow` 继续发送。另两种决定均让请求以 `BlockedByClient` 失败。`deny` 表示规则禁止，不要换路径绕过。`pending` 带 `askId`，等本人批准后重做该步。401、连不上、无效响应或超过 125 秒也会阻断请求。CLI 和 MCP 动作错误的 `details.blocked_requests` 列出决定、原因和恢复提示。动作自己的期限先到时，按超时返回，`request_gate_decided: false` 表示裁决还没出来，稍后批准仍会放行这个请求，先看结果再决定要不要重做。网络诊断和录制里的请求带 `request_gate`。
 - **会话**　同一系统用户的 aad 进程按浏览器调试端口共用一个闸门进程。带配置的 CLI、MCP 或录制进程经本机双向鉴权连接交付配置，最近建立连接的配置生效。发现文件只保存进程间握手信息，闸门令牌留在内存。先连接的无配置会话也会登记。短命令交付配置后退出，已有会话仍受保护，下次动作可以读到拦截原因。最后一个参与会话退出时释放拦截。
 - **边界**　拦截覆盖 CDP 提供 Fetch 的页面、弹窗、跨进程 iframe 和 worker 目标。部分 Chromium 的专用 worker 没有 Fetch 域。Firefox BiDi、浏览器以外的请求、已经建立的 WebSocket 消息和完全由页面缓存满足的操作均在范围之外。动作结果按页面和动作时间窗口关联。命中的请求重定向后，后续裁决仍归到原动作。表单提交到新窗口时，浏览器提供 opener 的首个导航也归到提交动作，记录中的 `page_id` 指向实际发出请求的页面。同页并发的后台请求也可能出现在结果里。附加到已有浏览器前已经发出的请求无法追回。脱离动作时间窗口、稍后由定时器发起的请求可在网络诊断中查询。
 

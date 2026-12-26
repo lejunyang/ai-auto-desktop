@@ -5,8 +5,13 @@
 //! observation returned. Every position is a fraction of an observed element's
 //! box, never a screen coordinate.
 use crate::tools::Tool;
-use aad_control::{transport::Endpoint, Operation, PointFailureStage, Request, Response};
+use aad_control::{
+    transport::Endpoint, truncation::Truncation, Operation, PointFailureStage, Request, Response,
+};
 use serde_json::{json, Map, Value};
+
+/// The one tool answered beside a running call instead of after it.
+pub const CANCEL: &str = "control_cancel";
 
 fn target_schema() -> Value {
     let mut properties = Map::new();
@@ -94,7 +99,8 @@ fn action_schema() -> Value {
                 "after":{"type":"string"}, "before":{"type":"string"}, "digest":{"type":"string"}
             }}
         }), &["query"]),
-        variant("invoke", "Activate the element's default action, such as pressing a \
+        variant("invoke", "Activate the element's default action (on Windows a list item, tab or radio button is \
+    selected; open one with a double click), such as pressing a \
     button. Prefer this over click where offered: it does not depend on window position or \
     z-order.", json!({}), &[]),
         variant("click", "Click the element. A plain left click unless a button, a double \
@@ -617,9 +623,11 @@ length in `characters`.",
             false,
         ),
         (
-            "control_cancel",
-            "Request cancellation of an in-flight control request. If input was already \
-dispatched, its effect is unknown; cancellation never means rollback.",
+            CANCEL,
+            "Request cancellation of an in-flight or waiting control request. Answered at once, \
+beside the call it stops: the reply says whether the cancellation was taken, and the cancelled \
+call reports its own effect. If input was already dispatched, that effect is unknown; \
+cancellation never means rollback.",
             json!({"target_request_id": {"type": "string"}}),
             vec!["target_request_id"],
             false,
@@ -775,10 +783,6 @@ gone, pass expect: optional."
             "This node does not offer that action; its `capabilities` in the observation \
 list what it does."
         }
-        "CONTROL.OBSERVATION_TRUNCATED" => {
-            "The capture hit its node budget, so uniqueness cannot be proven. Raise \
-max_nodes (up to 2000) or observe a smaller window."
-        }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
             "This provider does not evaluate one of the locator's fields (the message names \
 it). Linux AT-SPI accepts role, name and within. Drop the other fields, narrow with the \
@@ -787,6 +791,11 @@ ones it takes, or take the node_id from an outline."
         "CONTROL.VIEW_UNSUPPORTED" => {
             "Regions are computed for Windows windows and browser pages, and the text view for \
 browser pages. Observe with view mode outline."
+        }
+        "DRIVER.OCCLUDED" if details["reason"] == "target_outside_display" => {
+            "The point is off every display, so nothing was sent. Move the window back onto a \
+display, or give fx/fy for a part of the element that is on one, then observe again. invoke \
+(desktop) does not need the element on a display."
         }
         "CONTROL.OCCLUDED" | "DRIVER.OCCLUDED" => {
             "Something is laid over the element, such as a dialog, a banner or a menu, so pointer input would land on that instead; nothing was sent. Observe again and deal with what covers it, or use invoke (desktop) or a plain click (browser DOM activation), which do not depend on what is on top."
@@ -845,6 +854,12 @@ a very small or very large element reads poorly -- try its container or a smalle
             "macOS has not granted Screen Recording to MacOSAXHelper.app, so nothing was \
 captured. The person at the Mac grants it in System Settings > Privacy & Security > Screen \
 Recording; the helper never asks by itself."
+        }
+        "DRIVER.TARGET_DISABLED" => {
+            "The window or the element takes no input right now, and nothing was raised or sent. \
+For reason window_disabled a dialog of the same application is open: observe \
+details.blocking_window_id when it is given and deal with it first. For element_disabled wait \
+until it is enabled, then observe again."
         }
         "DRIVER.WINDOW_MINIMIZED" => {
             "The window is minimized, so it shows nothing. Restore it (the window node's \
@@ -956,6 +971,11 @@ and observe the field's current value before continuing with fill or type_text."
             )
         }
         (_, Some("DRIVER.TIMEOUT")) => typing_timeout_hint(details),
+        // The limit that was hit decides the recovery: more nodes never lift a
+        // depth limit.
+        (_, Some("CONTROL.OBSERVATION_TRUNCATED")) => {
+            Some(Truncation::from_details(details).recovery())
+        }
         (_, Some("DRIVER.CLIPBOARD_BUSY"))
             if matches!(
                 details["helper_code"].as_str(),
@@ -1439,6 +1459,60 @@ mod tests {
         assert!(payload(failure_response("CONTROL.SOMETHING_ELSE"))["error"]
             .get("hint")
             .is_none());
+    }
+
+    fn truncation_hint(details: Value) -> String {
+        let mut response = failure_response("CONTROL.OBSERVATION_TRUNCATED");
+        response.error.as_mut().unwrap()["details"] = details;
+        let refused = payload(response);
+        assert_eq!(refused["effect"], "not_applied");
+        refused["error"]["hint"].as_str().unwrap().into()
+    }
+
+    #[test]
+    fn truncation_hints_follow_the_limit_that_was_hit() {
+        // The Electron sample: 406 nodes, cut at max_depth 32 with max_nodes 2000.
+        let depth = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_depth","node_id":"n57","limit":32}],
+            "max_nodes": 2000
+        }));
+        assert!(depth.contains("does not lift max_depth"), "{depth}");
+        assert!(depth.contains("view.scope_target"), "{depth}");
+        assert!(
+            depth.contains(aad_control::truncation::WINDOW_ACTION),
+            "{depth}"
+        );
+        assert!(!depth.contains("Raise max_nodes"), "{depth}");
+
+        let below = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_nodes","limit":300}],
+            "max_nodes": 300
+        }));
+        assert!(below.starts_with("Raise max_nodes (up to 2000)"), "{below}");
+        let spent = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_nodes","limit":2000}],
+            "max_nodes": 2000
+        }));
+        assert!(spent.contains("already at its 2000 maximum"), "{spent}");
+        assert!(!spent.contains("Raise max_nodes"), "{spent}");
+
+        let several = truncation_hint(json!({
+            "truncation_reasons": [{"code":"max_depth","limit":32},
+                                   {"code":"max_nodes","limit":800},
+                                   {"code":"children_unavailable","node_id":"n4"}],
+            "max_nodes": 800
+        }));
+        assert!(several.contains("does not lift max_depth"), "{several}");
+        assert!(several.contains("stops changing"), "{several}");
+
+        for details in [
+            json!({}),
+            json!({"truncation_reasons": [], "max_nodes": 1000}),
+        ] {
+            let general = truncation_hint(details);
+            assert!(general.starts_with("Observe again"), "{general}");
+            assert!(!general.contains("Raise max_nodes"), "{general}");
+        }
     }
 
     #[test]

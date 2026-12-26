@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8"><title>AAD WebKit Trial</title></head>
+<body><h1>AAD WebKit Trial</h1>
+<button id="button">Trial Button</button>
+<a id="link" href="#target">Trial Link</a>
+<label><input id="checkbox" type="checkbox" aria-label="Trial Checkbox">Trial Checkbox</label>
+<label>Trial Select<select id="select" aria-label="Trial Select"><option value="a">Alpha</option><option value="b">Beta</option></select></label>
+<p><input id="input" aria-label="Trial Input"><textarea id="textarea" aria-label="Trial Textarea"></textarea></p>
+<div id="editable" contenteditable="true" aria-label="Trial Editable">editable</div>
+<table aria-label="Trial Table"><thead><tr><th>Name</th><th>Count</th></tr></thead><tbody><tr><td>row</td><td>1</td></tr></tbody></table>
+<iframe title="Trial Frame" src="/frame"></iframe><p id="target">link target</p><div id="later"></div><pre id="output"></pre>
+<script>
+const instance=new URLSearchParams(location.search).get('instance')||'unknown';
+const loadId=Math.random().toString(36).slice(2);
+let events=[];
+function post(data){fetch('/log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({instance,load:loadId,...data})}).catch(()=>{});}
+function record(e){let v={kind:'event',type:e.type,target:e.target.id,isTrusted:e.isTrusted,hasFocus:document.hasFocus(),value:e.target.value,checked:e.target.checked,stamp:performance.now()};events.push(v);post(v);document.querySelector('#output').textContent=JSON.stringify(events.slice(-8));}
+for(const type of ['click','input','change','focus','blur','focusin','focusout'])document.addEventListener(type,record,true);
+document.querySelector('#link').addEventListener('click',e=>e.preventDefault());
+setInterval(()=>post({kind:'state',hasFocus:document.hasFocus(),activeElement:document.activeElement.id,checked:document.querySelector('#checkbox').checked,selected:document.querySelector('#select').value,eventCount:events.length}),100);
+// Harness commands: show the late button, or reload the document from page script.
+setInterval(()=>fetch('/cmd?instance='+instance).then(r=>r.text()).then(c=>{
+  if(c==='late'&&!document.querySelector('#late')){const b=document.createElement('button');b.id='late';b.textContent='Late Button';document.querySelector('#later').appendChild(b);post({kind:'late-shown'});}
+  if(c==='reload'){post({kind:'reloading'});location.reload();}
+}).catch(()=>{}),50);
+window.addEventListener('message',m=>{if(m.data&&m.data.kind==='event')post(m.data);});
+post({kind:'ready'});
+</script></body></html>

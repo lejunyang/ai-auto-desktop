@@ -1,7 +1,7 @@
 //! Local rendezvous for independently started CLI, MCP and recording processes.
 //! Only the two IPC handshake nonces and a port go in the private discovery file.
 //! The owner receives gate credentials after mutual authentication.
-use super::{Gate, Local};
+use super::{Gate, GateFailure, GateStage, Local};
 use crate::request_gate::ConfigSource;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,7 +18,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const OFFLINE: &str = "request gate owner unavailable";
+/// Room for a GateFailure whose cause is all escaped characters.
+const REPLY: usize = 4096;
 static SHARED: AtomicBool = AtomicBool::new(false);
 pub fn enable_shared_owner() {
     SHARED.store(true, Ordering::Relaxed);
@@ -97,40 +98,76 @@ fn membership(port: u16) -> io::Result<fs::File> {
 }
 
 // A caller can keep a future owner alive without starting one or attaching CDP.
-pub(super) fn participate(port: u16) -> Result<fs::File, &'static str> {
-    let file = membership(port).map_err(|_| OFFLINE)?;
-    fs2::FileExt::lock_shared(&file).map_err(|_| OFFLINE)?;
+pub(super) fn participate(port: u16) -> Result<fs::File, GateFailure> {
+    let file = membership(port).map_err(|e| unreachable(port, e))?;
+    fs2::FileExt::lock_shared(&file).map_err(|e| unreachable(port, e))?;
     Ok(file)
+}
+
+fn unreachable(port: u16, error: impl std::fmt::Display) -> GateFailure {
+    GateFailure::new(
+        GateStage::GateOwnerConnect,
+        "owner_unreachable",
+        port,
+        error,
+    )
+}
+
+/// What the owner answers to the credentials: whether there is a gate, or why
+/// it could not set one up. An owner of an earlier version closes instead.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Joined {
+    Gate(bool),
+    Failed { error: GateFailure },
+}
+
+fn joined(stream: &mut TcpStream, port: u16) -> Result<bool, GateFailure> {
+    match read::<Joined>(stream, REPLY) {
+        Ok(Joined::Gate(present)) => Ok(present),
+        Ok(Joined::Failed { error }) => Err(error),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(GateFailure::configure(
+            port,
+            "the owner process closed without saying why; its stderr may tell",
+        )),
+        Err(e) => Err(unreachable(port, e)),
+    }
 }
 
 pub(super) struct Peer(Mutex<TcpStream>);
 impl Peer {
-    pub fn existing(port: u16) -> Result<Option<Self>, &'static str> {
+    pub fn existing(port: u16) -> Result<Option<Self>, GateFailure> {
         let dir = match directory(false) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(OFFLINE),
+            Err(e) => return Err(unreachable(port, e)),
         };
         let address = match fs::read(dir.join(format!("{port}.json"))) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| OFFLINE)?,
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| unreachable(port, e))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(OFFLINE),
+            Err(e) => return Err(unreachable(port, e)),
         };
         let mut stream = match authenticate(&address) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(None),
-            Err(_) => return Err(OFFLINE),
+            Err(e) => return Err(unreachable(port, e)),
         };
-        send(&mut stream, &Value::Null).map_err(|_| OFFLINE)?;
-        if !read::<bool>(&mut stream, 16).map_err(|_| OFFLINE)? {
+        send(&mut stream, &Value::Null).map_err(|e| unreachable(port, e))?;
+        if !joined(&mut stream, port)? {
             return Ok(None);
         }
         Ok(Some(Self(Mutex::new(stream))))
     }
-    pub fn join(port: u16, gate: &Gate) -> Result<Self, &'static str> {
-        Self::connect(port, gate).map_err(|_| OFFLINE)
+    pub fn join(port: u16, gate: &Gate) -> Result<Self, GateFailure> {
+        // Held until the owner has answered, so two callers never start two owners.
+        let (_lock, mut stream) = Self::connect(port).map_err(|e| unreachable(port, e))?;
+        send(&mut stream, &gate.credentials()).map_err(|e| unreachable(port, e))?;
+        if !joined(&mut stream, port)? {
+            return Err(GateFailure::configure(port, "the owner took no gate"));
+        }
+        Ok(Self(Mutex::new(stream)))
     }
-    fn connect(port: u16, gate: &Gate) -> io::Result<Self> {
+    fn connect(port: u16) -> io::Result<(fs::File, TcpStream)> {
         let dir = directory(true)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -143,7 +180,7 @@ impl Peer {
         let existing = fs::read(&path)
             .ok()
             .and_then(|v| serde_json::from_slice::<Address>(&v).ok());
-        let mut stream = match existing.as_ref().and_then(|a| authenticate(a).ok()) {
+        let stream = match existing.as_ref().and_then(|a| authenticate(a).ok()) {
             Some(s) => s,
             None => {
                 let mut command = Command::new(std::env::current_exe()?);
@@ -156,6 +193,7 @@ impl Peer {
                 {
                     use std::os::windows::process::CommandExt;
                     command.creation_flags(0x08000000);
+                    aad_windows::process::keep_standard_streams();
                 }
                 let mut child = command
                     .arg("--aad-request-gate-owner")
@@ -174,11 +212,7 @@ impl Peer {
                 stream
             }
         };
-        send(&mut stream, &gate.credentials())?;
-        if !read::<bool>(&mut stream, 16)? {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        Ok(Self(Mutex::new(stream)))
+        Ok((lock, stream))
     }
     pub fn call(&self, request: &Value) -> Value {
         let mut stream = self.0.lock().unwrap();
@@ -211,6 +245,8 @@ fn serve_peer(
     address: &Address,
     state: &Mutex<Option<State>>,
 ) -> io::Result<()> {
+    // Windows hands the listener's non-blocking mode on to what it accepts.
+    s.set_nonblocking(false)?;
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -219,30 +255,11 @@ fn serve_peer(
     }
     send(&mut s, &address.server)?;
     let credentials: Option<(String, String, ConfigSource)> = read(&mut s, 64 * 1024)?;
-    {
-        let mut slot = state.lock().unwrap();
-        if let Some(credentials) = credentials {
-            let gate = Gate::configured(&credentials.0, credentials.1.clone(), credentials.2)
-                .map_err(io::Error::other)?;
-            if let Some(owner) = slot.as_mut() {
-                if !owner.local.healthy() {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                if owner.credentials != credentials {
-                    owner.local.update(gate).map_err(io::Error::other)?;
-                    owner.credentials = credentials;
-                }
-            } else {
-                *slot = Some(State {
-                    local: Local::start(port, gate).map_err(io::Error::other)?,
-                    credentials,
-                });
-            }
-        } else if slot.is_none() {
-            return send(&mut s, &false);
-        }
+    match configure(port, credentials, &mut state.lock().unwrap()) {
+        Ok(true) => send(&mut s, &true)?,
+        Ok(false) => return send(&mut s, &false),
+        Err(error) => return send(&mut s, &json!({"error": error})),
     }
-    send(&mut s, &true)?;
     s.set_read_timeout(None)?;
     loop {
         let request: Value = read(&mut s, 4096)?;
@@ -262,6 +279,42 @@ fn serve_peer(
         };
         send(&mut s, &reply)?;
     }
+}
+/// Set the gate up as this caller asks; false when it asks for none and there
+/// is none.
+fn configure(
+    port: u16,
+    credentials: Option<(String, String, ConfigSource)>,
+    slot: &mut Option<State>,
+) -> Result<bool, GateFailure> {
+    let Some(credentials) = credentials else {
+        return Ok(slot.is_some());
+    };
+    let gate = Gate::configured(&credentials.0, credentials.1.clone(), credentials.2)
+        .map_err(|e| GateFailure::configure(port, e))?;
+    match slot.as_mut() {
+        Some(owner) if !owner.local.healthy() => {
+            return Err(GateFailure::configure(
+                port,
+                "the gate lost its connection to the browser",
+            ));
+        }
+        Some(owner) if owner.credentials != credentials => {
+            owner
+                .local
+                .update(gate)
+                .map_err(|e| GateFailure::configure(port, e))?;
+            owner.credentials = credentials;
+        }
+        Some(_) => {}
+        None => {
+            *slot = Some(State {
+                local: Local::start(port, gate)?,
+                credentials,
+            });
+        }
+    }
+    Ok(true)
 }
 pub fn serve_owner(port: u16) -> io::Result<()> {
     let members = membership(port)?;
@@ -318,5 +371,69 @@ pub fn serve_owner(port: u16) -> io::Result<()> {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_to_attach_reaches_the_caller_with_its_reason() {
+        // Bound and closed again: nothing listens there.
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let failed = configure(
+            port,
+            Some((
+                "http://127.0.0.1:9/gate".into(),
+                "token".into(),
+                ConfigSource::Explicit,
+            )),
+            &mut None,
+        )
+        .unwrap_err();
+        assert_eq!(failed.stage, GateStage::CdpAttach);
+        assert_eq!(failed.reason, "endpoint_unreachable");
+        assert_eq!(failed.port, port);
+        assert!(failed.cause.is_some());
+
+        // The owner's error frame, and the two answers it always gave.
+        let reply = |value: Value| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut caller = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut owner, _) = listener.accept().unwrap();
+            if !value.is_null() {
+                send(&mut owner, &value).unwrap();
+            }
+            drop(owner);
+            joined(&mut caller, port)
+        };
+        assert_eq!(reply(json!({"error": failed.clone()})), Err(failed));
+        assert_eq!(reply(json!(true)), Ok(true));
+        assert_eq!(reply(json!(false)), Ok(false));
+        assert_eq!(
+            reply(Value::Null).unwrap_err().stage,
+            GateStage::GateConfigure
+        );
+        assert_eq!(
+            reply(json!("yes")).unwrap_err().stage,
+            GateStage::GateOwnerConnect
+        );
+    }
+
+    #[test]
+    fn a_long_cause_is_cut_on_a_character_and_fits_the_reply() {
+        let failure = GateFailure::configure(1, "\u{1}é".repeat(600));
+        assert!(failure.cause.as_ref().unwrap().len() <= 512);
+        assert!(
+            serde_json::to_vec(&json!({"error": failure}))
+                .unwrap()
+                .len()
+                <= REPLY
+        );
     }
 }

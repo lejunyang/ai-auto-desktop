@@ -18,6 +18,7 @@ pub mod secrets;
 pub mod steps;
 pub mod table;
 pub mod transport;
+pub mod truncation;
 pub use model::*;
 pub use secrets::{valid_secret_ref, SecretBindings};
 
@@ -42,6 +43,27 @@ pub fn is_ambiguous(code: &str) -> bool {
 
 pub fn error(code: &str, message: impl Into<String>) -> AutomationError {
     AutomationError::new(code, message).with_effect("not_applied")
+}
+
+/// A truncated observation cannot authorize input or prove uniqueness. Name
+/// the limits the provider actually hit, so the recovery fits them.
+fn truncated(refusal: &str, observation: &Observation) -> AutomationError {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "truncation_reasons".into(),
+        observation
+            .raw
+            .get("truncation_reasons")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    );
+    details.insert("max_nodes".into(), json!(observation.max_nodes));
+    let found = truncation::Truncation::from_details(&Value::Object(details.clone()));
+    error(
+        "CONTROL.OBSERVATION_TRUNCATED",
+        format!("{refusal}: {} {}", found.facts(), found.recovery()),
+    )
+    .with_details(details)
 }
 
 fn click_timing_unsupported() -> AutomationError {
@@ -90,6 +112,11 @@ fn push_retained_within(retained: &mut Vec<Value>, within: Value) -> Result<()> 
 pub trait Backend: Send + Sync {
     fn close(&self) {}
     fn name(&self) -> &str;
+    /// Whether this session gave the backend something to connect to, for one
+    /// that lists nothing until it has. Says nothing about whether it answers.
+    fn connection(&self) -> Option<Value> {
+        None
+    }
     /// Replace an observed protected field from a server-owned binding. A
     /// backend must revalidate protection, editability and target identity.
     /// This is separate from ordinary text input and never uses the clipboard.
@@ -1347,12 +1374,40 @@ impl Session {
             (result, tracked)
         };
         if let Some((tracker, page, end)) = tracked {
-            let records = tracker.finish(&page, end, || context.cancellation().is_cancelled());
-            if !records.is_empty() {
-                let mut failure=error("BROWSER.REQUEST_BLOCKED","The request gate blocked a browser request. See blocked_requests for the decision and next step.").with_effect("unknown");
+            let cancelled = || context.cancellation().is_cancelled();
+            let (decided, records) = tracker.finish(&page, end, context.deadline, cancelled);
+            let failure = if !records.is_empty() {
+                Some(error("BROWSER.REQUEST_BLOCKED","The request gate blocked a browser request. See blocked_requests for the decision and next step."))
+            } else if !decided {
+                let (code, what) = if cancelled() {
+                    ("CONTROL.CANCELLED", "The call was cancelled")
+                } else {
+                    ("CONTROL.TIMEOUT", "The call's time ran out")
+                };
+                Some(error(code, format!("{what} while the request gate was still deciding on a request the action made. The request goes out if it is approved later, so read the result (observe, or browser_network) before trying again.")))
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                let mut failure = failure.with_effect("unknown");
+                if !records.is_empty() {
+                    failure
+                        .details
+                        .insert("blocked_requests".into(), json!(records));
+                }
                 failure
                     .details
-                    .insert("blocked_requests".into(), json!(records));
+                    .insert("request_gate_decided".into(), json!(decided));
+                match result {
+                    // What was done stays countable though the call failed.
+                    Ok(done) => {
+                        let actions = done["actions"].as_u64().unwrap_or(1);
+                        failure
+                            .details
+                            .insert("completed_actions".into(), json!(actions));
+                    }
+                    Err(earlier) => failure = failure.with_cause(earlier),
+                }
                 result = Err(failure);
             }
         }
@@ -1397,6 +1452,7 @@ impl Session {
             Operation::Targets { provider } => {
                 let mut resources = BTreeMap::new();
                 let mut unavailable = self.failures.clone();
+                let mut connections = serde_json::Map::new();
                 if let Some(provider) = provider {
                     if !self.allowed_provider(provider) {
                         return Err(error("POLICY.DENIED", "target provider is outside this session's grant"));
@@ -1408,6 +1464,9 @@ impl Session {
                     .values()
                     .filter(|b| self.allowed_provider(b.name()) && provider.as_deref().is_none_or(|name| name == b.name()))
                 {
+                    if let Some(connection) = backend.connection() {
+                        connections.insert(backend.name().into(), connection);
+                    }
                     match backend.resources(context.remaining()?) {
                         Ok(items) => {
                             for item in items {
@@ -1455,7 +1514,11 @@ impl Session {
                 // network reads do not lose a granted frame's collected
                 // requests; document-level revocation still filters them.
                 state.granted_resources.extend(grants);
-                Ok(json!({"resources": public, "unavailable": unavailable}))
+                let mut listed = json!({"resources": public, "unavailable": unavailable});
+                if !connections.is_empty() {
+                    listed["connections"] = Value::Object(connections);
+                }
+                Ok(listed)
             }
             Operation::Observe {
                 resource_id,
@@ -1595,9 +1658,9 @@ impl Session {
                     ));
                 }
                 if observation.raw["truncated"] == true {
-                    return Err(error(
-                        "CONTROL.OBSERVATION_TRUNCATED",
+                    return Err(truncated(
                         "truncated observation cannot authorize input",
+                        &observation,
                     ));
                 }
                 validate_action(action, &self.policy.browser_access)?;
@@ -1710,9 +1773,9 @@ impl Session {
                             ));
                         }
                         if destination.raw["truncated"] == true {
-                            return Err(error(
-                                "CONTROL.OBSERVATION_TRUNCATED",
+                            return Err(truncated(
                                 "truncated destination observation cannot authorize input",
+                                &destination,
                             ));
                         }
                         if destination_node["provenance"]["scope_context"] == true {
@@ -1830,13 +1893,13 @@ impl Session {
                 if let Some(locator) = verify {
                     let verification = self.wait(&target.resource_id, locator, WaitCondition::Appears, None, observation.max_nodes, None, observation.scope.as_deref(), context);
                     return Ok(match verification {
-                        Ok(evidence) => json!({"submitted": true, "verified": true, "verification": "verified", "evidence": evidence, "backend_result": value}),
-                        Err(failure) => json!({"submitted": true, "verified": false, "verification": if matches!(failure.code.as_str(), "CONTROL.WAIT_TIMEOUT" | "CONTROL.TIMEOUT") { "timeout_unconfirmed" } else { "unconfirmed" }, "diagnostics": self.verification_diagnostics(&target.resource_id), "verification_error": {"code": failure.code, "message": failure.message, "details": failure.details}, "backend_result": value}),
+                        Ok(evidence) => json!({"submitted": true, "resource_id": observation.resource_id, "verified": true, "verification": "verified", "evidence": evidence, "backend_result": value}),
+                        Err(failure) => json!({"submitted": true, "resource_id": observation.resource_id, "verified": false, "verification": if matches!(failure.code.as_str(), "CONTROL.WAIT_TIMEOUT" | "CONTROL.TIMEOUT") { "timeout_unconfirmed" } else { "unconfirmed" }, "diagnostics": self.verification_diagnostics(&target.resource_id), "verification_error": {"code": failure.code, "message": failure.message, "details": failure.details}, "backend_result": value}),
                     });
                 }
                 context.remaining()?;
                 Ok(
-                    json!({"submitted": true, "provider": observation.provider, "operation": action.name(), "backend_result": value, "requires_fresh_observation": true}),
+                    json!({"submitted": true, "provider": observation.provider, "operation": action.name(), "resource_id": observation.resource_id, "backend_result": value, "requires_fresh_observation": true}),
                 )
             }
             Operation::ReadCanvasObjects { target, options } => {
@@ -2370,9 +2433,9 @@ impl Session {
         context: &Context,
     ) -> Result<Value> {
         if observation.raw["truncated"] == true {
-            return Err(error(
-                "CONTROL.OBSERVATION_TRUNCATED",
+            return Err(truncated(
                 "truncated observation cannot prove uniqueness",
+                observation,
             ));
         }
         let backend = &self.backends[&observation.provider];

@@ -71,10 +71,7 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
     XkbStateRec initial{};
     PhysicalMap initial_map(display);
     std::vector<PhysicalStroke> mapped;
-    std::vector<DynamicMapping> dynamic;
-    std::vector<std::vector<KeySym>> original;
-    int per_code = 0;
-    bool mapping_changed = false;
+    std::optional<LentKeys> lent;
     auto restore_repeat = [&] {
         if (!repeat_disabled) return true;
         XKeyboardControl controls{};
@@ -86,15 +83,6 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
         repeat_disabled.reset();
         return true;
     };
-    auto restore = [&] {
-        if (!mapping_changed) return true;
-        g_x_error = false;
-        for (std::size_t i = 0; i < dynamic.size(); ++i)
-            XChangeKeyboardMapping(display, dynamic[i].keycode, per_code, original[i].data(), 1);
-        XSync(display, False);
-        mapping_changed = false;
-        return !g_x_error;
-    };
     auto finish = [&](std::string_view problem) {
         if (held) {
             (void) AtomicBurst(display, []() -> std::string_view { return {}; }, [&] {
@@ -104,7 +92,7 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
             held = held_shift = 0;
         }
         if (!restore_repeat()) problem = "keyboard_restore_failed";
-        if (!restore()) problem = "keyboard_restore_failed";
+        if (lent && !lent->Restore()) problem = "keyboard_restore_failed";
         progress.Emit(display);
         XCloseDisplay(display);
         if (!problem.empty()) {
@@ -119,72 +107,22 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
     if (!initial_map.value || XkbGetState(display, XkbUseCoreKbd, &initial) != Success)
         return finish("keyboard_map_unavailable");
     if (initial.base_mods || initial.latched_mods) return finish("input_already_held");
-    KeyCode shift = 0;
-    for (int code = initial_map.value->min_key_code; code <= initial_map.value->max_key_code; ++code) {
-        if (PhysicalShift(initial_map.value, static_cast<KeyCode>(code))) {
-            unsigned consumed = 0;
-            KeySym symbol = NoSymbol;
-            if (!XkbTranslateKeyCode(initial_map.value, static_cast<KeyCode>(code),
-                XkbBuildCoreState(initial.locked_mods,initial.group),&consumed,&symbol)
-                || (symbol != XK_Shift_L && symbol != XK_Shift_R)) continue;
-            shift = static_cast<KeyCode>(code);
-            break;
-        }
-    }
+    const KeyCode shift = ShiftKey(initial_map.value, initial);
     if (physical) {
         for (const auto &stroke : plan.strokes) {
-            const KeySym wanted = stroke.cp == '\n' ? XK_Return : stroke.cp == 8 ? XK_BackSpace :
-                stroke.cp <= 0xff ? static_cast<KeySym>(stroke.cp) : static_cast<KeySym>(0x01000000U | stroke.cp);
-            bool found = false;
-            for (int shifted = 0; shifted <= 1 && !found; ++shifted) {
-                if (shifted && !shift) continue;
-                for (int code = initial_map.value->min_key_code; code <= initial_map.value->max_key_code; ++code) {
-                    if (PhysicalSymbol(initial_map.value, static_cast<KeyCode>(code), initial.group,
-                                       initial.locked_mods | (shifted ? ShiftMask : 0), wanted)) {
-                        mapped.push_back({static_cast<KeyCode>(code), shifted != 0, wanted});
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if (!found) return finish("unsupported_keyboard_mapping");
+            const auto existing = ExistingStroke(initial_map.value, initial, shift, SymbolOf(stroke.cp));
+            if (!existing) return finish("unsupported_keyboard_mapping");
+            mapped.push_back(*existing);
         }
     } else {
-        int minimum = 0, maximum = 0;
-        XDisplayKeycodes(display, &minimum, &maximum);
-        KeySym *map = XGetKeyboardMapping(display, static_cast<KeyCode>(minimum), maximum - minimum + 1, &per_code);
-        if (!map || per_code < 1) {
-            if (map) XFree(map);
-            return finish("keyboard_map_unavailable");
-        }
         std::vector<std::uint32_t> chars;
         for (const auto &stroke : plan.strokes) chars.push_back(stroke.cp);
-        const auto spares = FindUnusedKeycodes(display, minimum, maximum, per_code, map);
-        const auto keys = BuildKeyPlan(chars, minimum, maximum, per_code, map, spares);
-        if (keys) {
-            dynamic = keys->dynamic_mappings;
-            for (const auto &entry : dynamic) {
-                const int offset = (entry.keycode - minimum) * per_code;
-                original.emplace_back(map + offset, map + offset + per_code);
-            }
-            for (std::size_t i = 0; i < keys->strokes.size(); ++i) {
-                const auto &stroke = keys->strokes[i];
-                const auto cp = chars[i];
-                const KeySym symbol = cp == '\n' ? XK_Return : cp <= 0xff ? cp : (0x01000000U | cp);
-                mapped.push_back({stroke.keycode, stroke.shift, symbol});
-            }
-        }
-        XFree(map);
+        auto keys = BuildKeyPlan(display, chars, initial_map.value, initial, shift);
         if (!keys) return finish("unsupported_keyboard_mapping");
-        mapping_changed = !dynamic.empty();
-        for (const auto &entry : dynamic) {
-            std::vector<KeySym> replacement(static_cast<std::size_t>(per_code), NoSymbol);
-            replacement[0] = entry.keysym;
-            XChangeKeyboardMapping(display, entry.keycode, per_code, replacement.data(), 1);
-        }
-        XSync(display, False);
-        if (g_x_error) return finish("keyboard_map_failed");
-        if (mapping_changed) usleep(50'000);
+        lent.emplace(display, keys->lent);
+        if (!lent->Install()) return finish("keyboard_map_failed");
+        if (!keys->Settle(display, initial, shift)) return finish("unsupported_keyboard_mapping");
+        mapped = std::move(keys->strokes);
     }
     PhysicalMap prepared_map(display);
     for (const auto &stroke : mapped) {
@@ -278,9 +216,8 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
                   << ",\"down_ms\":" << std::chrono::duration_cast<TypingMs>(down - start).count()
                   << ",\"up_ms\":" << std::chrono::duration_cast<TypingMs>(up - start).count() << "}" << std::endl;
         const bool intermediate = i + 1 < mapped.size();
-        const bool dynamic_last = std::any_of(dynamic.begin(), dynamic.end(),
-            [&](const DynamicMapping &entry) { return entry.keycode == stroke.code; });
-        if (const auto problem = FinishTextStroke(barrier, intermediate || dynamic_last, display, pid, pid_atom,
+        const bool lent_last = lent && lent->Has(stroke.code);
+        if (const auto problem = FinishTextStroke(barrier, intermediate || lent_last, display, pid, pid_atom,
                                                   binding, deadline, intermediate ? confirmation : kTextEventWait);
             !problem.empty()) return finish(problem);
         previous = down;

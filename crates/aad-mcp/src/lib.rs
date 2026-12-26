@@ -379,14 +379,19 @@ notifications/cancelled to request cancellation of an in-flight JSON-RPC request
         if control_tools::method(name).is_some() {
             let request = control_tools::prepare(name, &arguments, self.control.as_ref())
                 .map_err(|e| (protocol::INVALID_PARAMS, e))?;
-            if !self.start(rpc_id, Some(&request.request_id), None) {
+            // A cancel runs beside the call it stops, so it never becomes the
+            // current one: that would lose the call a notification may still name.
+            let beside = name == control_tools::CANCEL;
+            if !beside && !self.start(rpc_id, Some(&request.request_id), None) {
                 return Ok(content(
                     &control_tools::payload(self.not_started(&request)),
                     true,
                 ));
             }
             let response = self.control.request(&request);
-            self.calls.lock().unwrap().current = None;
+            if !beside {
+                self.calls.lock().unwrap().current = None;
+            }
             let is_error = response.error.is_some();
             let mut payload = control_tools::payload(response);
             if !is_error
@@ -612,7 +617,10 @@ fn content(value: &Value, is_error: bool) -> Value {
 }
 
 /// Serve MCP over the given streams until end of input.
-pub fn serve(input: impl BufRead + Send + 'static, output: impl Write) -> std::io::Result<()> {
+pub fn serve(
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+) -> std::io::Result<()> {
     serve_with(input, output, Server::new())
 }
 
@@ -632,24 +640,42 @@ pub fn serve_stdio_with(server: Server) -> std::io::Result<()> {
 /// Serve MCP over the given streams with this server until end of input.
 ///
 /// One call at a time: each request is answered before the next one starts,
-/// so no two calls run at once and replies come back in order. The reader
-/// thread reads ahead and handles `notifications/cancelled` itself: one for
-/// the control call being answered reaches the session, and a call cancelled
-/// while it waits is answered CONTROL.CANCELLED (not_applied) without running.
+/// so no two actions run at once. The reader thread reads ahead and handles
+/// cancellation itself: `notifications/cancelled` or a `control_cancel` call
+/// for the control call being answered reaches the session, and a call
+/// cancelled while it waits is answered CONTROL.CANCELLED (not_applied)
+/// without running. A `control_cancel` reply can therefore come before the
+/// reply to an earlier request; replies are matched by id.
 pub fn serve_with(
     input: impl BufRead + Send + 'static,
-    mut output: impl Write,
+    output: impl Write + Send + 'static,
     server: Server,
 ) -> std::io::Result<()> {
     let server = Arc::new(server);
+    let output = Arc::new(Mutex::new(Replies {
+        output,
+        broken: false,
+    }));
     let (lines, queue) = std::sync::mpsc::channel::<std::io::Result<String>>();
     let reader = server.clone();
+    let beside = output.clone();
     std::thread::spawn(move || {
         for line in input.lines() {
             if let Ok(text) = &line {
                 if let Ok(request) = protocol::parse(text) {
                     if request.method == "notifications/cancelled" && request.is_notification() {
                         reader.handle(&request);
+                        continue;
+                    }
+                    if request.id.is_some() && calls_cancel(&request) {
+                        let Some(response) = reader.handle(&request) else {
+                            continue;
+                        };
+                        if beside.lock().unwrap().send(&response).is_err() {
+                            // Nobody reads the replies any more: stop the action too.
+                            reader.disconnect();
+                            break;
+                        }
                         continue;
                     }
                     if let Some(id) = &request.id {
@@ -663,19 +689,44 @@ pub fn serve_with(
             }
         }
     });
-    let served = serve_lines(queue, &mut output, &server);
+    let served = serve_lines(queue, &output, &server);
     // End of input (or a broken pipe) ends whatever the session still holds.
     server.disconnect();
     served
 }
 
+fn calls_cancel(request: &Request) -> bool {
+    request.method == "tools/call" && request.params["name"] == control_tools::CANCEL
+}
+
+/// The reply stream both threads write: one whole line at a time.
+struct Replies<W> {
+    output: W,
+    broken: bool,
+}
+
+impl<W: Write> Replies<W> {
+    fn send(&mut self, response: &impl std::fmt::Display) -> std::io::Result<()> {
+        if self.broken {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        // Flush per message: an MCP client blocks waiting for the reply.
+        let sent = writeln!(self.output, "{response}").and_then(|()| self.output.flush());
+        self.broken = sent.is_err();
+        sent
+    }
+}
+
 fn serve_lines(
     queue: std::sync::mpsc::Receiver<std::io::Result<String>>,
-    output: &mut impl Write,
+    output: &Mutex<Replies<impl Write>>,
     server: &Server,
 ) -> std::io::Result<()> {
     for line in queue {
         let line = line?;
+        if output.lock().unwrap().broken {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -684,9 +735,7 @@ fn serve_lines(
             Err(error) => Some(error),
         };
         if let Some(response) = response {
-            writeln!(output, "{response}")?;
-            // Flush per message: an MCP client blocks waiting for the reply.
-            output.flush()?;
+            output.lock().unwrap().send(&response)?;
         }
     }
     Ok(())
@@ -695,6 +744,25 @@ fn serve_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a served session wrote, readable after it ends.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Shared {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn request(method: &str, params: Value) -> Request {
         Request {
@@ -1096,10 +1164,10 @@ mod tests {
         ]
         .join("\n");
 
-        let mut output = Vec::new();
-        serve(std::io::Cursor::new(script), &mut output).expect("the session completes");
+        let output = Shared::default();
+        serve(std::io::Cursor::new(script), output.clone()).expect("the session completes");
 
-        let text = String::from_utf8(output).unwrap();
+        let text = output.text();
         let responses: Vec<Value> = text
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -1117,10 +1185,10 @@ mod tests {
     fn malformed_input_is_answered_without_ending_the_session() {
         let script = ["{oops", r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#].join("\n");
 
-        let mut output = Vec::new();
-        serve(std::io::Cursor::new(script), &mut output).expect("the session survives");
+        let output = Shared::default();
+        serve(std::io::Cursor::new(script), output.clone()).expect("the session survives");
 
-        let text = String::from_utf8(output).unwrap();
+        let text = output.text();
         let responses: Vec<Value> = text
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -1137,10 +1205,10 @@ mod tests {
     fn blank_lines_are_ignored() {
         let script = "\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n";
 
-        let mut output = Vec::new();
-        serve(std::io::Cursor::new(script), &mut output).unwrap();
+        let output = Shared::default();
+        serve(std::io::Cursor::new(script), output.clone()).unwrap();
 
-        let text = String::from_utf8(output).unwrap();
+        let text = output.text();
         assert_eq!(text.lines().filter(|l| !l.trim().is_empty()).count(), 1);
     }
 
@@ -1148,10 +1216,10 @@ mod tests {
     fn every_response_is_a_single_line_of_json() {
         // A client reads one message per line; an embedded newline desynchronises it.
         let script = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
-        let mut output = Vec::new();
-        serve(std::io::Cursor::new(script), &mut output).unwrap();
+        let output = Shared::default();
+        serve(std::io::Cursor::new(script), output.clone()).unwrap();
 
-        let text = String::from_utf8(output).unwrap();
+        let text = output.text();
         assert_eq!(text.trim_end().lines().count(), 1);
         assert!(serde_json::from_str::<Value>(text.trim_end()).is_ok());
     }

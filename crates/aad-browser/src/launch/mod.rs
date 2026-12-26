@@ -5,8 +5,8 @@ mod occupancy;
 mod profile;
 pub use occupancy::ensure_available;
 pub use profile::{
-    browser_exe, copy_login_profile, copy_selected_profile, list_profiles, real_user_data,
-    select_profile, selected_profile, validate_copy_destination,
+    browser_exe, browser_exe_for, copy_login_profile, copy_selected_profile, list_profiles,
+    real_user_data, select_profile, selected_profile, validate_copy_destination,
 };
 
 use crate::{cdp::Client, connection::Connection, ws::WebSocket};
@@ -132,7 +132,7 @@ impl Browser {
         let exe = options
             .executable
             .clone()
-            .or_else(|| browser_exe(Some(&options.browser)))
+            .or_else(|| browser_exe_for(&options.browser, options.copy_from.as_deref()))
             .ok_or_else(|| {
                 format!(
                     "{} executable not found; use --browser-executable",

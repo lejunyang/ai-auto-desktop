@@ -12,7 +12,11 @@ GTK 3 插件通过目标进程现有的 AT-SPI 连接接收请求。控制端从
 | GTK 4 的 GtkButton | `aad do invoke` | 对敏感且可见的按钮读取规范动作，派发前再次核对角色、动作名称和槽位。验收读取点击处理器记录。 |
 | GTK 4 的可编辑多行文本控件 | `aad do fill` | 要求 Text 角色、MultiLine、Editable、Sensitive、Visible 和 EditableText 接口，调用目标对象的 SetTextContents。验收读取 GtkTextBuffer 的 Unicode 内容。 |
 
-GTK 4.8.3 的适配器用 Sensitive 表示可用，子控件通常没有 Enabled 或 Showing。这里针对按钮激活和多行编辑采用该版本的语义。单行 GTK 4 输入框的遮蔽属性未必能从通用 Text 角色区分。GTK 3 插件用到的注册表、GdkEventKey 与 GdkEventScroll 属于 GTK 3 / ATK 实现。GTK 4 低层键盘、滚轮、悬停和拖动仍需独立集成。[GTK 4.8.3 状态映射](https://github.com/GNOME/gtk/blob/4.8.3/gtk/a11y/gtkatspicontext.c) · [GTK 4.8.3 角色映射](https://github.com/GNOME/gtk/blob/4.8.3/gtk/a11y/gtkatspiutils.c) · [ATK 对象注册表](https://github.com/GNOME/at-spi2-core/blob/main/atk-adaptor/accessible-register.c)
+GTK 4.8.3 的适配器用 Sensitive 表示可用，子控件通常没有 Enabled 或 Showing。这里针对按钮激活和多行编辑采用该版本的语义；X11 上的 GTK 4.8.x 采用同一规则，私有 Xvfb 的验收见[平台能力矩阵](../testing/platform-capability-matrix.md)。
+
+GTK 4.8 的单行输入框在 X11 和 Wayland 上都不提供语义 fill。2026-12-14 在 GTK 4.8.3 上对照：普通 GtkEntry 与 `set_visibility(False)` 的 GtkEntry 都报 Text 角色，状态同为 editable、focusable、sensitive、visible，接口同为 Accessible、Action、Component、EditableText、Text，属性只有 `toolkit=GTK`，动作同为 `activate`，默认文本属性同为 `invisible=false`；Text 接口对两者都返回明文。只有 GtkPasswordEntry 报 PasswordText，按保护对象处理。没有可依据的原生信号能把掩码框排除在外，放开单行就会让掩码框接受明文写入，因此只有可编辑、非只读的多行 Text 公开 `set_text`。
+
+GTK 3 插件用到的注册表、GdkEventKey 与 GdkEventScroll 属于 GTK 3 / ATK 实现。GTK 4 低层键盘、滚轮、悬停和拖动仍需独立集成。[GTK 4.8.3 状态映射](https://github.com/GNOME/gtk/blob/4.8.3/gtk/a11y/gtkatspicontext.c) · [GTK 4.8.3 角色映射](https://github.com/GNOME/gtk/blob/4.8.3/gtk/a11y/gtkatspiutils.c) · [ATK 对象注册表](https://github.com/GNOME/at-spi2-core/blob/main/atk-adaptor/accessible-register.c)
 
 ## 本机效果
 

@@ -669,7 +669,8 @@ pub fn run(args: &AssistArgs) -> Result<Value> {
         limits: transfer::Limits::new(args.clipboard_max_mb),
     };
     let _request_gate =
-        aad_browser::gate_session::GateParticipant::join(args.browser_port.unwrap_or_default())?;
+        aad_browser::gate_session::GateParticipant::join(args.browser_port.unwrap_or_default())
+            .map_err(|e| e.to_string())?;
     let first = config.first();
     let stop = Arc::new(AtomicBool::new(false));
     {

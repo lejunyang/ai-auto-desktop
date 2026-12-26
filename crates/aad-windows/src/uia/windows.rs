@@ -17,8 +17,8 @@ use crate::clipboard::Paste;
 use crate::com::ensure as ensure_com;
 use crate::input::{
     button_events, deliver_atomically, deliver_pointer, deliver_scroll, ensure_inputs_released,
-    ensure_modifiers_released, modified_pointer_inputs, mouse_event, to_absolute,
-    virtual_key_event, Chord, HeldInput, KeyTextSequence,
+    ensure_modifiers_released, modified_pointer_inputs, mouse_event, virtual_key_event, Chord,
+    Displays, HeldInput, KeyTextSequence,
 };
 use crate::uia::backend::{
     ensure_hold_budget, ensure_input_active, ensure_input_deadline, wait_input_hold, Backend,
@@ -30,7 +30,7 @@ use crate::uia::model::{Bounds, Node, States, WindowInfo};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
-use windows::core::{implement, BSTR, PWSTR};
+use windows::core::{implement, Interface, BSTR, PWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, HWND, LPARAM, MAX_PATH, POINT, RECT, TRUE, WPARAM,
@@ -46,7 +46,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation,
+    CUIAutomation8,
     IUIAutomation,
+    IUIAutomation2,
     IUIAutomationElement,
     IUIAutomationEventHandler,
     IUIAutomationEventHandler_Impl,
@@ -54,6 +56,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationPropertyChangedEventHandler,
     IUIAutomationPropertyChangedEventHandler_Impl,
+    IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern,
     IUIAutomationValuePattern,
     IUIAutomationWindowPattern,
@@ -87,6 +90,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ProgressBarControlTypeId,
     UIA_RadioButtonControlTypeId,
     UIA_ScrollBarControlTypeId,
+    UIA_SelectionItemPatternId,
     UIA_SelectionItem_ElementSelectedEventId,
     UIA_SemanticZoomControlTypeId,
     UIA_SeparatorControlTypeId,
@@ -129,9 +133,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VIRTUAL_KEY,
-    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_LWIN, VK_MENU,
+    GetKeyState, GetKeyboardLayout, IsWindowEnabled, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_LWIN, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW,
@@ -141,8 +145,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongW, IsWindow, IsZoomed, PostMessageW, ShowWindow, GWL_STYLE, SHOW_WINDOW_CMD,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    GetWindow, GetWindowLongW, IsWindow, IsZoomed, PostMessageW, ShowWindow, GWL_STYLE,
+    GW_ENABLEDPOPUP, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_NORMAL, WM_PASTE};
 
@@ -181,8 +186,23 @@ fn dpi_awareness() -> &'static str {
 fn automation() -> Result<IUIAutomation> {
     ensure_dpi_awareness();
     ensure_com();
+    if let Ok(quiet) = quiet_automation() {
+        return Ok(quiet);
+    }
     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
         .map_err(|error| DriverError::unavailable(format!("UI Automation is unavailable: {error}")))
+}
+
+/// A client whose pattern calls leave the focus alone. By default Invoke and
+/// SetValue first focus their element, which brings its window to the front and
+/// sends what the person is typing elsewhere into it. Actions that do need the
+/// foreground take it themselves.
+fn quiet_automation() -> windows::core::Result<IUIAutomation> {
+    unsafe {
+        let client: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        client.SetAutoSetFocus(false)?;
+        client.cast()
+    }
 }
 
 /// The native Windows backend.
@@ -484,7 +504,8 @@ impl Backend for WindowsUiaBackend {
         // would fire against wherever focus happened to be.
         let element = self.require(window_id, node)?;
         let chord = Chord::parse(keys)?;
-        focus_for_keys(&self.automation, parse_window_id(window_id)?, &element)?;
+        let handle = ensure_ready(window_id, &element, node, &[])?;
+        focus_for_keys(&self.automation, handle, &element)?;
         let inputs = chord.to_inputs();
         ensure_input_deadline(deadline)?;
 
@@ -526,7 +547,8 @@ impl Backend for WindowsUiaBackend {
         let Some(hold_ms) = hold_ms else {
             let element = self.require(window_id, node)?;
             let inputs = Chord::parse(keys)?.to_inputs();
-            focus_for_keys(&self.automation, parse_window_id(window_id)?, &element)?;
+            let handle = ensure_ready(window_id, &element, node, &[])?;
+            focus_for_keys(&self.automation, handle, &element)?;
             ensure_input_active(deadline, cancellation.as_deref())?;
             let mut held = HeldInput::new_cancellable(deadline, cancellation)?;
             let result = held
@@ -536,7 +558,7 @@ impl Backend for WindowsUiaBackend {
         };
         ensure_hold_budget(hold_ms, deadline)?;
         let element = self.require_hold_target(window_id, node)?;
-        let handle = parse_window_id(window_id)?;
+        let handle = ensure_ready(window_id, &element, node, &[])?;
         let chord = Chord::parse(keys)?;
         let inputs = chord.to_inputs();
         ensure_inputs_released(&inputs)?;
@@ -568,17 +590,15 @@ impl Backend for WindowsUiaBackend {
     }
 
     fn pointer_click(&self, window_id: &str, node: &Node) -> Result<()> {
-        let (handle, _) = self.element_for(window_id)?;
         let (x, y) = crate::uia::backend::click_point(node.bounds)?;
+        let absolute = reach(&Displays::read()?, node, (x, y))?;
+        let element = self.require(window_id, node)?;
+        let handle = ensure_ready(window_id, &element, node, &[(x, y)])?;
 
         // Clicking a background window would deliver the click to whatever is
         // actually in front, so raise the target first.
         bring_to_front(handle);
         self.ensure_hits(window_id, node, (x, y))?;
-
-        // The same normalisation every other gesture uses. This path used to
-        // scale by the full width, which lands one pixel up/left of the point.
-        let absolute = to_absolute((x, y))?;
         let inputs = [
             mouse_event(absolute, MOUSEEVENTF_MOVE),
             mouse_event(absolute, MOUSEEVENTF_LEFTDOWN),
@@ -601,14 +621,15 @@ impl Backend for WindowsUiaBackend {
             .deadline
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
         ensure_input_active(deadline, gesture.cancellation.as_deref())?;
-        let (handle, _) = self.element_for(window_id)?;
         let point = element_point(node.bounds, gesture.fraction)?;
+        let absolute = reach(&Displays::read()?, node, point)?;
+        let element = self.require(window_id, node)?;
+        let handle = ensure_ready(window_id, &element, node, &[point])?;
 
         // Same reasoning as pointer_click: a background window would misroute
         // the event, so raise the target first.
         bring_to_front(handle);
         self.ensure_hits(window_id, node, point)?;
-        let absolute = to_absolute(point)?;
         ensure_input_active(deadline, gesture.cancellation.as_deref())?;
 
         if let Some(scroll) = gesture.scroll {
@@ -667,11 +688,32 @@ impl Backend for WindowsUiaBackend {
         if !gesture.path.is_empty() {
             return self.path_drag(window_id, from, to, gesture, deadline);
         }
-        let (handle, _) = self.element_for(window_id)?;
         let start_point = element_point(from.bounds, gesture.fraction)?;
         let end_point = element_point(to.bounds, gesture.to_fraction)?;
-        let start = to_absolute(start_point)?;
-        let end = to_absolute(end_point)?;
+        let displays = Displays::read()?;
+        let start = reach(&displays, from, start_point)?;
+        let end = reach(&displays, to, end_point)?;
+        // The points between are ours, in pixels like the ends, so a straight
+        // line across a gap between displays is refused rather than bent.
+        let between = (1..DRAG_STEPS)
+            .map(|step| {
+                let at = |a: i32, b: i32| {
+                    let t = f64::from(step) / f64::from(DRAG_STEPS);
+                    a + (f64::from(b - a) * t).round() as i32
+                };
+                let point = (
+                    at(start_point.0, end_point.0),
+                    at(start_point.1, end_point.1),
+                );
+                displays
+                    .to_absolute(point)
+                    .map_err(|error| error.with_detail("segment", serde_json::json!("path")))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let destination = self.require(window_id, to)?;
+        ensure_ready(window_id, &destination, to, &[end_point])?;
+        let source = self.require(window_id, from)?;
+        let handle = ensure_ready(window_id, &source, from, &[start_point])?;
 
         bring_to_front(handle);
         self.ensure_hits(window_id, from, start_point)?;
@@ -686,11 +728,8 @@ impl Backend for WindowsUiaBackend {
             mouse_event(start, MOUSEEVENTF_MOVE),
             mouse_event(start, down),
         ];
-        for step in 1..DRAG_STEPS {
-            let t = step as f64 / DRAG_STEPS as f64;
-            let x = start.0 + ((end.0 - start.0) as f64 * t).round() as i32;
-            let y = start.1 + ((end.1 - start.1) as f64 * t).round() as i32;
-            inputs.push(mouse_event((x, y), MOUSEEVENTF_MOVE));
+        for point in between {
+            inputs.push(mouse_event(point, MOUSEEVENTF_MOVE));
         }
         inputs.push(mouse_event(end, MOUSEEVENTF_MOVE));
         inputs.push(mouse_event(end, up));
@@ -913,14 +952,18 @@ impl WindowsUiaBackend {
         let mut fractions = vec![gesture.fraction.expect("explicit source")];
         fractions.extend_from_slice(&gesture.path);
         fractions.push(gesture.to_fraction.expect("explicit destination"));
-        let handle = parse_window_id(window_id)?;
-        bring_to_front(handle);
-        let original = self.require_hold_target(window_id, from)?;
+        let displays = Displays::read()?;
         let mut route = Vec::new();
         for fraction in fractions {
             let point = element_point(from.bounds, Some(fraction))?;
+            route.push((point, reach(&displays, from, point)?));
+        }
+        let points: Vec<_> = route.iter().map(|(point, _)| *point).collect();
+        let original = self.require_hold_target(window_id, from)?;
+        let handle = ensure_ready(window_id, &original, from, &points)?;
+        bring_to_front(handle);
+        for point in points {
             self.ensure_hits(window_id, from, point)?;
-            route.push((point, to_absolute(point)?));
         }
         let verify = |point| -> Result<()> {
             ensure_input_active(deadline, gesture.cancellation.as_deref())?;
@@ -1291,7 +1334,11 @@ fn describe_element(
         }
     }
     let has = |id| unsafe { element.GetCurrentPattern(id) }.is_ok();
-    if has(UIA_InvokePatternId) || has(UIA_TogglePatternId) || has(UIA_LegacyIAccessiblePatternId) {
+    if has(UIA_InvokePatternId)
+        || has(UIA_TogglePatternId)
+        || has(UIA_SelectionItemPatternId)
+        || (has(UIA_LegacyIAccessiblePatternId) && !selected_by_click(&role))
+    {
         actions.push("invoke".to_string());
     }
     if states.protected == Some(true)
@@ -1452,6 +1499,80 @@ fn finish_held_input(held: &mut HeldInput, result: Result<()>) -> Result<()> {
             .with_detail("hold_watchdog_expired", serde_json::json!(expired))
             .with_detail("input_cancelled", serde_json::json!(cancelled))
     })
+}
+
+/// The absolute coordinates of a point on `node`, or a refusal when no display
+/// shows it.
+fn reach(displays: &Displays, node: &Node, point: (i32, i32)) -> Result<(i32, i32)> {
+    displays.to_absolute(point).map_err(|error| {
+        error
+            .with_detail("node_id", serde_json::json!(node.node_id))
+            .into()
+    })
+}
+
+/// Refuse synthetic input the target cannot take, before anything the person
+/// would notice: raising a window, moving focus or taking the clipboard.
+///
+/// Read only. What it reads is the live state, since the window may have been
+/// minimised, disabled by a dialog or moved after it was observed. `points`
+/// are where the pointer will go; keys pass none.
+fn ensure_ready(
+    window_id: &str,
+    element: &IUIAutomationElement,
+    node: &Node,
+    points: &[(i32, i32)],
+) -> Result<HWND> {
+    let handle = parse_window_id(window_id)?;
+    let refuse = |code: &str, message: &str| {
+        DriverError::new(code, message).with_detail("node_id", serde_json::json!(node.node_id))
+    };
+    if !unsafe { IsWindow(handle) }.as_bool() {
+        return Err(DriverError::stale("the observed window is gone"));
+    }
+    if unsafe { IsIconic(handle) }.as_bool() {
+        return Err(refuse(
+            "DRIVER.WINDOW_MINIMIZED",
+            "the window is minimised, so it can take no input; nothing was raised or sent",
+        ));
+    }
+    if !unsafe { IsWindowEnabled(handle) }.as_bool() {
+        let mut error = refuse(
+            "DRIVER.TARGET_DISABLED",
+            "the window takes no input while a dialog of it is open; nothing was raised or sent",
+        )
+        .with_detail("reason", serde_json::json!("window_disabled"));
+        if let Ok(dialog) = unsafe { GetWindow(handle, GW_ENABLEDPOPUP) } {
+            if !dialog.0.is_null() && dialog != handle {
+                error = error.with_detail(
+                    "blocking_window_id",
+                    serde_json::json!(format!("hwnd:{}", dialog.0 as isize)),
+                );
+            }
+        }
+        return Err(error);
+    }
+    if unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| !enabled.as_bool()) {
+        return Err(refuse(
+            "DRIVER.TARGET_DISABLED",
+            "the element is disabled; nothing was raised or sent",
+        )
+        .with_detail("reason", serde_json::json!("element_disabled")));
+    }
+    if !points.is_empty() {
+        let live = unsafe { element.CurrentBoundingRectangle() }
+            .map_err(|_| DriverError::stale("the element's current position could not be read"))?;
+        if points
+            .iter()
+            .any(|&(x, y)| x < live.left || x >= live.right || y < live.top || y >= live.bottom)
+        {
+            return Err(DriverError::stale(
+                "the element moved after it was observed; observe it again",
+            )
+            .with_detail("node_id", serde_json::json!(node.node_id)));
+        }
+    }
+    Ok(handle)
 }
 
 fn focus_for_keys(
@@ -1621,17 +1742,6 @@ impl WindowsUiaBackend {
         let handle = parse_window_id(window_id)?;
         let mut target_process = 0u32;
         unsafe { GetWindowThreadProcessId(handle, Some(&mut target_process)) };
-        control.check()?;
-        let paste = Paste::prepare(text, target_process)?;
-        // From the moment the clipboard is emptied, every way out restores it.
-        let restore_on_failure = |error: DriverError| {
-            let restored = paste.abandon();
-            error.with_detail("clipboard_restored", serde_json::json!(restored))
-        };
-        control.check().map_err(restore_on_failure)?;
-        if let Err(error) = paste.offer() {
-            return Err(restore_on_failure(error.into()));
-        }
         // A classic Win32 edit or rich edit is told to paste with WM_PASTE on
         // its own window: a message to the anchored control, which keyboard
         // hooks cannot swallow and which needs neither the foreground nor a
@@ -1643,6 +1753,21 @@ impl WindowsUiaBackend {
             let class = class_name(native).to_ascii_lowercase();
             class == "edit" || class.starts_with("richedit")
         };
+        if !classic {
+            // Before the clipboard is taken over, not after.
+            ensure_ready(window_id, &element, node, &[])?;
+        }
+        control.check()?;
+        let paste = Paste::prepare(text, target_process)?;
+        // From the moment the clipboard is emptied, every way out restores it.
+        let restore_on_failure = |error: DriverError| {
+            let restored = paste.abandon();
+            error.with_detail("clipboard_restored", serde_json::json!(restored))
+        };
+        control.check().map_err(restore_on_failure)?;
+        if let Err(error) = paste.offer() {
+            return Err(restore_on_failure(error.into()));
+        }
         let via = if classic {
             control.check().map_err(restore_on_failure)?;
             let _ = unsafe { element.SetFocus() };
@@ -2441,6 +2566,43 @@ fn control_type_name(control_type: UIA_CONTROLTYPE_ID) -> String {
     name.to_string()
 }
 
+/// Roles whose accessible default action answers success without selecting.
+fn selected_by_click(role: &str) -> bool {
+    matches!(
+        role,
+        "list_item" | "tree_item" | "tab_item" | "data_item" | "radio_button"
+    )
+}
+
+/// Selects an item and waits to see it selected: neither success nor an error
+/// from Select says which of the two happened.
+fn select(pattern: &IUIAutomationSelectionItemPattern, control: &InputControl) -> Result<()> {
+    let selected = || unsafe { pattern.CurrentIsSelected() }.is_ok_and(|value| value.as_bool());
+    if selected() {
+        return Ok(());
+    }
+    control.check()?;
+    let answer = unsafe { pattern.Select() };
+    let deadline = Instant::now() + VALUE_SETTLE_TIMEOUT;
+    while !selected() {
+        control
+            .check()
+            .map_err(|error| error.with_effect("unknown"))?;
+        if Instant::now() >= deadline {
+            return Err(DriverError::new(
+                "DRIVER.ACTION_FAILED",
+                match answer {
+                    Ok(()) => "the item reported success but is not selected".to_string(),
+                    Err(error) => format!("select failed: {error}"),
+                },
+            )
+            .with_effect("unknown"));
+        }
+        std::thread::sleep(VALUE_POLL_INTERVAL);
+    }
+    Ok(())
+}
+
 // Controlled writes keep execution state explicit across every OS dispatch.
 impl WindowsUiaBackend {
     fn focus_input(&self, window_id: &str, node: &Node, control: &InputControl) -> Result<()> {
@@ -2458,6 +2620,15 @@ impl WindowsUiaBackend {
 
         // Prefer a real control pattern: it is far more reliable than input
         // synthesis and does not depend on the window being frontmost.
+        // Selecting comes first: list items often offer Invoke as well, whose
+        // success selects nothing (a Win32 list box, a navigation view).
+        if let Ok(pattern) = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        } {
+            return select(&pattern, control);
+        }
         if let Ok(pattern) = unsafe {
             element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         } {
@@ -2481,6 +2652,13 @@ impl WindowsUiaBackend {
                 UIA_LegacyIAccessiblePatternId,
             )
         } {
+            if selected_by_click(&node.role) {
+                return Err(DriverError::new(
+                    "DRIVER.ACTION_UNSUPPORTED",
+                    "this item offers no way to select it but a click, and its default \
+                     action would report success without selecting it; use click",
+                ));
+            }
             control.check()?;
             return unsafe { pattern.DoDefaultAction() }.map_err(|error| {
                 DriverError::new(
@@ -2630,7 +2808,8 @@ impl WindowsUiaBackend {
             ));
         }
         control.check()?;
-        focus_for_keys(&self.automation, parse_window_id(window_id)?, &element)?;
+        let handle = ensure_ready(window_id, &element, node, &[])?;
+        focus_for_keys(&self.automation, handle, &element)?;
         ensure_modifiers_released(&["ctrl".into(), "shift".into(), "alt".into(), "meta".into()])?;
         let mut inputs = Chord::parse(&["ctrl".into(), "a".into()])?.to_inputs();
         // Deleting the selection also gives empty secret text replace semantics.
@@ -2671,7 +2850,8 @@ impl WindowsUiaBackend {
         // and proven, window in front and element focused -- or the keystrokes
         // land in another application.
         control.check()?;
-        focus_for_keys(&self.automation, parse_window_id(window_id)?, &element)?;
+        let handle = ensure_ready(window_id, &element, node, &[])?;
+        focus_for_keys(&self.automation, handle, &element)?;
 
         let mut inputs: Vec<INPUT> = Vec::new();
         for unit in text.encode_utf16() {
@@ -2727,6 +2907,7 @@ impl WindowsUiaBackend {
         let caps_lock_on = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
         let sequence = KeyTextSequence::parse(text, layout, caps_lock_on)?;
         control.check()?;
+        ensure_ready(window_id, &element, node, &[])?;
         focus_for_keys(&self.automation, top_level, &element)?;
 
         // UIA elements in hosted controls often report the top-level HWND, not

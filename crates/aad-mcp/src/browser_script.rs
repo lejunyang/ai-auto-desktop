@@ -163,7 +163,7 @@ impl Page {
             .filter_map(|item| item["metadata"]["page_id"].as_str())
             .collect();
         let target = self.target(locator)?;
-        self.request(Operation::Act {
+        self.act(Operation::Act {
             target,
             action: Action::Click {
                 input_timing: None,
@@ -175,7 +175,6 @@ impl Page {
             },
             verify: None,
         })?;
-        self.writes += 1;
         let mut candidate = None;
         loop {
             let available = self.pages()?;
@@ -262,6 +261,19 @@ impl Page {
             return Err(stopped(&self.stop));
         }
         Ok(ms.min(aad_control::MAX_TIMEOUT_MS.into()) as u64)
+    }
+
+    /// A request that acts on the page. What it did is counted whether or not
+    /// the call then failed, for instance while the request gate was deciding.
+    fn act(&mut self, operation: Operation) -> Result<Value> {
+        let done = self.request(operation);
+        self.writes += match &done {
+            Ok(data) => data["actions"].as_u64().unwrap_or(1),
+            Err(error) => error["details"]["completed_actions"]
+                .as_u64()
+                .unwrap_or_default(),
+        } as usize;
+        done
     }
 
     fn request(&self, operation: Operation) -> Result<Value> {
@@ -357,14 +369,10 @@ impl Page {
                 columns,
                 max_characters: None,
             }),
-            PageCall::Collect { spec } => {
-                let data = self.request(Operation::CollectTable {
-                    resource_id: self.resource_id.clone(),
-                    spec,
-                })?;
-                self.writes += data["actions"].as_u64().unwrap_or_default() as usize;
-                Ok(data)
-            }
+            PageCall::Collect { spec } => self.act(Operation::CollectTable {
+                resource_id: self.resource_id.clone(),
+                spec,
+            }),
             PageCall::Act { locator, action } => {
                 // These actions take all destinations from this one observation.
                 // Upload paths additionally go through the session's directory grant.
@@ -392,13 +400,12 @@ impl Page {
                 ) {
                     return Err(failure("BROWSER.SCRIPT_INVALID", "unsupported page action"));
                 }
-                let result = self.request(Operation::Act {
-                    target: self.target(locator)?,
+                let target = self.target(locator)?;
+                self.act(Operation::Act {
+                    target,
                     action,
                     verify: None,
-                })?;
-                self.writes += 1;
-                Ok(result)
+                })
             }
         }
     }

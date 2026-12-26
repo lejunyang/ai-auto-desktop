@@ -59,6 +59,8 @@ const TIMED_TYPING: &str = "timed-typing-v1";
 const XTEST_OUTPUT_LIMIT: usize = 64 * 1024;
 const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
+/// How often a bounded read looks at the cancellation token.
+const CANCELLATION_POLL: Duration = Duration::from_millis(1);
 type ApplicationEntry = (NativeRef, Map<String, Value>);
 
 /// AT-SPI toolkits may include a null object in GetChildren (for example a
@@ -86,6 +88,148 @@ impl ChildReferences {
             returned_count,
         }
     }
+
+    /// Whether a node at the depth limit hides children: real references, or
+    /// fewer references than ChildCount (an embedded socket lists none).
+    /// Null placeholders that account for the whole count hide nothing.
+    fn has_children_beyond(&self, child_count: usize) -> bool {
+        !self.items.is_empty() || self.returned_count < child_count
+    }
+}
+
+/// One accessible's children read by index. at-spi2-atk answers ChildCount and
+/// GetChildAtIndex for an occupied AtkSocket (WebKitGTK embeds its web process
+/// this way) while its GetChildren stays empty.
+trait ChildIndexSource {
+    /// Cancellation and deadline, checked before every call and after a
+    /// failed one; the calls themselves stop when either runs out.
+    fn checkpoint(&self) -> Result<(), AutomationError>;
+    fn child_count(&self) -> Result<i32, AutomationError>;
+    fn child_at(&self, index: i32) -> Result<NativeRef, AutomationError>;
+}
+
+struct IndexedChildren {
+    children: ChildReferences,
+    /// Why the indexed list is not the complete set of children.
+    issue: Option<Value>,
+}
+
+/// Reads at most `room` of the `reported` children, then rereads ChildCount so
+/// a list that changed while it was read is not taken as complete.
+fn children_by_index(
+    source: &impl ChildIndexSource,
+    reported: usize,
+    room: usize,
+    max_nodes: usize,
+    node_id: &str,
+) -> Result<IndexedChildren, AutomationError> {
+    let mut references = Vec::new();
+    for index in 0..reported.min(room) {
+        source.checkpoint()?;
+        // `reported` came from an i32 ChildCount.
+        match source.child_at(index as i32) {
+            Ok(reference) => references.push(reference),
+            Err(error) => {
+                // A read cut short by the deadline or cancellation ends the
+                // observation; it is not a missing child.
+                source.checkpoint()?;
+                return Ok(IndexedChildren {
+                    children: ChildReferences::new(references),
+                    issue: Some(
+                        json!({"code": "child_index_unavailable", "node_id": node_id, "index": index, "error_code": error.code}),
+                    ),
+                });
+            }
+        }
+    }
+    source.checkpoint()?;
+    let issue = if reported > room {
+        Some(json!({"code": "max_nodes", "node_id": node_id, "limit": max_nodes}))
+    } else {
+        let current = source.child_count();
+        source.checkpoint()?;
+        match current {
+            Ok(current) if usize::try_from(current).ok() == Some(reported) => None,
+            Ok(current) => Some(
+                json!({"code": "child_count_changed", "node_id": node_id, "reported_children": reported, "current_children": current}),
+            ),
+            Err(error) => Some(
+                json!({"code": "child_count_unavailable", "node_id": node_id, "error_code": error.code}),
+            ),
+        }
+    };
+    Ok(IndexedChildren {
+        children: ChildReferences::new(references),
+        issue,
+    })
+}
+
+struct IndexedTarget<'a> {
+    backend: &'a LinuxBackend,
+    target: &'a NativeRef,
+    deadline: Instant,
+}
+
+impl ChildIndexSource for IndexedTarget<'_> {
+    fn checkpoint(&self) -> Result<(), AutomationError> {
+        self.backend.check_cancelled(false)?;
+        remaining(self.deadline, false).map(|_| ())
+    }
+
+    fn child_count(&self) -> Result<i32, AutomationError> {
+        self.backend.bounded_read(self.deadline, async {
+            self.backend
+                .accessible_async(self.target)
+                .await?
+                .child_count()
+                .await
+                .map_err(|error| native_failure("Accessible.ChildCount", self.target, error))
+        })
+    }
+
+    fn child_at(&self, index: i32) -> Result<NativeRef, AutomationError> {
+        let failure =
+            |error: zbus::Error| native_failure("Accessible.GetChildAtIndex", self.target, error);
+        let connection = self.backend.connection.inner();
+        self.backend.bounded_read(self.deadline, async {
+            let reply = connection
+                .call_method(
+                    Some(self.target.bus_name.as_str()),
+                    self.target.object_path.as_str(),
+                    Some("org.a11y.atspi.Accessible"),
+                    "GetChildAtIndex",
+                    &(index,),
+                )
+                .await
+                .map_err(failure)?;
+            let (bus_name, object_path): (String, zbus::zvariant::OwnedObjectPath) =
+                reply.body().deserialize().map_err(failure)?;
+            let object_path = object_path.as_str().to_string();
+            // A sandboxed WebKit web process answers with the well-known name
+            // it owns. Resolve it to the owner's unique name, the identity every
+            // other reference and process lookup uses; a restarted process gets
+            // a new one.
+            let bus_name = if bus_name.starts_with(':') || bus_name.is_empty() {
+                bus_name
+            } else {
+                connection
+                    .call_method(
+                        Some(DBUS_NAME),
+                        DBUS_PATH,
+                        Some(DBUS_INTERFACE),
+                        "GetNameOwner",
+                        &(bus_name.as_str(),),
+                    )
+                    .await
+                    .and_then(|reply| reply.body().deserialize::<String>())
+                    .map_err(failure)?
+            };
+            Ok(NativeRef {
+                bus_name,
+                object_path,
+            })
+        })
+    }
 }
 
 fn capture_issue(reasons: &mut Vec<Value>, issue: Value) {
@@ -106,6 +250,47 @@ fn pointer_state_allows_input(states: Option<atspi::StateSet>) -> bool {
         .into_iter()
         .all(|state| states.contains(state))
     })
+}
+
+/// The name libatspi (and ATK) gives a numeric role, which is what
+/// GetRoleName answers. atspi-common's table matches it for every role but
+/// Button, which libatspi calls "push button" like every other toolkit's
+/// buttons in a snapshot.
+fn atspi_role_name(role: atspi::Role) -> &'static str {
+    match role {
+        atspi::Role::Button => "push button",
+        role => role.name(),
+    }
+}
+
+/// GTK 4.8 reports SENSITIVE for usable widgets but omits ENABLED, and its
+/// children usually omit SHOWING. Read Visible+Sensitive as usable only where
+/// that mapping was verified: GTK 4.8 on X11, and GTK 4 on Wayland.
+fn gtk4_semantic_states(
+    toolkit: Option<&str>,
+    version: &str,
+    wayland: bool,
+    states: Option<atspi::StateSet>,
+) -> bool {
+    let verified = if wayland {
+        version.starts_with("4.")
+    } else {
+        version == "4.8" || version.starts_with("4.8.")
+    };
+    toolkit == Some("GTK")
+        && verified
+        && states.is_some_and(|s| s.contains(State::Visible) && s.contains(State::Sensitive))
+}
+
+/// GTK 4.8 gives a masked single-line GtkEntry the same Text role, states and
+/// interfaces as a plain one; only MultiLine proves an ordinary text editor.
+fn gtk4_multiline_editor(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
+    native_role == atspi::Role::Text
+        && states.is_some_and(|s| {
+            s.contains(State::Editable)
+                && s.contains(State::MultiLine)
+                && !s.contains(State::ReadOnly)
+        })
 }
 
 fn canonical_role(native_role: atspi::Role, role_name: &str) -> String {
@@ -163,6 +348,9 @@ fn check_fcitx_text_input(session: &Connection) -> Result<(), AutomationError> {
     }
     Ok(())
 }
+
+/// An application as listed, and why it did not answer when it did not.
+type ListedApplication = (Map<String, Value>, Option<AutomationError>);
 
 #[derive(Clone)]
 pub struct LinuxBackend {
@@ -224,6 +412,30 @@ impl LinuxBackend {
             }),
             None => Ok(()),
         }
+    }
+
+    /// Awaits an AT-SPI read for no longer than the request allows. The bus
+    /// connection's method timeout may be longer than the time left, and a
+    /// stalled application must not hold off cancellation either; losing the
+    /// race drops the pending call, whose late reply is then discarded.
+    fn bounded_read<T>(
+        &self,
+        deadline: Instant,
+        read: impl std::future::Future<Output = Result<T, AutomationError>>,
+    ) -> Result<T, AutomationError> {
+        let interrupted = async {
+            loop {
+                self.check_cancelled(false)?;
+                let left = remaining(deadline, false)?;
+                let delay = if self.cancellation.is_some() {
+                    left.min(CANCELLATION_POLL)
+                } else {
+                    left
+                };
+                async_io::Timer::after(delay).await;
+            }
+        };
+        zbus::block_on(futures_lite::future::race(read, interrupted))
     }
 
     fn run_helper(
@@ -430,33 +642,10 @@ impl LinuxBackend {
         .ok()
     }
 
-    fn application_info(
-        &self,
-        target: &NativeRef,
-        deadline: Instant,
-    ) -> Result<Map<String, Value>, AutomationError> {
-        remaining(deadline, false)?;
-        let accessible = self.accessible(target)?;
-        let name = zbus::block_on(accessible.name()).ok();
-        let locale = zbus::block_on(accessible.locale()).ok();
-        let application = ApplicationProxy::builder(self.connection.inner())
-            .destination(target.bus_name.as_str())
-            .and_then(|builder| builder.path(target.object_path.as_str()))
-            .map(|builder| builder.cache_properties(zbus::proxy::CacheProperties::No));
-        let (toolkit_name, toolkit_version, atspi_version, application_id) = match application {
-            Ok(builder) => match zbus::block_on(builder.build()) {
-                Ok(proxy) => (
-                    zbus::block_on(proxy.toolkit_name()).ok(),
-                    zbus::block_on(proxy.version()).ok(),
-                    zbus::block_on(proxy.atspi_version()).ok(),
-                    zbus::block_on(proxy.id()).ok(),
-                ),
-                Err(_) => (None, None, None, None),
-            },
-            Err(_) => (None, None, None, None),
-        };
-        remaining(deadline, false)?;
-        let process_id = self.process_id(&target.bus_name);
+    /// What an application says of itself, and why some of it is missing if it
+    /// stopped answering by `until`.
+    async fn read_application(&self, target: &NativeRef, until: Instant) -> ListedApplication {
+        let process_id = self.process_id_async(&target.bus_name).await;
         // The executable's file name, as desktop launch matches a new window
         // of the same program when a launcher hands over to another process.
         let process_name = process_id.and_then(|pid| {
@@ -464,35 +653,82 @@ impl LinuxBackend {
                 .ok()
                 .and_then(|path| path.file_name()?.to_str().map(str::to_string))
         });
-        Ok(Map::from_iter([
+        let mut asked = Asked {
+            until,
+            silent: false,
+        };
+        let (mut name, mut locale) = (None, None);
+        if let Ok(accessible) = self.accessible_async(target).await {
+            name = asked.read(accessible.name()).await;
+            locale = asked.read(accessible.locale()).await;
+        }
+        let application = ApplicationProxy::builder(self.connection.inner())
+            .destination(target.bus_name.as_str())
+            .and_then(|builder| builder.path(target.object_path.as_str()))
+            .map(|builder| builder.cache_properties(zbus::proxy::CacheProperties::No));
+        let application = match application {
+            Ok(builder) => builder.build().await.ok(),
+            Err(_) => None,
+        };
+        let (mut toolkit_name, mut toolkit_version) = (None, None);
+        let (mut atspi_version, mut application_id) = (None, None);
+        if let Some(proxy) = application {
+            toolkit_name = asked.read(proxy.toolkit_name()).await;
+            toolkit_version = asked.read(proxy.version()).await;
+            atspi_version = asked.read(proxy.atspi_version()).await;
+            application_id = asked.read(proxy.id()).await;
+        }
+        let info = Map::from_iter([
             ("bus_name".into(), json!(target.bus_name)),
             ("object_path".into(), json!(target.object_path)),
             ("name".into(), optional_text(name)),
-            (
-                "process_id".into(),
-                process_id.map_or(Value::Null, |value| json!(value)),
-            ),
+            ("process_id".into(), json!(process_id)),
             ("process_name".into(), optional_text(process_name)),
             ("toolkit_name".into(), optional_text(toolkit_name)),
             ("toolkit_version".into(), optional_text(toolkit_version)),
             ("atspi_version".into(), optional_text(atspi_version)),
-            (
-                "application_id".into(),
-                application_id.map_or(Value::Null, |value| json!(value)),
-            ),
+            ("application_id".into(), json!(application_id)),
             ("locale".into(), optional_text(locale)),
-        ]))
+        ]);
+        let silent = asked.silent.then(|| {
+            native_failure("Application properties", target, "timed out")
+                .with_detail("application_responding", json!(false))
+        });
+        (info, silent)
+    }
+
+    fn application_info(
+        &self,
+        target: &NativeRef,
+        deadline: Instant,
+    ) -> Result<Map<String, Value>, AutomationError> {
+        let read = async { Ok(self.read_application(target, deadline).await) };
+        Ok(self.bounded_read(deadline, read)?.0)
+    }
+
+    /// Reads the applications side by side, so that one which does not answer
+    /// costs its own wait only, and leaves some of the time for the caller.
+    fn read_applications(
+        &self,
+        targets: &[NativeRef],
+        deadline: Instant,
+    ) -> Result<Vec<ListedApplication>, AutomationError> {
+        let left = remaining(deadline, false)?;
+        let until = deadline - (left / 5).min(Duration::from_millis(200));
+        let reads = targets
+            .iter()
+            .map(|target| self.read_application(target, until));
+        let reads = side_by_side(reads.collect());
+        self.bounded_read(deadline, async { Ok(reads.await) })
     }
 
     fn applications(&self, deadline: Instant) -> Result<Vec<ApplicationEntry>, AutomationError> {
-        let mut result = Vec::new();
-        for target in self.children(&Self::root_ref(), deadline)? {
-            remaining(deadline, false)?;
-            if let Ok(info) = self.application_info(&target, deadline) {
-                result.push((target, info));
-            }
-        }
-        Ok(result)
+        let targets = self.children(&Self::root_ref(), deadline)?;
+        let read = self.read_applications(&targets, deadline)?;
+        Ok(targets
+            .into_iter()
+            .zip(read.into_iter().map(|(info, _)| info))
+            .collect())
     }
 
     fn resolve_application(
@@ -500,26 +736,50 @@ impl LinuxBackend {
         selector: &Map<String, Value>,
         deadline: Instant,
     ) -> Result<(NativeRef, Map<String, Value>), AutomationError> {
-        let candidates = self
-            .applications(deadline)?
-            .into_iter()
-            .filter(|(_, info)| {
-                selector
-                    .iter()
-                    .all(|(key, value)| info.get(key) == Some(value))
-            })
-            .collect::<Vec<_>>();
-        match candidates.as_slice() {
-            [one] => Ok(one.clone()),
-            [] => Err(driver_error(
-                "DRIVER.NOT_FOUND",
-                "application selector matched no AT-SPI application",
-            )),
-            many => Err(driver_error(
+        // What the bus itself knows needs no answer from an application, so a
+        // stuck one holds up only the selectors that could mean it.
+        let mut targets = self.children(&Self::root_ref(), deadline)?;
+        let excluded =
+            |key: &str, actual: Value| selector.get(key).is_some_and(|wanted| *wanted != actual);
+        targets.retain(|target| {
+            !excluded("bus_name", json!(target.bus_name))
+                && !excluded("object_path", json!(target.object_path))
+                && !(selector.contains_key("process_id")
+                    && excluded("process_id", json!(self.process_id(&target.bus_name))))
+        });
+        let (mut matched, mut unanswered) = (Vec::new(), None);
+        for (target, (info, silent)) in targets
+            .iter()
+            .zip(self.read_applications(&targets, deadline)?)
+        {
+            let differs = selector.iter().any(|(key, wanted)| {
+                let actual = info.get(key);
+                let unread = silent.is_some() && actual.is_some_and(Value::is_null);
+                actual != Some(wanted) && !unread
+            });
+            if differs {
+                continue;
+            }
+            match silent {
+                // It may be the one that was meant: never settle for another.
+                Some(error) => unanswered = unanswered.or(Some(error)),
+                None => matched.push((target.clone(), info)),
+            }
+        }
+        if matched.len() > 1 {
+            return Err(driver_error(
                 "DRIVER.AMBIGUOUS",
                 "application selector matched multiple AT-SPI applications",
             )
-            .with_detail("candidate_count", json!(many.len()))),
+            .with_detail("candidate_count", json!(matched.len())));
+        }
+        match (unanswered, matched.pop()) {
+            (Some(error), _) => Err(error),
+            (None, Some(one)) => Ok(one),
+            (None, None) => Err(driver_error(
+                "DRIVER.NOT_FOUND",
+                "application selector matched no AT-SPI application",
+            )),
         }
     }
 
@@ -723,9 +983,9 @@ impl LinuxBackend {
         let accessible = self.accessible(&target)?;
         // These independent identity/protection queries do not read node text.
         // Pipeline them without caching before deciding whether names are safe.
-        let ((native_role, role_name), (reported, (states, attributes))) =
+        let (native_role, (reported, (states, attributes))) =
             zbus::block_on(futures_lite::future::zip(
-                futures_lite::future::zip(accessible.get_role(), accessible.get_role_name()),
+                accessible.get_role(),
                 futures_lite::future::zip(
                     accessible.get_interfaces(),
                     futures_lite::future::zip(accessible.get_state(), accessible.get_attributes()),
@@ -733,7 +993,17 @@ impl LinuxBackend {
             ));
         let native_role =
             native_role.map_err(|error| native_failure("Accessible.GetRole", &target, error))?;
-        let role_name = role_name.unwrap_or_default();
+        // WebKitGTK's web process crashes answering GetRoleName for a column
+        // header (2.50.6). Name its roles from the numeric role, as libatspi
+        // does for every known role; other toolkits keep their own role names.
+        let webkit = attributes.as_ref().is_ok_and(|attributes| {
+            attributes.get("toolkit").map(String::as_str) == Some("WebKitGTK")
+        });
+        let role_name = if webkit && native_role != atspi::Role::Extended {
+            atspi_role_name(native_role).to_string()
+        } else {
+            zbus::block_on(accessible.get_role_name()).unwrap_or_default()
+        };
         let role = canonical_role(native_role, &role_name);
         let reported = reported.ok();
         let can_query_actions = reported
@@ -855,13 +1125,14 @@ impl LinuxBackend {
         let actionable = states.is_none_or(|states| {
             states.contains(State::Enabled) && states.contains(State::Sensitive)
         });
-        // GTK 4.8 reports sensitivity for enabled widgets but omits ENABLED.
         // Qualify only the target-addressed operations for which we can prove
         // the role. In particular a masked GtkEntry can have the Text role.
-        let gtk4_semantic = toolkit == Some("GTK")
-            && toolkit_version.starts_with("4.")
-            && crate::wayland_portal::is_wayland_session()
-            && states.is_some_and(|s| s.contains(State::Visible) && s.contains(State::Sensitive));
+        let gtk4_semantic = gtk4_semantic_states(
+            toolkit,
+            toolkit_version,
+            crate::wayland_portal::is_wayland_session(),
+            states,
+        );
         let mut actions = Vec::new();
         if actionable
             && states.is_none_or(|states| states.contains(State::Focusable))
@@ -875,13 +1146,7 @@ impl LinuxBackend {
         {
             actions.push("invoke".into());
         }
-        let gtk4_editor = gtk4_semantic
-            && native_role == atspi::Role::Text
-            && states.is_some_and(|s| {
-                s.contains(State::Editable)
-                    && s.contains(State::MultiLine)
-                    && !s.contains(State::ReadOnly)
-            });
+        let gtk4_editor = gtk4_semantic && gtk4_multiline_editor(native_role, states);
         if (actionable || gtk4_editor) && interfaces.contains(Interface::EditableText) && !protected
         {
             actions.push("set_text".into());
@@ -2282,6 +2547,18 @@ impl LinuxBackend {
             );
         }
         let parent = nodes.len().checked_sub(1);
+        // Children may live on another bus (an embedded web process), so a
+        // node is identified by bus and path together.
+        let mut visited: BTreeSet<(String, String)> = nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.native.bus_name.clone(),
+                    node.native.object_path.clone(),
+                )
+            })
+            .collect();
+        visited.insert((root.bus_name.clone(), root.object_path.clone()));
         let mut queue = VecDeque::from([(root, parent, 0u32)]);
         let mut truncated = false;
         let mut truncation_reasons = Vec::new();
@@ -2308,32 +2585,63 @@ impl LinuxBackend {
             let current = nodes.len();
             nodes.push(node);
             match self.child_references(&target, deadline) {
-                Ok(children) => {
-                    if children.returned_count != child_count {
+                Ok(listed) => {
+                    let node_id = format!("n{current}");
+                    if listed.returned_count > child_count {
                         truncated = true;
                         capture_issue(
                             &mut truncation_reasons,
-                            json!({"code": "child_count_changed", "node_id": format!("n{current}"), "reported_children": child_count, "returned_children": children.returned_count}),
+                            json!({"code": "child_count_changed", "node_id": node_id, "reported_children": child_count, "returned_children": listed.returned_count}),
                         );
                     }
                     if depth >= max_depth {
-                        if !children.items.is_empty() {
+                        if listed.has_children_beyond(child_count) {
                             truncated = true;
                             capture_issue(
                                 &mut truncation_reasons,
-                                json!({"code": "max_depth", "node_id": format!("n{current}"), "limit": max_depth}),
+                                json!({"code": "max_depth", "node_id": node_id, "limit": max_depth}),
                             );
                         }
                         continue;
                     }
+                    let children = if listed.returned_count < child_count {
+                        let indexed = children_by_index(
+                            &IndexedTarget {
+                                backend: self,
+                                target: &target,
+                                deadline,
+                            },
+                            child_count,
+                            max_nodes.saturating_sub(nodes.len() + queue.len()),
+                            max_nodes,
+                            &node_id,
+                        )?;
+                        if let Some(issue) = indexed.issue {
+                            truncated = true;
+                            capture_issue(&mut truncation_reasons, issue);
+                        }
+                        indexed.children
+                    } else {
+                        listed
+                    };
                     for child in children.items {
                         if nodes.len() + queue.len() >= max_nodes {
                             truncated = true;
                             capture_issue(
                                 &mut truncation_reasons,
-                                json!({"code": "max_nodes", "node_id": format!("n{current}"), "limit": max_nodes}),
+                                json!({"code": "max_nodes", "node_id": node_id, "limit": max_nodes}),
                             );
                             break;
+                        }
+                        if !visited.insert((child.bus_name.clone(), child.object_path.clone())) {
+                            // A repeated child or a cycle; its subtree is already
+                            // queued or captured elsewhere.
+                            truncated = true;
+                            capture_issue(
+                                &mut truncation_reasons,
+                                json!({"code": "duplicate_child", "node_id": node_id, "bus_name": child.bus_name, "object_path": child.object_path}),
+                            );
+                            continue;
                         }
                         queue.push_back((child, Some(current), depth + 1));
                     }
@@ -3160,7 +3468,8 @@ fn parse_input_helper(
         Some(69) => ("DRIVER.UNAVAILABLE", "X11/XTest is unavailable", false),
         Some(74) => (
             "DRIVER.ACTION_UNSUPPORTED",
-            "current X11 keymap cannot represent the text",
+            "the current X11 keyboard group and lock state cannot produce the requested \
+             text or keys; nothing was sent and the layout was left unchanged",
             false,
         ),
         Some(75) => (
@@ -3435,6 +3744,60 @@ fn unavailable(
         .with_detail("reason", json!("session_or_bus_unavailable"))
         .with_detail("session", Value::Object(session.clone()))
         .with_detail("cause", json!(error.to_string()))
+}
+
+/// Optional reads from one application. After one goes unanswered the others
+/// are not tried: each would wait as long again.
+struct Asked {
+    until: Instant,
+    silent: bool,
+}
+
+impl Asked {
+    async fn read<T>(
+        &mut self,
+        read: impl std::future::Future<Output = zbus::Result<T>>,
+    ) -> Option<T> {
+        if self.silent {
+            return None;
+        }
+        let late = async {
+            async_io::Timer::at(self.until).await;
+            Err(zbus::Error::InputOutput(Arc::new(
+                std::io::ErrorKind::TimedOut.into(),
+            )))
+        };
+        match futures_lite::future::race(read, late).await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.silent = matches!(&error, zbus::Error::InputOutput(cause)
+                    if cause.kind() == std::io::ErrorKind::TimedOut);
+                None
+            }
+        }
+    }
+}
+
+/// Runs the reads concurrently and returns their results in order.
+async fn side_by_side<T>(reads: Vec<impl std::future::Future<Output = T>>) -> Vec<T> {
+    let mut reads: Vec<_> = reads.into_iter().map(Box::pin).collect();
+    let mut results: Vec<Option<T>> = reads.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        for (read, result) in reads.iter_mut().zip(&mut results) {
+            if result.is_none() {
+                if let std::task::Poll::Ready(value) = read.as_mut().poll(context) {
+                    *result = Some(value);
+                }
+            }
+        }
+        if results.iter().all(Option::is_some) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
 }
 
 fn native_failure(
@@ -4499,6 +4862,85 @@ mod capture_tests {
     }
 
     #[test]
+    fn gtk4_semantic_states_cover_verified_x11_and_wayland_releases_only() {
+        let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
+        // GTK 4.8.3 on X11 and Wayland: Sensitive+Visible, no Enabled/Showing.
+        let gtk48 = set(&[State::Sensitive, State::Visible, State::Focusable]);
+        assert!(gtk4_semantic_states(Some("GTK"), "4.8.3", false, gtk48));
+        assert!(gtk4_semantic_states(Some("GTK"), "4.8", false, gtk48));
+        assert!(gtk4_semantic_states(Some("GTK"), "4.8.3", true, gtk48));
+        // X11 mappings of other releases are unverified; Wayland keeps 4.x.
+        for version in ["4.10.1", "4.80.0", "4.", "", "5.0.0"] {
+            assert!(!gtk4_semantic_states(Some("GTK"), version, false, gtk48));
+        }
+        assert!(gtk4_semantic_states(Some("GTK"), "4.10.1", true, gtk48));
+        // A disabled widget drops Sensitive; hidden ones drop Visible.
+        let disabled = set(&[State::Visible, State::Focusable]);
+        let hidden = set(&[State::Sensitive]);
+        for wayland in [false, true] {
+            assert!(!gtk4_semantic_states(
+                Some("GTK"),
+                "4.8.3",
+                wayland,
+                disabled
+            ));
+            assert!(!gtk4_semantic_states(Some("GTK"), "4.8.3", wayland, hidden));
+            assert!(!gtk4_semantic_states(Some("GTK"), "4.8.3", wayland, None));
+            // GTK 3 reports toolkit "gtk" and keeps its Enabled-based rule.
+            assert!(!gtk4_semantic_states(Some("gtk"), "4.8.3", wayland, gtk48));
+            assert!(!gtk4_semantic_states(Some("Qt"), "4.8.3", wayland, gtk48));
+        }
+    }
+
+    #[test]
+    fn gtk4_editor_requires_an_editable_multiline_text_role() {
+        let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
+        let editor = set(&[State::Editable, State::MultiLine, State::Sensitive]);
+        assert!(gtk4_multiline_editor(atspi::Role::Text, editor));
+        // A masked GtkEntry is a single-line Text node indistinguishable from
+        // a plain one; GtkPasswordEntry has its own protected role.
+        let single = set(&[State::Editable, State::Sensitive, State::Visible]);
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, single));
+        assert!(!gtk4_multiline_editor(atspi::Role::PasswordText, editor));
+        assert!(!gtk4_multiline_editor(atspi::Role::Entry, editor));
+        let read_only = set(&[State::Editable, State::MultiLine, State::ReadOnly]);
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, read_only));
+        let not_editable = set(&[State::MultiLine, State::Sensitive]);
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, not_editable));
+        assert!(!gtk4_multiline_editor(atspi::Role::Text, None));
+    }
+
+    #[test]
+    fn gtk48_single_line_entries_never_qualify_for_semantic_set_text() {
+        // GTK 4.8.3 (private Xvfb): a plain GtkEntry and a set_visibility(false)
+        // GtkEntry both report Text with these states, the same interfaces and
+        // the same "activate" action; only GtkPasswordEntry reports PasswordText.
+        let entry = [
+            State::Editable,
+            State::Focusable,
+            State::Sensitive,
+            State::Visible,
+        ]
+        .into_iter()
+        .collect::<atspi::StateSet>();
+        for wayland in [false, true] {
+            assert!(gtk4_semantic_states(
+                Some("GTK"),
+                "4.8.3",
+                wayland,
+                Some(entry)
+            ));
+            for role in [atspi::Role::Text, atspi::Role::PasswordText] {
+                assert!(!gtk4_multiline_editor(role, Some(entry)));
+            }
+        }
+        assert_eq!(
+            canonical_role(atspi::Role::PasswordText, "password text"),
+            "password_text"
+        );
+    }
+
+    #[test]
     fn null_children_do_not_become_unavailable_nodes_or_count_mismatches() {
         let native = |path: &str| NativeRef {
             bus_name: ":1.42".into(),
@@ -4520,6 +4962,328 @@ mod capture_tests {
             children.items[1].object_path,
             "/org/a11y/atspi/accessible/nullish"
         );
+    }
+
+    struct IndexedSource {
+        counts: std::cell::RefCell<Vec<i32>>,
+        children: Vec<Result<&'static str, &'static str>>,
+        reads: std::cell::Cell<usize>,
+        cancel_after: Option<usize>,
+    }
+
+    impl IndexedSource {
+        fn new(counts: &[i32], children: &[Result<&'static str, &'static str>]) -> Self {
+            Self {
+                counts: std::cell::RefCell::new(counts.to_vec()),
+                children: children.to_vec(),
+                reads: std::cell::Cell::new(0),
+                cancel_after: None,
+            }
+        }
+    }
+
+    impl ChildIndexSource for IndexedSource {
+        fn checkpoint(&self) -> Result<(), AutomationError> {
+            match self.cancel_after {
+                Some(limit) if self.reads.get() >= limit => {
+                    Err(driver_error("DRIVER.CANCELLED", "cancelled"))
+                }
+                _ => Ok(()),
+            }
+        }
+        fn child_count(&self) -> Result<i32, AutomationError> {
+            let mut counts = self.counts.borrow_mut();
+            if counts.is_empty() {
+                return Err(driver_error("DRIVER.ACTION_FAILED", "gone"));
+            }
+            Ok(counts.remove(0))
+        }
+        fn child_at(&self, index: i32) -> Result<NativeRef, AutomationError> {
+            self.reads.set(self.reads.get() + 1);
+            match self.children[index as usize] {
+                Ok(path) => Ok(NativeRef {
+                    bus_name: ":1.77".into(),
+                    object_path: path.into(),
+                }),
+                Err(code) => Err(driver_error(code, "no child")),
+            }
+        }
+    }
+
+    fn paths(indexed: &IndexedChildren) -> Vec<&str> {
+        indexed
+            .children
+            .items
+            .iter()
+            .map(|child| child.object_path.as_str())
+            .collect()
+    }
+
+    /// atspi_role_get_name for roles 0..=129, libatspi 2.46 (at-spi2-core).
+    const LIBATSPI_ROLE_NAMES: [&str; 130] = [
+        "invalid",
+        "accelerator label",
+        "alert",
+        "animation",
+        "arrow",
+        "calendar",
+        "canvas",
+        "check box",
+        "check menu item",
+        "color chooser",
+        "column header",
+        "combo box",
+        "date editor",
+        "desktop icon",
+        "desktop frame",
+        "dial",
+        "dialog",
+        "directory pane",
+        "drawing area",
+        "file chooser",
+        "filler",
+        "focus traversable",
+        "font chooser",
+        "frame",
+        "glass pane",
+        "html container",
+        "icon",
+        "image",
+        "internal frame",
+        "label",
+        "layered pane",
+        "list",
+        "list item",
+        "menu",
+        "menu bar",
+        "menu item",
+        "option pane",
+        "page tab",
+        "page tab list",
+        "panel",
+        "password text",
+        "popup menu",
+        "progress bar",
+        "push button",
+        "radio button",
+        "radio menu item",
+        "root pane",
+        "row header",
+        "scroll bar",
+        "scroll pane",
+        "separator",
+        "slider",
+        "spin button",
+        "split pane",
+        "status bar",
+        "table",
+        "table cell",
+        "table column header",
+        "table row header",
+        "tearoff menu item",
+        "terminal",
+        "text",
+        "toggle button",
+        "tool bar",
+        "tool tip",
+        "tree",
+        "tree table",
+        "unknown",
+        "viewport",
+        "window",
+        "extended",
+        "header",
+        "footer",
+        "paragraph",
+        "ruler",
+        "application",
+        "autocomplete",
+        "editbar",
+        "embedded",
+        "entry",
+        "chart",
+        "caption",
+        "document frame",
+        "heading",
+        "page",
+        "section",
+        "redundant object",
+        "form",
+        "link",
+        "input method window",
+        "table row",
+        "tree item",
+        "document spreadsheet",
+        "document presentation",
+        "document text",
+        "document web",
+        "document email",
+        "comment",
+        "list box",
+        "grouping",
+        "image map",
+        "notification",
+        "info bar",
+        "level bar",
+        "title bar",
+        "block quote",
+        "audio",
+        "video",
+        "definition",
+        "article",
+        "landmark",
+        "log",
+        "marquee",
+        "math",
+        "rating",
+        "timer",
+        "static",
+        "math fraction",
+        "math root",
+        "subscript",
+        "superscript",
+        "description list",
+        "description term",
+        "description value",
+        "footnote",
+        "content deletion",
+        "content insertion",
+        "mark",
+        "suggestion",
+        "push button menu",
+    ];
+
+    #[test]
+    fn webkit_roles_are_named_as_libatspi_names_them() {
+        // WebKitGTK nodes are named from the numeric role; the names must stay
+        // the ones GetRoleName gives every other toolkit, so one locator role
+        // (push_button, column_header, ...) matches across a snapshot.
+        for (number, libatspi) in LIBATSPI_ROLE_NAMES.iter().enumerate() {
+            let role = atspi::Role::try_from(number as u32).unwrap();
+            assert_eq!(
+                canonical_role(role, atspi_role_name(role)),
+                canonical_role(role, libatspi),
+                "role {number}"
+            );
+        }
+        assert_eq!(
+            canonical_role(atspi::Role::Button, atspi_role_name(atspi::Role::Button)),
+            "push_button"
+        );
+        assert_eq!(
+            canonical_role(
+                atspi::Role::ColumnHeader,
+                atspi_role_name(atspi::Role::ColumnHeader)
+            ),
+            "column_header"
+        );
+    }
+
+    #[test]
+    fn the_depth_limit_hides_real_or_unlisted_children_but_not_null_slots() {
+        let native = |path: &str| NativeRef {
+            bus_name: ":1.42".into(),
+            object_path: path.into(),
+        };
+        // A Qt separator: ChildCount=1 and GetChildren lists only the null object.
+        let null_only = ChildReferences::new(vec![native("/org/a11y/atspi/null")]);
+        assert!(!null_only.has_children_beyond(1));
+        assert!(!ChildReferences::new(Vec::new()).has_children_beyond(0));
+        // An occupied WebKitGTK socket: ChildCount=1 and GetChildren is empty.
+        assert!(ChildReferences::new(Vec::new()).has_children_beyond(1));
+        // A null slot plus a missing reference still hides one child.
+        assert!(null_only.has_children_beyond(2));
+        let real = ChildReferences::new(vec![
+            native("/org/a11y/atspi/null"),
+            native("/org/a11y/atspi/accessible/7"),
+        ]);
+        assert!(real.has_children_beyond(2));
+    }
+
+    #[test]
+    fn embedded_socket_children_are_read_by_index_when_the_count_holds() {
+        let source = IndexedSource::new(&[1], &[Ok("/org/a11y/webkit/accessible/1")]);
+        let indexed = children_by_index(&source, 1, 100, 100, "n2").unwrap();
+        assert_eq!(paths(&indexed), ["/org/a11y/webkit/accessible/1"]);
+        assert_eq!(indexed.children.items[0].bus_name, ":1.77");
+        assert_eq!(indexed.children.returned_count, 1);
+        assert_eq!(indexed.issue, None);
+    }
+
+    #[test]
+    fn indexed_children_keep_null_slots_in_the_returned_count() {
+        let source = IndexedSource::new(
+            &[2],
+            &[
+                Ok("/org/a11y/atspi/null"),
+                Ok("/org/a11y/atspi/accessible/5"),
+            ],
+        );
+        let indexed = children_by_index(&source, 2, 100, 100, "n0").unwrap();
+        assert_eq!(paths(&indexed), ["/org/a11y/atspi/accessible/5"]);
+        assert_eq!(indexed.children.returned_count, 2);
+        assert_eq!(indexed.issue, None);
+    }
+
+    #[test]
+    fn a_count_that_changes_while_reading_by_index_stays_incomplete() {
+        let source = IndexedSource::new(&[2], &[Ok("/a"), Ok("/b"), Ok("/c")]);
+        let indexed = children_by_index(&source, 3, 100, 100, "n4").unwrap();
+        assert_eq!(paths(&indexed), ["/a", "/b", "/c"]);
+        assert_eq!(
+            indexed.issue,
+            Some(
+                json!({"code": "child_count_changed", "node_id": "n4", "reported_children": 3, "current_children": 2})
+            )
+        );
+        let unreadable = IndexedSource::new(&[], &[Ok("/a")]);
+        let indexed = children_by_index(&unreadable, 1, 100, 100, "n4").unwrap();
+        assert_eq!(indexed.issue.unwrap()["code"], "child_count_unavailable");
+    }
+
+    #[test]
+    fn an_unreadable_index_stops_the_read_and_names_the_index() {
+        let source = IndexedSource::new(&[3], &[Ok("/a"), Err("DRIVER.ACTION_FAILED"), Ok("/c")]);
+        let indexed = children_by_index(&source, 3, 100, 100, "n1").unwrap();
+        assert_eq!(paths(&indexed), ["/a"]);
+        assert_eq!(source.reads.get(), 2);
+        assert_eq!(
+            indexed.issue,
+            Some(
+                json!({"code": "child_index_unavailable", "node_id": "n1", "index": 1, "error_code": "DRIVER.ACTION_FAILED"})
+            )
+        );
+    }
+
+    #[test]
+    fn indexed_reads_stop_at_the_node_budget_and_on_cancellation() {
+        let source = IndexedSource::new(&[5], &[Ok("/a"), Ok("/b"), Ok("/c"), Ok("/d"), Ok("/e")]);
+        let indexed = children_by_index(&source, 5, 2, 40, "n7").unwrap();
+        assert_eq!(paths(&indexed), ["/a", "/b"]);
+        assert_eq!(source.reads.get(), 2);
+        assert_eq!(
+            indexed.issue,
+            Some(json!({"code": "max_nodes", "node_id": "n7", "limit": 40}))
+        );
+
+        let mut cancelled = IndexedSource::new(&[3], &[Ok("/a"), Ok("/b"), Ok("/c")]);
+        cancelled.cancel_after = Some(1);
+        let error = children_by_index(&cancelled, 3, 100, 100, "n0")
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "DRIVER.CANCELLED");
+        assert_eq!(cancelled.reads.get(), 1);
+    }
+
+    #[test]
+    fn a_read_cut_short_by_cancellation_is_not_a_missing_child() {
+        // The bounded read returns DRIVER.CANCELLED when the token fires
+        // while GetChildAtIndex is pending; the capture stops there.
+        let mut source = IndexedSource::new(&[2], &[Err("DRIVER.CANCELLED"), Ok("/b")]);
+        source.cancel_after = Some(1);
+        let error = children_by_index(&source, 2, 100, 100, "n0").err().unwrap();
+        assert_eq!(error.code, "DRIVER.CANCELLED");
+        assert_eq!(source.reads.get(), 1);
     }
 
     #[test]

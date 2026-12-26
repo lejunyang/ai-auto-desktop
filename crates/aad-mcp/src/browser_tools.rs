@@ -513,7 +513,7 @@ impl Browsers {
                     )
                 })?;
                 let profiles = launch::list_profiles(&root).map_err(failed)?;
-                Ok(json!({"browser": browser, "profiles": profiles}))
+                Ok(json!({"browser": browser, "profile_source": root, "profiles": profiles}))
             }
             "browser_open" => self.open(session, context, arguments),
             "browser_close" => {
@@ -758,8 +758,20 @@ impl Browsers {
             let navigation = started.open_url_guarded(url, &Guard(session, context));
             if let Some(tracker) = tracker {
                 let end = tracker.end();
-                let records =
-                    tracker.finish(&started.page, end, || context.cancellation().is_cancelled());
+                let left = context.remaining().unwrap_or_default();
+                let (decided, records) =
+                    tracker.finish(&started.page, end, std::time::Instant::now() + left, || {
+                        context.cancellation().is_cancelled()
+                    });
+                if !decided && records.is_empty() {
+                    let _ = self.stop_recording();
+                    return Err(match context.remaining() {
+                        Err(ended) => ended.with_effect("unknown").to_json(),
+                        Ok(_) => {
+                            failed("the request gate did not decide on the first page in time")
+                        }
+                    });
+                }
                 if !records.is_empty() {
                     let _ = self.stop_recording();
                     return Err(

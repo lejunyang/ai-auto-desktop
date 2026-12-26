@@ -65,7 +65,7 @@ fn bounds() -> Bounds {
 
 /// The displays, in the order --monitor numbers them, with whether each is
 /// the primary one.
-fn monitors() -> Vec<(Bounds, bool, String)> {
+pub(crate) fn monitors() -> Vec<(Bounds, bool, String)> {
     unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> BOOL {
         let found = &mut *(found.0 as *mut Vec<(Bounds, bool, String)>);
         let mut info = MONITORINFOEXW::default();

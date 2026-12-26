@@ -4562,6 +4562,70 @@ fn only_dialog(observed: &Value) -> &Value {
 
 #[test]
 #[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
+fn a_page_blocked_by_anothers_dialog_does_not_fail_the_listing() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let (session, _) = session_for(&fixture);
+    let main = main_of(&session, &fixture.page_id);
+    let ready = wait_until(&session, &main, "Name", WaitCondition::Appears);
+    assert!(ready.error.is_none(), "{ready:?}");
+    // Opened by the page, so it shares the renderer the prompt will block.
+    // A popup needs a user gesture, so the click is trusted pointer input.
+    let popup = find(&session, &observe(&session, &main), "button", "Popup");
+    let gesture = Action::Click {
+        input_timing: None,
+        hold_ms: None,
+        modifiers: Vec::new(),
+        button: None,
+        count: None,
+        fraction: Some(Fraction { fx: 0.5, fy: 0.5 }),
+    };
+    assert!(act(&session, popup, gesture).error.is_none());
+    let sibling_of = |listed: &[Value]| {
+        listed
+            .iter()
+            .find(|r| r["metadata"]["opener_page_id"] == fixture.page_id.as_str())
+            .cloned()
+    };
+    let opened = Instant::now();
+    while !sibling_of(&targets(&session))
+        .is_some_and(|page| !page["capabilities"].as_array().unwrap().is_empty())
+    {
+        assert!(opened.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let ask = find(&session, &observe(&session, &main), "button", "Ask");
+    assert!(act(&session, ask, Action::click()).error.is_none());
+    let started = Instant::now();
+    let listed = targets(&session);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let asking = listed
+        .iter()
+        .find(|r| r["resource_id"] == main.as_str())
+        .unwrap();
+    assert_eq!(asking["metadata"]["dialog"]["type"], "prompt", "{asking}");
+    let sibling = sibling_of(&listed).unwrap();
+    assert_eq!(sibling["metadata"]["responsive"], false, "{sibling}");
+    assert_eq!(sibling["metadata"]["unresponsive_stage"], "frame_tree");
+    assert_eq!(sibling["capabilities"], json!([]));
+
+    // Answered in the same session, both pages work again.
+    let prompt = find(
+        &session,
+        &observe(&session, &main),
+        "alertdialog",
+        "Your name?",
+    );
+    let accepted = act(&session, prompt, Action::Accept { text: None });
+    assert!(accepted.error.is_none(), "{accepted:?}");
+    let sibling = sibling_of(&targets(&session)).unwrap();
+    assert_eq!(sibling["metadata"]["responsive"], Value::Null, "{sibling}");
+    assert!(!sibling["capabilities"].as_array().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires isolated Chromium with its sandbox enabled; CI runs it explicitly"]
 fn dialogs_block_the_page_until_accepted_or_dismissed() {
     let _serial = serial();
     let fixture = Fixture::new();
@@ -4610,6 +4674,18 @@ fn dialogs_block_the_page_until_accepted_or_dismissed() {
         },
     );
     assert!(accepted.error.is_none(), "{accepted:?}");
+    // The receipt names the answered resource, page, frame and dialog as
+    // observed, and does not echo the prompt answer.
+    let receipt = accepted.data.unwrap();
+    assert_eq!(receipt["resource_id"], main.as_str(), "{receipt}");
+    let answered = &receipt["backend_result"];
+    let observed = &blocked["metadata"];
+    assert_eq!(answered["page_id"], fixture.page_id.as_str(), "{receipt}");
+    for key in ["page_id", "frame_id", "dialog_id"] {
+        assert!(answered[key].is_string(), "{receipt}");
+        assert_eq!(answered[key], observed[key], "{key}: {receipt}");
+    }
+    assert!(!receipt.to_string().contains("Ada"), "{receipt}");
     assert_eq!(status(&observe(&session, &main)), "answer:Ada");
 
     // A confirm: text is refused, dismiss answers false.

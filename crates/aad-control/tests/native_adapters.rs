@@ -920,3 +920,103 @@ fn windows_gestures_views_and_rich_locators_route_to_the_driver() {
         .unwrap()
         .is_none());
 }
+
+/// A provider whose `capture` answers one fixed result.
+struct Shot {
+    manifest: CapabilityManifest,
+    answer: fn() -> Result<Value>,
+}
+impl Provider for Shot {
+    fn manifest(&self) -> &CapabilityManifest {
+        &self.manifest
+    }
+    fn invoke(&self, action: &str, _: Value, _: Option<Duration>) -> Result<Value> {
+        assert_eq!(action, "desktop.linux_atspi.capture@1");
+        (self.answer)()
+    }
+}
+
+fn capture_with(answer: fn() -> Result<Value>) -> Result<Value> {
+    let mut actions = Map::new();
+    actions.insert("capture".into(), json!({"contract_major":1}));
+    let provider = Arc::new(Shot {
+        manifest: manifest::parse(&manifest::document("desktop.linux_atspi", actions)).unwrap(),
+        answer,
+    });
+    NativeBackend::new(provider, Flavor::Linux).capture(
+        &json!({"snapshot_id":"s","revision":1}),
+        &json!({"node_id":"n","role":"panel","name":"Capture"}),
+        Duration::from_secs(1),
+    )
+}
+
+#[test]
+fn native_capture_keeps_the_providers_provenance() {
+    fn checked() -> Value {
+        json!({
+            "capture_method":"x11_root_xgetimage","snapshot_id":"s-fresh","revision":3,
+            "node_id":"n7","application_process_id":4242,"private_window_checked":true,
+            "format":"png","mime_type":"image/png","target_process_id":4242,
+            "target_window":41943047,"target_top_level_window":41943046,"root_window":1271,
+            "bounds":{"x":12,"y":30,"width":2,"height":1},"root_size":{"width":1280,"height":800},
+            "cursor_included":false,"occlusion_checked":true,"same_euid_verified":true,"scene_stable":true
+        })
+    }
+    let shot = capture_with(|| {
+        Ok(
+            json!({"format":"png","data":"aGk=","width":2,"height":1,"clipped":false,
+            "node_id":"n7","provenance":checked()}),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        shot,
+        json!({"format":"png","data":"aGk=","width":2,"height":1,"clipped":false,
+            "provenance":checked()})
+    );
+    assert_eq!(shot["provenance"]["revision"].as_u64(), Some(3));
+    assert_eq!(
+        shot["provenance"]["private_window_checked"],
+        Value::Bool(true)
+    );
+    assert_eq!(shot["provenance"]["bounds"]["x"].as_i64(), Some(12));
+}
+
+#[test]
+fn native_capture_without_provenance_claims_none() {
+    for answer in [
+        (|| Ok(json!({"format":"png","data":"aGk=","width":2,"height":1,"clipped":false})))
+            as fn() -> Result<Value>,
+        || {
+            Ok(
+                json!({"format":"png","data":"aGk=","width":2,"height":1,"clipped":false,
+                "provenance":null}),
+            )
+        },
+    ] {
+        let shot = capture_with(answer).unwrap();
+        assert!(shot.get("provenance").is_none(), "{shot}");
+        assert_eq!(
+            shot,
+            json!({"format":"png","data":"aGk=","width":2,"height":1,"clipped":false})
+        );
+    }
+}
+
+#[test]
+fn native_capture_refusal_passes_through_without_an_image() {
+    let refused = capture_with(|| {
+        Err(error(
+            "DRIVER.ACTION_UNSUPPORTED",
+            "capture target overlaps a visible node outside its subtree",
+        )
+        .with_detail("check", json!("capture_window_occlusion")))
+    })
+    .unwrap_err();
+    assert_eq!(refused.code, "DRIVER.ACTION_UNSUPPORTED");
+    assert_eq!(refused.effect, "not_applied");
+    assert_eq!(
+        Value::Object(refused.details),
+        json!({"check":"capture_window_occlusion"})
+    );
+}

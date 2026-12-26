@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Trial Page</title></head>
+<body>
+<button onclick="log('click button isTrusted=' + event.isTrusted)">Trial Button</button>
+<label><input id="c" type="checkbox" onchange="log('change checkbox checked=' + this.checked)"> Trial Check</label>
+<label for="i">Trial Input</label><input id="i" value="initial">
+<!-- A column header: WebKitGTK 2.50 crashes answering GetRoleName for it. -->
+<table><caption>Trial Table</caption>
+<thead><tr><th>Code</th><th>Amount</th></tr></thead>
+<tbody><tr><td>A-01</td><td>12.50</td></tr></tbody></table>
+<iframe title="Trial Frame" srcdoc="<button onclick=&quot;parent.log('click frame button isTrusted=' + event.isTrusted)&quot;>Frame Button</button>"></iframe>
+<script>
+function log(message) { window.webkit.messageHandlers.log.postMessage(message); }
+log('loaded');
+</script>
+</body></html>

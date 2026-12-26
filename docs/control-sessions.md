@@ -8,7 +8,7 @@
 
 | provider | 类型化动作 | 实际语义 / 限制 |
 | --- | --- | --- |
-| `desktop.windows_uia` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | UIA + 原生输入；click 带 button/count/fraction 时走原生手势；节点必须暴露对应能力。指针动作先对落点做 UIA 命中检查，键盘动作先证明窗口在前台、焦点在元素内（见下文）。另有只读的 capture / read_text，以及需单独授权的 launch、clipboard_read、global_key |
+| `desktop.windows_uia` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | UIA + 原生输入；click 带 button/count/fraction 时走原生手势；invoke 和 fill 不抢前台（Win32 单选按钮例外）；列表项、标签页、单选项等可选中的元素，invoke 就是选中它并回读确认，要打开它用 count 为 2 的 click；节点必须暴露对应能力。指针动作先对落点做 UIA 命中检查，键盘动作先证明窗口在前台、焦点在元素内（见下文）。另有只读的 capture / read_text，以及需单独授权的 launch、clipboard_read、global_key |
 | `desktop.linux_atspi` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AT-SPI；指针/键盘经 X11 XTest helper，本机 KDE/X11 已验收，GNOME/XFCE X11 待真机验收，原生 Wayland 的 GTK 表单已验证 AT-SPI 填写和触发按钮，物理键鼠仍需 portal 支持；派发前核对焦点、PID 与落点，drag 起止两点都核对；窗口动作只在顶层窗口节点上、需要 EWMH 窗口管理器。另有只读 capture / read_text（Tesseract），以及需单独授权的 launch、clipboard_read、global_key（见下文“其他平台”） |
 | `desktop.macos_ax` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AX helper；需要同一登录用户的辅助功能权限；指针动作要求目标应用在前台并经 AX 命中检查，事件只投递给目标进程；key 名称按字面（`ctrl` 是 Control，`cmd` 是 Command）；窗口动作只在 AXWindow 节点上，maximize 即全屏。另有 capture（需屏幕录制权限）、read_text、launch、clipboard_read、global_key。[待验证] 全部新增项需 macOS 真机 |
 | `browser.cdp` | focus, click, fill, type_text, key, scroll, hover, drag, select, check, navigate, back, forward, reload, open_tab, activate_page, close_page, accept, dismiss, upload, choose_files, emulate, clear_site_data | 普通 click 为 `HTMLElement.click()` 的 DOM 激活；带 button/count/fraction 的 click、scroll、hover、drag 为可信 CDP Input（任何 frame，含跨进程 OOPIF），落点先在页面里命中检查；fill/select 为 DOM 值及 input/change 事件；check 已是目标状态时不点击；type_text/key 为发给焦点元素的可信 CDP 键盘输入；navigate/back/forward/reload、标签页动作 open_tab/activate_page/close_page 以及 emulate/clear_site_data 在 body 节点上，只限主 frame；accept/dismiss 只在 JavaScript 对话框节点上；upload 用于文件框，choose_files 可操作上传按钮，两者的文件路径受 `--allow-upload-dir` 限制 |
@@ -207,6 +207,12 @@ control、MCP、即时步骤、保存工作流及原生 `desktop.linux_atspi.typ
 `backend_result.input_timing` 的 `schedule=timed_typing_v1` 回报实际 seed、打字规划器版本、速度、计划耗时、
 实测持按和间隔摘要、已派发计数、阶段及释放状态。计划时间和应用事件时间分别保留。
 即时与保存步骤按 step id 带上回执；失败回执也保留进度。回执不包含正文、字符、键码或坐标。
+
+X11 上按当前生效的布局组和锁定状态选键：Caps Lock 开着、正用第二布局时，收到的仍是所给的字符。
+当前布局没有的字符临时借用空闲键码，用完归还；helper 中途被强行结束时，由它的守护进程归还。
+打字途中布局组或锁定状态变了，剩下的字符按新状态重新选键。
+用 Xvfb 的独立检查：`python3 tests/linux/verify_x11_type_layout.py`。
+[待真机验收] KDE/GNOME 桌面上实际切换输入法和布局时的表现。
 
 [待验证] 拟人打字的 GTK 实收时序、纠错最终文本、失焦隔离和取消释放，需在独立 Xvfb/D-Bus/GTK 环境串行验收。
 
@@ -477,7 +483,12 @@ system aware）只按逻辑尺寸渲染，截图会按物理窗口尺寸缩放�
 （实测 fixture 的一次点击落到了 fixture 外面）。现在：指针手势发送前用 UIA `ElementFromPoint` 命中检查落点，
 必须是该元素、其内部或其容器（不是桌面、兄弟或别的窗口），否则 `DRIVER.OCCLUDED`、effect not_applied，
 且不说出遮挡者是谁（可能属于别的应用）；键盘（type_text、key、paste 的 Ctrl+V）发送前证明窗口在前台、
-焦点在元素内，否则 `DRIVER.FOCUS_LOST`，一个键也不发。前台切换失败时退而 `AttachThreadInput` 到前台线程，不合成任何输入。
+焦点在元素内，否则 `DRIVER.FOCUS_LOST`，一个键也不发。
+抬窗、改焦点和接管剪贴板之前还有一次只读的实时检查：窗口最小化报 `DRIVER.WINDOW_MINIMIZED`；窗口被自己的对话框禁用、
+或元素已禁用报 `DRIVER.TARGET_DISABLED`（`details.reason` 为 `window_disabled` / `element_disabled`，有对话框时给
+`blocking_window_id`）；元素已移走报 `DRIVER.STALE_HANDLE`；落点（拖拽含沿途各点）不在任何显示器上报 `DRIVER.OCCLUDED`、
+`details.reason=target_outside_display`，不再夹到屏幕边缘。这些拒绝都不改变前台、焦点和剪贴板。
+前台切换失败时退而 `AttachThreadInput` 到前台线程，不合成任何输入。
 
 **OCR。** Windows 自带的 Windows.Media.Ocr：离线、无需安装引擎，每个已安装的 OCR 语言包一个识别器
 （本机：en-US、ja、zh-Hans-CN）。没有对应语言包时 `DRIVER.OCR_UNAVAILABLE` 并在 `details.available_languages`
@@ -639,7 +650,7 @@ MCP 工具为 `control_capabilities`, `control_targets`, `control_observe`, `con
 {"steps":[{"app":{"provider":"browser.cdp","title":"批处理示例"},"locator":{"role":"button","name":"添加"},"action":{"type":"click"}},{"app":{"provider":"browser.cdp","title":"批处理示例"},"locator":{"name":"已添加"},"check":{"present":true,"within_ms":3000}}]}
 ```
 每次调用可带 `request_id` 与 `timeout_ms`。`control_cancel` 的被取消请求字段名为 `target_request_id`；
-MCP 服务一次只处理一个调用，后面的排队；MCP cancellation notification 能取消正在执行的统一操作，排队中的调用被取消后不再执行，直接返回 `CONTROL.CANCELLED`（`not_applied`）。错误响应带 `hint`，说明可行的恢复方式。
+MCP 服务一次只处理一个调用，后面的排队；`control_cancel` 和 MCP cancellation notification 不排队，能取消正在执行的统一操作；`control_cancel` 当场回复是否接受，被取消的调用自己回报 `effect`。排队中的调用被取消后不再执行，直接返回 `CONTROL.CANCELLED`（`not_applied`）。错误响应带 `hint`，说明可行的恢复方式。
 原先按动作拆开的 Windows MCP 工具（`list_apps`、`describe_window`、`find_element`、`invoke` 等）已移除，
 能力并入上述工具；`run_workflow` 与 `control_act` 共用会话的 driver、串行锁和输入租约。
 远程 MCP 或指定 provider/resource 时只暴露统一工具，避免绕过授权。
@@ -722,8 +733,9 @@ page/frame/loader/document、节点连接状态及语义指纹。导航、frame 
 关闭、EOF、断连和到期撤销观察与输入权限。重新连接创建全新会话，必须重新发现和观察；
 **不会恢复输入、自动重放或自动重试 unknown 动作**。
 
-MCP（`aad mcp`）一次只处理一个调用：回复上一个请求之后才开始下一个，回复按请求顺序返回。
-只有 `notifications/cancelled` 会提前读取，作用于正在处理的那个控制调用；还没开始的调用不能取消。
+MCP（`aad mcp`）一次只处理一个调用：回复上一个请求之后才开始下一个。
+只有 `notifications/cancelled` 和 `control_cancel` 会提前处理，作用于正在处理或还在排队的控制调用；
+`control_cancel` 的回复可能先于更早请求的回复，客户端按 JSON-RPC id 对应。
 
 ## 远程授权与隔离
 
