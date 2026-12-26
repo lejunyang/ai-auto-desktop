@@ -7,7 +7,7 @@ import {basename, join, resolve} from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
-import {fixture} from './fixture.mjs';
+import {fixture, recordedDocument} from './fixture.mjs';
 
 const cli = process.env.AAD_TEST_CLI || resolve('target/debug/aad');
 const exec = promisify(execFile);
@@ -72,21 +72,34 @@ test('headless Chromium cancellation consumes the initiating action and emits no
   skip: !process.env.AAD_TEST_CHROME, timeout: 30000
 }, async t => {
   const {page, out, run, click, stop} = await recording(t, false);
+  await until(() => recordedDocument(out, page.url), 'initial document observation');
   await click();
   await until(() => page.cdp.eval("window.failure === 'AbortError'"), 'picker rejection');
+  assert.equal(await page.cdp.eval('window.attempts'), 1);
   // Future documents get their own observer and call IDs. Enter on a button
   // causes both a keydown and a click, but only one native picker.
-  await page.cdp.call('Page.navigate', {url: page.url + 'next'});
-  await until(() => page.cdp.eval("location.pathname === '/next' && !!document.querySelector('button')").catch(() => false), 'new document');
+  const next = page.url + 'next';
+  const navigation = await page.cdp.call('Page.navigate', {url: next});
+  assert.equal(navigation.errorText, undefined);
+  await until(() => recordedDocument(out, next), 'new document observation');
+  await page.cdp.call('Page.bringToFront');
+  // The button can be parsed before its handler. Wait for both the page's
+  // handler and the recording hook before dispatching a single Enter.
+  await until(() => page.cdp.eval(`location.href === ${JSON.stringify(next)} &&
+    document.readyState === 'complete' && document.hasFocus() &&
+    typeof window.save === 'function' && window.attempts === 0 &&
+    !Function.prototype.toString.call(showSaveFilePicker).includes('[native code]')`), 'focused page with save hook');
   assert.ok(await page.cdp.eval(`(() => {
     const button = document.querySelector('button'); button.focus();
-    return button.textContent === 'Export ledger' && document.activeElement === button;
+    return new Promise(resolve => requestAnimationFrame(() => resolve(
+      button.textContent === 'Export ledger' && document.hasFocus() && document.activeElement === button)));
   })()`));
   for (const type of ['keyDown','keyUp']) {
     await page.cdp.call('Input.dispatchKeyEvent', {type,key:'Enter',code:'Enter',windowsVirtualKeyCode:13,
       ...(type === 'keyDown' ? {text:'\r'} : {})});
   }
   await until(() => page.cdp.eval("window.failure === 'AbortError'"), 'keyboard picker rejection');
+  assert.equal(await page.cdp.eval('window.attempts'), 1);
   await stop();
   const result = await run('browser-record','steps','--out',out);
   assert.deepEqual(result.steps, []);

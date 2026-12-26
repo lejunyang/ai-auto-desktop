@@ -6,7 +6,7 @@ import {mkdtemp,readFile,readdir,rm,stat} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
-import {fixture} from './fixture.mjs';
+import {connect, fixture, recordedDocument} from './fixture.mjs';
 
 const aad=process.env.AAD_TEST_CLI || resolve('target/debug/aad');
 function command(args) {
@@ -205,8 +205,20 @@ test('CDP disconnect is reported as incomplete, not a successful empty recording
   try {
     recorder=command(['browser-record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--no-screenshots']);
     await until(async()=> (await json(join(out,'manifest.json'))).status==='recording','recorder ready');
-    await delay(400);
-    await f.cdp.call('Target.closeTarget',{targetId:f.target.id});
+    await until(()=>recordedDocument(out,f.url),'fixture document observation');
+    // Closing a page tears down its own socket, possibly before it can
+    // acknowledge closeTarget. Keep the browser alive to verify the close.
+    const version=await (await fetch(`http://127.0.0.1:${f.port}/json/version`)).json();
+    const browser=await connect(version.webSocketDebuggerUrl);
+    try {
+      const {targetId:other}=await browser.call('Target.createTarget',{url:'about:blank',background:true});
+      const {success}=await browser.call('Target.closeTarget',{targetId:f.target.id});
+      assert.equal(success,true);
+      await until(async()=>{
+        const {targetInfos}=await browser.call('Target.getTargets');
+        return !targetInfos.some(t=>t.targetId===f.target.id) && targetInfos.some(t=>t.targetId===other);
+      },'only the recorded target closed');
+    } finally {browser.close();}
     const result=await recorder.done;assert.notEqual(result.code,0);
     const manifest=await json(join(out,'manifest.json'));assert.equal(manifest.status,'incomplete');assert.ok(manifest.error.includes('disconnected'));
   }finally{

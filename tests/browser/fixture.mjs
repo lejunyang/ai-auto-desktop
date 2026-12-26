@@ -7,6 +7,19 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 export const cli = process.env.AAD_TEST_CLI || resolve('target/debug/aad');
 
+// A recording manifest covers startup. A page change proves the recorder
+// actually sampled the requested document, including after navigation.
+export async function recordedDocument(out, url) {
+  let evidence;
+  try { evidence = await readFile(join(out, 'evidence', 'ui.jsonl'), 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  // The recorder may still be appending the last line.
+  return evidence.split('\n').slice(0, -1).some(line => {
+    const {change} = JSON.parse(line);
+    return change.kind === 'page' && change.url === url && !!change.document_id;
+  });
+}
+
 export async function connect(url) {
   const ws = new WebSocket(url), pending = new Map(), events = [];
   let sequence = 0;
