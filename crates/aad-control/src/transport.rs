@@ -152,6 +152,7 @@ pub fn serve(
     let active = Arc::new(AtomicUsize::new(0));
     let io_failed = Arc::new(AtomicBool::new(false));
     let mut last_message = Instant::now();
+    let mut collecting_until = last_message;
     loop {
         if io_failed.load(Ordering::SeqCst) {
             endpoint.disconnect();
@@ -170,6 +171,13 @@ pub fn serve(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // The connection must send requests/heartbeats while idle. A
                 // partial-line peer cannot keep a control process alive forever.
+                // A bounded collection can legitimately run longer than the
+                // idle period even on a direct pipe with no heartbeat.
+                if active.load(Ordering::SeqCst) == 0 {
+                    collecting_until = last_message;
+                } else if Instant::now() < collecting_until {
+                    last_message = Instant::now();
+                }
                 if last_message.elapsed() > Duration::from_secs(60) {
                     endpoint.disconnect();
                     break;
@@ -208,6 +216,12 @@ pub fn serve(
                 ),
             )?;
             continue;
+        }
+        if matches!(request.operation, Operation::CollectTable { .. })
+            && request.validate_bounds().is_ok()
+        {
+            collecting_until =
+                collecting_until.max(last_message + Duration::from_millis(request.timeout_ms));
         }
         active.fetch_add(1, Ordering::SeqCst);
         let (endpoint, output, active, io_failed) = (
@@ -557,16 +571,12 @@ impl RemoteClient {
     }
 
     fn exchange(&self, request: &Request) -> Response {
-        if request.request_id.is_empty()
-            || request.request_id.len() > 128
-            || request.timeout_ms == 0
-            || request.timeout_ms > crate::MAX_TIMEOUT_MS
-        {
+        if let Err(message) = request.validate_bounds() {
             return failure(
                 request,
                 &self.id,
                 "CONTROL.INVALID_REQUEST",
-                "bounded id and timeout required",
+                &message,
                 false,
             );
         }
@@ -652,9 +662,7 @@ impl RemoteClient {
                 false,
             );
         }
-        match rx.recv_timeout(
-            Duration::from_millis(request.timeout_ms.min(crate::MAX_TIMEOUT_MS)) + TRANSPORT_SLACK,
-        ) {
+        match rx.recv_timeout(Duration::from_millis(request.timeout_ms) + TRANSPORT_SLACK) {
             Ok(response) => {
                 if !self.id.is_empty() && response.session_id != self.id {
                     return failure(

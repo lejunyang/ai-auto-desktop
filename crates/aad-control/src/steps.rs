@@ -424,7 +424,8 @@ fn request(run: &StepSession<'_>, operation: Operation, deadline: Instant) -> Re
         return Err(error("STEP.TIMEOUT", "the step ran out of time"));
     }
     let mut request = Request::new(Some(run.session.id().to_string()), operation);
-    request.timeout_ms = (remaining.as_millis() as u64).clamp(1, crate::MAX_TIMEOUT_MS);
+    request.timeout_ms =
+        (remaining.as_millis() as u64).clamp(1, request.operation.max_timeout_ms());
     let timed = run.timings.map(|timings| (timings, Instant::now()));
     let response = run.session.execute_cancellable(&request, run.token.clone());
     if let Some((timings, start)) = timed {
@@ -1143,6 +1144,7 @@ impl Provider for StepProvider {
             #[serde(deny_unknown_fields)]
             struct Args {
                 app: App,
+                timeout_ms: Option<u64>,
                 #[serde(flatten)]
                 spec: Box<crate::table::Collection>,
             }
@@ -1150,7 +1152,8 @@ impl Provider for StepProvider {
             if args.app == App::default() {
                 return Err(invalid("table collection requires an application selector"));
             }
-            let deadline = Instant::now() + timeout.unwrap_or(Duration::from_secs(30));
+            let budget = crate::table::collection_timeout(args.timeout_ms).map_err(invalid)?;
+            let deadline = Instant::now() + timeout.map_or(budget, |outer| outer.min(budget));
             let resource_id = resource(&run, &args.app, deadline)?.ok_or_else(|| {
                 error("STEP.APP_NOT_FOUND", "no open page matches the application")
             })?;

@@ -650,9 +650,14 @@ cancellation of all in-flight work.",
                 "request_id".into(),
                 json!({"type":"string","minLength":1,"maxLength":128}),
             );
+            let timeout_limit = if name == "control_collect_table" {
+                aad_control::MAX_COLLECTION_TIMEOUT_MS
+            } else {
+                aad_control::MAX_TIMEOUT_MS
+            };
             properties.insert(
                 "timeout_ms".into(),
-                json!({"type":"integer","minimum":1,"maximum":30000,"default":10000}),
+                json!({"type":"integer","minimum":1,"maximum":timeout_limit,"default":10000}),
             );
             if TAKES_EXECUTION.contains(&name) {
                 properties.insert(
@@ -739,13 +744,7 @@ pub fn prepare(name: &str, arguments: &Value, endpoint: &dyn Endpoint) -> Result
     }
     args.insert("method".into(), json!(method));
     request.operation = serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
-    if request.request_id.is_empty()
-        || request.request_id.len() > 128
-        || request.timeout_ms == 0
-        || request.timeout_ms > aad_control::MAX_TIMEOUT_MS
-    {
-        return Err("bounded request id and timeout_ms (1..30000) required".into());
-    }
+    request.validate_bounds()?;
     Ok(request)
 }
 
@@ -1326,10 +1325,29 @@ mod tests {
             "columns":["ID"],"row_key":"ID","traversal":{"mode":"pagination","next":{"name":"Next"}}});
         let request = prepare("control_collect_table", &args, &session).unwrap();
         assert!(request.mutating());
+        assert_eq!(request.timeout_ms, 10_000);
         assert_eq!(
             session.execute(&request).error.unwrap()["code"],
             "POLICY.DENIED"
         );
+        assert_eq!(
+            tool("control_collect_table").schema["properties"]["timeout_ms"]["maximum"],
+            120_000
+        );
+        assert_eq!(
+            tool("control_act").schema["properties"]["timeout_ms"]["maximum"],
+            30_000
+        );
+        args["timeout_ms"] = json!(120_001);
+        assert!(prepare("control_collect_table", &args, &session).is_err());
+        args["timeout_ms"] = json!(120_000);
+        assert_eq!(
+            prepare("control_collect_table", &args, &session)
+                .unwrap()
+                .timeout_ms,
+            120_000
+        );
+        assert!(prepare("control_targets", &json!({"timeout_ms":30_001}), &session).is_err());
         args["output"] = json!("ledger.csv");
         assert!(prepare("control_collect_table", &args, &session).is_err());
     }

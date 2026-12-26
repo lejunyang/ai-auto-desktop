@@ -1306,16 +1306,9 @@ impl Session {
         cancellation: aad_runtime::CancellationToken,
         download_source: Option<&mut Option<browser::export::DownloadSource>>,
     ) -> Result<Value> {
-        if request.request_id.is_empty()
-            || request.request_id.len() > 128
-            || request.timeout_ms == 0
-            || request.timeout_ms > MAX_TIMEOUT_MS
-        {
-            return Err(error(
-                "CONTROL.INVALID_REQUEST",
-                "bounded request id and timeout_ms (1..30000) required",
-            ));
-        }
+        request
+            .validate_bounds()
+            .map_err(|message| error("CONTROL.INVALID_REQUEST", message))?;
         if !matches!(request.operation, Operation::Capabilities {})
             && request.session_id.as_deref() != Some(self.id())
         {
@@ -1384,7 +1377,7 @@ impl Session {
             .unwrap()
             .cancelled_requests
             .remove(&request.request_id);
-        let context = Arc::new(Context {
+        let mut context = Context {
             cancellation,
             phase: AtomicU8::new(if cancelled { 2 } else { 0 }),
             execution,
@@ -1392,7 +1385,11 @@ impl Session {
                 Duration::from_millis(request.timeout_ms),
                 request.mutating(),
             )
-        });
+        };
+        if matches!(request.operation, Operation::CollectTable { .. }) {
+            context.deadline = context.deadline.min(self.created + self.lifetime);
+        }
+        let context = Arc::new(context);
         active.insert(request.request_id.clone(), context.clone());
         drop(active);
         let mut dispatch = DispatchState {

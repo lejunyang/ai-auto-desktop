@@ -29,9 +29,12 @@ test('one CLI invocation traverses Chromium, exports CSV and compares exact amou
     await writeFile(join(page.root,'expected.csv'),expected);
     await writeFile(join(page.root,'spec.json'),JSON.stringify(spec));
     await assert.rejects(invoke(), error=>error.code===1 && /allow-input/.test(error.stdout));
+    for(const limit of ['0','120001']) {
+      await assert.rejects(invoke('--allow-input','--timeout-ms',limit),error=>error.code===2 && /timeout-ms/.test(error.stderr));
+    }
     assert.equal(await page.cdp.eval('row.cells[0].innerText'),'B1');
     const compare=['--allow-input','--compare-csv','expected.csv','--decimal','Amount'];
-    const {stdout}=await invoke(...compare,'--output','actual.csv');
+    const {stdout}=await invoke(...compare,'--output','actual.csv','--timeout-ms','120000');
     const report=JSON.parse(stdout);
     assert.equal(report.complete,true);
     assert.equal(report.matches,true);

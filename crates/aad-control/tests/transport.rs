@@ -292,6 +292,26 @@ fn disconnect_during_input_is_unknown_and_never_retried() {
     assert_eq!(h.backend.writes.load(Ordering::SeqCst), 1);
 }
 #[test]
+fn a_long_collection_reaches_the_server_without_broadening_other_request_limits() {
+    let harness = Harness::new(false, Duration::ZERO, false);
+    let mut request = Request::new(None,serde_json::from_value(json!({
+        "method":"collect_table","resource_id":"grid","table":{"role":"grid"},
+        "columns":["ID"],"row_key":"ID","traversal":{"mode":"virtual_scroll","container":{"role":"region"}}
+    })).unwrap());
+    request.timeout_ms = 120_000;
+    // The read-only endpoint still decides whether this collection can run.
+    assert_eq!(
+        harness.client.request(&request).error.unwrap()["code"],
+        "POLICY.DENIED"
+    );
+    request.operation = Operation::Targets { provider: None };
+    assert_eq!(
+        harness.client.request(&request).error.unwrap()["code"],
+        "CONTROL.INVALID_REQUEST"
+    );
+}
+
+#[test]
 fn blocked_transport_writer_cannot_defeat_the_client_deadline() {
     let h = Harness::new(false, Duration::ZERO, true);
     let mut request = Request::new(None, Operation::Targets { provider: None });

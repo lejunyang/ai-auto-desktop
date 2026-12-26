@@ -53,7 +53,20 @@ aad browser collect-table --url 'http://localhost:8080/bills' --browser-port 922
 | HTML 表格和 ARIA 网格 | 一次选 1–32 列。单行表头传列名，多层表头传完整路径，例如 `/2026/实付`。列名对应多个位置时会报错。支持的合并单元格、行列索引与限制见[多层表头说明](structured-table-headers.md)。 |
 | 单次读取 | 观察最多 2,000 个节点。无法证明定位唯一时拒绝操作。每个窗口最多读取 200 行（含表头）、50 列，每格最多 500 个 UTF-16 单元，窗口字符预算为 200,000。达到裁切条件时返回不完整结果或表头错误。 |
 | 整次收集 | `max_pages` 默认 64、最多 256，包含初始窗口。`max_rows` 默认及上限为 10,000。记录的 JSON 字节预算为 2 MiB。达到上限时检查 `page_limit`、`row_limit` 或 `output_byte_limit`。 |
-| 动态更新 | 点击或滚动后最多等待约 2 秒获取更新。无进展返回 `no_progress`，不会自动再次点击同一页。CLI 收集请求的 `--timeout-ms` 默认及上限为 30,000。超时、取消或失效操作可能以错误结束。 |
+| 动态更新 | 点击或滚动后最多等待约 2 秒获取更新。无进展返回 `no_progress`，不会自动再次点击同一页。延长整次采集的预算不改变这段等待。 |
+
+## 指定采集时限
+
+大表持续滚动时，可以显式给整次采集 1–120,000 毫秒。要从头收 500 行、每次只增加约 5 行时，还要把 `max_pages` 调到 100 以上。延长时限不会自动增加页数，也不会在超时后续跑。
+
+| 入口 | 默认值 | 例如给采集 45 秒 |
+|---|---|---|
+| CLI | 30 秒 | `aad browser collect-table` 加 `--timeout-ms 45000`。查找页面仍最多 30 秒。 |
+| control / MCP | 10 秒 | control 请求外层传 `timeout_ms: 45000`，MCP 传给 `control_collect_table`。 |
+| 浏览器脚本 | 整个脚本 30 秒 | 脚本参数传 `timeout_ms: 45000` 或 CLI 加 `--timeout-ms 45000`，`page.collect(spec)` 使用脚本的剩余时间。 |
+| 工作流 / Recipe | 每次采集 30 秒 | 工作流步骤在 `with` 里写 `timeout_ms: 45000`，[Recipe 步骤](recipe-programs.md) 在 `collect_table` 同级写。 |
+
+会话、工作流、步骤和脚本的剩余时间更短时，以更短的时限为准。其他 control 操作的上限仍为 30 秒。
 
 ## 中断时查看进度
 

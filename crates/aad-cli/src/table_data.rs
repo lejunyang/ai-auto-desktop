@@ -93,8 +93,8 @@ pub struct CollectArgs {
     compare_csv: Option<PathBuf>,
     #[arg(long, requires = "compare_csv", value_name = "COLUMN")]
     decimal: Vec<String>,
-    /// Collection deadline in milliseconds.
-    #[arg(long,default_value_t=30000,value_parser=clap::value_parser!(u64).range(1..=30000))]
+    /// Collection deadline in milliseconds (1..120000). Does not raise the page limit.
+    #[arg(long,default_value_t=aad_control::MAX_TIMEOUT_MS,value_parser=clap::value_parser!(u64).range(1..=aad_control::MAX_COLLECTION_TIMEOUT_MS))]
     timeout_ms: u64,
 }
 
@@ -438,7 +438,7 @@ pub fn collect(args: &CollectArgs) -> Result<Value, Value> {
     );
     let request = |operation| {
         let mut req = Request::new(Some(session.id().into()), operation);
-        req.timeout_ms = args.timeout_ms;
+        req.timeout_ms = args.timeout_ms.min(req.operation.max_timeout_ms());
         let result = session.execute(&req);
         result.data.ok_or_else(|| result.error.unwrap_or_default())
     };

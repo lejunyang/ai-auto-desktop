@@ -2,6 +2,18 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+/// A workflow's run budget can be much longer than one collection.
+/// An omitted per-collection limit keeps the original thirty seconds.
+pub fn collection_timeout(timeout_ms: Option<u64>) -> std::result::Result<Duration, String> {
+    let ms = timeout_ms.unwrap_or(MAX_TIMEOUT_MS);
+    if !(1..=MAX_COLLECTION_TIMEOUT_MS).contains(&ms) {
+        return Err(format!(
+            "table timeout_ms must be 1..{MAX_COLLECTION_TIMEOUT_MS}"
+        ));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
 pub(crate) fn supported_node(node: &Value) -> bool {
     node["tag"] == "table" || matches!(node["role"].as_str(), Some("table" | "grid"))
 }

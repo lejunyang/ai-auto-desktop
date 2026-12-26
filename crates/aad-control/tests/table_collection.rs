@@ -90,7 +90,7 @@ impl Backend for Grid {
     }
 }
 
-fn interrupt(stop: Stop, observations: usize, wheels: usize) -> Value {
+fn fixture(stop: Stop) -> (Arc<Grid>, Session) {
     let grid = Arc::new(Grid {
         stop,
         token: aad_runtime::CancellationToken::new(),
@@ -104,6 +104,23 @@ fn interrupt(stop: Stop, observations: usize, wheels: usize) -> Value {
             ..Policy::default()
         },
     );
+    (grid, session)
+}
+
+fn spec() -> Value {
+    json!({"table":{"role":"grid"},"columns":["ID"],"row_key":"ID",
+        "traversal":{"mode":"virtual_scroll","container":{"role":"region"}}})
+}
+
+fn collect() -> Operation {
+    Operation::CollectTable {
+        resource_id: "grid".into(),
+        spec: serde_json::from_value(spec()).unwrap(),
+    }
+}
+
+fn interrupt(stop: Stop, observations: usize, wheels: usize) -> Value {
+    let (grid, session) = fixture(stop);
     let invoke = |operation| {
         session.execute_cancellable(
             &Request::new(Some(session.id().into()), operation),
@@ -114,10 +131,7 @@ fn interrupt(stop: Stop, observations: usize, wheels: usize) -> Value {
     if matches!(stop, Stop::Queue) {
         grid.token.cancel();
     }
-    let response = invoke(serde_json::from_value(json!({
-        "method":"collect_table","resource_id":"grid","table":{"role":"grid"},
-        "columns":["ID"],"row_key":"ID","traversal":{"mode":"virtual_scroll","container":{"role":"region"}}
-    })).unwrap());
+    let response = invoke(collect());
     assert_eq!(grid.wheels.load(SeqCst), wheels);
     assert_eq!(grid.observations.load(SeqCst), observations);
     assert!(response.data.is_none());
@@ -145,6 +159,72 @@ fn interrupt(stop: Stop, observations: usize, wheels: usize) -> Value {
         }
     );
     progress.clone()
+}
+
+#[test]
+fn only_collection_accepts_a_longer_timeout_and_session_expiry_still_wins() {
+    let (grid, session) = fixture(Stop::Observe);
+    let session = session
+        .with_limits(Duration::from_secs(40), Duration::from_secs(10), 10)
+        .unwrap();
+    let request = |operation, timeout_ms| {
+        let mut request = Request::new(Some(session.id().into()), operation);
+        request.timeout_ms = timeout_ms;
+        session.execute(&request)
+    };
+    let targets = || Operation::Targets { provider: None };
+    assert!(request(targets(), 30_000).error.is_none());
+    for (operation, ms) in [(targets(), 30_001), (collect(), 0), (collect(), 120_001)] {
+        assert_eq!(
+            request(operation, ms).error.unwrap()["code"],
+            "CONTROL.INVALID_REQUEST"
+        );
+    }
+    assert_eq!(grid.observations.load(SeqCst), 0);
+    let error = request(collect(), 120_000).error.unwrap();
+    assert_eq!(error["code"], "CONTROL.TIMEOUT", "{error}");
+    let actual = error["details"]["collection"]["timeout_ms"]
+        .as_u64()
+        .unwrap();
+    assert!((30_001..=40_000).contains(&actual));
+    assert_eq!(grid.observations.load(SeqCst), 1);
+}
+
+#[test]
+fn workflow_collection_respects_the_step_and_explicit_collection_limits() {
+    use aad_runtime::Provider;
+    let (grid, session) = fixture(Stop::Observe);
+    let provider = steps::StepProvider::new(Arc::new(session));
+    let run = |ms: Option<u64>, outer| {
+        let mut args = spec();
+        args["app"] = json!({"provider":browser::PROVIDER});
+        if let Some(ms) = ms {
+            args["timeout_ms"] = json!(ms);
+        }
+        provider
+            .invoke(
+                "control.session.collect_table@1",
+                args,
+                Some(Duration::from_secs(outer)),
+            )
+            .unwrap_err()
+    };
+    for ms in [0, 120_001] {
+        assert_eq!(run(Some(ms), 90).code, "STEP.INVALID");
+    }
+    assert_eq!(grid.observations.load(SeqCst), 0);
+    for (ms, outer, limit) in [
+        (None, 90, 30_000),
+        (Some(45_000), 90, 45_000),
+        (Some(120_000), 20, 20_000),
+    ] {
+        let failure = run(ms, outer);
+        assert_eq!(failure.code, "CONTROL.TIMEOUT", "{failure:?}");
+        let actual = failure.details["collection"]["timeout_ms"]
+            .as_u64()
+            .unwrap();
+        assert!((limit - 1000..=limit).contains(&actual), "{actual}");
+    }
 }
 
 #[test]

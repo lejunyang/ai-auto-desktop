@@ -66,7 +66,7 @@ test('collect paginated records, call a pinned subrecipe for each, and reconcile
       kind: 'Recipe', format: 'recipe/2', name: 'settle',
       targets: {ledger: {role: 'table', name: 'Orders'}, advance: {role: 'button', name: 'Next'}},
       phases: [{app, steps: [
-        {id: 'orders', collect_table: collection},
+        {id: 'orders', collect_table: collection, timeout_ms: 45000},
         {set: {receipts: []}},
         {if: '${{ orders.complete }}', then: [{foreach: '${{ orders.records }}', as: 'row', max_items: 5,
           steps: [{call: 'submit@1.0.0', with: {row: '${{ row }}'}, save: {receipt: 'ref'}},

@@ -252,7 +252,7 @@ impl Page {
         self.resource_id = self.openers.pop().unwrap();
         Ok(Value::Null)
     }
-    fn request_timeout_ms(&self) -> Result<u64> {
+    fn request_timeout_ms(&self, limit: u64) -> Result<u64> {
         let ms = self
             .deadline
             .saturating_duration_since(Instant::now())
@@ -260,7 +260,7 @@ impl Page {
         if ms == 0 || self.stop.is_cancelled() {
             return Err(stopped(&self.stop));
         }
-        Ok(ms.min(aad_control::MAX_TIMEOUT_MS.into()) as u64)
+        Ok(ms.min(limit.into()) as u64)
     }
 
     /// A request that acts on the page. What it did is counted whether or not
@@ -277,7 +277,7 @@ impl Page {
     }
 
     fn request(&self, operation: Operation) -> Result<Value> {
-        let timeout_ms = self.request_timeout_ms()?;
+        let timeout_ms = self.request_timeout_ms(operation.max_timeout_ms())?;
         let mut request = Request::new(Some(self.session.id().to_owned()), operation);
         request.timeout_ms = timeout_ms;
         let reply = self

@@ -110,6 +110,7 @@ aad recipe ./program.yaml --out (Join-Path $store 'submit-orders-v1.workflow.jso
 ```yaml
 steps:
   - id: orders
+    timeout_ms: 45000
     collect_table:
       table: {role: table, name: Orders}
       columns: [Order, Amount]
@@ -127,6 +128,8 @@ steps:
             with: {number: "${{ row.Order }}"}
 ```
 
-表格选择器、列名、行键和预算均在编译时校验。`table`、翻页控件和滚动容器接受本文件 `targets` 中的定位器别名。虚拟滚动写成 `traversal: {mode: virtual_scroll, container: viewport}`，其中 `viewport` 是已声明别名。表格配置使用静态值，返回的记录可以传给循环、分支和子配方。
+表格选择器、列名、行键和预算均在编译时校验。步骤的 `timeout_ms` 默认 30,000，范围 1–120,000，受工作流剩余时间限制。超时进度见[表格采集与对账](table-collection.md)。
+
+`table`、翻页控件和滚动容器接受本文件 `targets` 中的定位器别名。虚拟滚动写成 `traversal: {mode: virtual_scroll, container: viewport}`，其中 `viewport` 是已声明别名。表格配置使用静态值，返回的记录可以传给循环、分支和子配方。
 
 [分页与收款实测](../tests/browser/recipe-table.test.mjs) 从三页读取五条记录，每行调用一次子配方，并通过独立 HTTP 请求核对实际入账内容和顺序。另一个用例把页数限制为一页，检查结果标记为部分数据且收款数为零。
