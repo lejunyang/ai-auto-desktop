@@ -810,8 +810,13 @@ MCP `save_workflow` 直接收这种步骤（`id` 可省，按 s1、s2 编号）�
 fill 与 check，清空后 `run_workflow` 回放，文字由 WM_GETTEXT 独立读回。
 
 `aad workflows <名称>` 的 `inputs` 数组逐项显示声明的 `schema`、必填状态、敏感标记和示例。
-MCP 的 `describe_workflow` 按键返回原输入声明。两端都提供 `inputs_template` 对象和 `inputs_json` 字符串，
-敏感输入使用类型占位值。CLI 的 `cli_example` 可用于构造 `aad run <名称>` 的命令行参数。
+MCP 的 `describe_workflow` 按键返回输入声明。两端都提供 `inputs_template` 对象和 `inputs_json` 字符串。
+CLI 的 `cli_example` 可用于构造 `aad run <名称>` 的命令行参数。
+
+有 `sensitive: true` 的输入时，两端都在 `redacted_inputs` 里列出这些键，模板用类型占位值。
+这类输入的 `schema` 只提示类型、数组元素和组合结构，不能用它校验数据。默认值、枚举值、示例、
+对象属性名和自定义字段等都省略，嵌套处也一样。原文件不变，运行时仍按原声明取值。
+
 缺必填项或步骤绑定的输入类型错误时，`error.details.inputs_template` 只包含需修正的键。
 例如，表格采集的 `max_rows` 绑定到整数输入 `row_limit` 时，传入字符串会返回以 `row_limit` 为键的数字示例。
 上传步骤可以通过 `with.inputs: "${{ inputs }}"` 接收整个输入对象。说明和报错会按步骤声明的附件键给出路径数组。
