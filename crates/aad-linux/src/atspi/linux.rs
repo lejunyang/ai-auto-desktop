@@ -62,7 +62,6 @@ const CAPTURE_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const CAPTURE_METADATA_LIMIT: usize = 64 * 1024;
 /// How often a bounded read looks at the cancellation token.
 const CANCELLATION_POLL: Duration = Duration::from_millis(1);
-type ApplicationEntry = (NativeRef, Map<String, Value>);
 
 /// AT-SPI toolkits may include a null object in GetChildren (for example a
 /// separator in a Qt menu). It is an absent child, not an inaccessible subtree.
@@ -727,6 +726,11 @@ impl LinuxBackend {
         let silent = asked.silent.then(|| {
             native_failure("Application properties", target, "timed out")
                 .with_detail("application_responding", json!(false))
+                .with_detail("process_id", json!(process_id))
+                .with_detail(
+                    "hint",
+                    json!("Application properties timed out on this read. Wait, refresh the list and confirm the same application before observing it."),
+                )
         });
         (info, silent)
     }
@@ -754,15 +758,6 @@ impl LinuxBackend {
             .map(|target| self.read_application(target, until));
         let reads = side_by_side(reads.collect());
         self.bounded_read(deadline, async { Ok(reads.await) })
-    }
-
-    fn applications(&self, deadline: Instant) -> Result<Vec<ApplicationEntry>, AutomationError> {
-        let targets = self.children(&Self::root_ref(), deadline)?;
-        let read = self.read_applications(&targets, deadline)?;
-        Ok(targets
-            .into_iter()
-            .zip(read.into_iter().map(|(info, _)| info))
-            .collect())
     }
 
     fn resolve_application(
@@ -1593,10 +1588,21 @@ impl AtspiBackend for LinuxBackend {
         &self,
         deadline: Instant,
     ) -> Result<Vec<Map<String, Value>>, AutomationError> {
+        let targets = self.children(&Self::root_ref(), deadline)?;
         Ok(self
-            .applications(deadline)?
+            .read_applications(&targets, deadline)?
             .into_iter()
-            .map(|(_, info)| info)
+            .map(|(mut info, silent)| {
+                // Missing optional properties alone do not imply a timeout.
+                if let Some(error) = silent {
+                    for key in ["application_responding", "cause", "hint"] {
+                        if let Some(value) = error.details.get(key) {
+                            info.insert(key.into(), value.clone());
+                        }
+                    }
+                }
+                info
+            })
             .collect())
     }
 

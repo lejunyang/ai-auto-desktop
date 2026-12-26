@@ -388,7 +388,16 @@ fn embedded_children_are_read_by_index_within_the_deadline_and_cancellation() {
         assert_eq!(list[0]["bus_name"], bus(&stuck));
         assert_eq!(list[0]["name"], Value::Null);
         assert!(list[0]["process_id"].is_u64());
+        assert_eq!(list[0]["application_responding"], false);
+        assert_eq!(list[0]["cause"], "timed out");
+        assert!(list[0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("same application"));
         assert_eq!(list[1]["name"], "Embedded");
+        for key in ["application_responding", "cause", "hint"] {
+            assert!(list[1].get(key).is_none(), "{key} on a healthy application");
+        }
         assert!(took < Duration::from_millis(limit), "{took:?}");
     }
     let (healthy, took) = read(SNAPSHOT, of(json!({"bus_name": bus(&embedded)})), 10_000);
@@ -406,6 +415,12 @@ fn embedded_children_are_read_by_index_within_the_deadline_and_cancellation() {
             "{refused:?}"
         );
         assert_eq!(refused.details["bus_name"], bus(&stuck));
+        assert_eq!(refused.details["cause"], "timed out");
+        assert!(refused.details["process_id"].is_u64());
+        assert!(refused.details["hint"]
+            .as_str()
+            .unwrap()
+            .contains("same application"));
         assert!(took < Duration::from_secs(4), "{took:?}");
     }
 }
