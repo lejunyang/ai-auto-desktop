@@ -447,6 +447,17 @@ BiDi 新建标签页与导航是两条命令：创建后再次校验源文档，
 测试见 `tests/browser/firefox_bidi_e2e.mjs`。
 有界面 Firefox、Windows/macOS Firefox 与复杂 IME **[待真机验收]**；这些证据不等同于 Chromium 34 项回归。
 
+## 截图与 OCR 的来源
+
+`read_text`（MCP `control_read_text`）只返回识别结果和截图信息，不回传图片。
+`digest` 是本次 OCR 所用 PNG 的 Base64 字符串的 SHA-256。另调 `capture` 会重新截图，
+两次之间画面可能变化。两种操作都原样保留驱动提供的对象型 `provenance`，没有时省略。
+
+例如 Linux X11 的 `provenance` 包含截图方法 `capture_method`、窗口 `target_window`、
+进程 `target_process_id` 和截图前复核的 `snapshot_id`、`revision`、`node_id`。
+这些信息可用于核对像素来源，不能据此推断内容更新时间或画面仍未变化。
+操作时仍需引用观察得到的 `target`，文字位置使用元素内比例。
+
 ## 桌面截图、OCR、窗口、启动、剪贴板与全局快捷键（Windows）
 
 | 能力 | 入口 | 授权 | 语义 |
@@ -799,8 +810,17 @@ MCP `save_workflow` 直接收这种步骤（`id` 可省，按 s1、s2 编号）�
 fill 与 check，清空后 `run_workflow` 回放，文字由 WM_GETTEXT 独立读回。
 
 `aad workflows <名称>` 的 `inputs` 数组逐项显示声明的 `schema`、必填状态、敏感标记和示例。
-MCP 的 `describe_workflow` 按键返回原输入声明。两端都提供 `inputs_template` 对象和 `inputs_json` 字符串，
-敏感输入使用类型占位值。CLI 的 `cli_example` 可用于构造 `aad run <名称>` 的命令行参数。
+MCP 的 `describe_workflow` 按键返回输入声明。两端都提供 `inputs_template` 对象和 `inputs_json` 字符串。
+CLI 的 `cli_example` 可用于构造 `aad run <名称>` 的命令行参数。
+
+有 `sensitive: true` 的输入时，两端都在 `redacted_inputs` 里列出这些键，模板用类型占位值。
+这类输入的 `schema` 只提示类型、数组元素和组合结构，不能用它校验数据。默认值、枚举值、示例、
+对象属性名和自定义字段等都省略，嵌套处也一样。原文件不变，运行时仍按原声明取值。
+
+敏感输入的默认值里有表达式语法错误时，位置只标到 `$.inputs.<名称>.default`，不显示内部字段名或出错的内容。
+运行中查不到键时，CLI、MCP 和执行日志保留表达式和行列号。直接写在表达式里的键仍会显示。
+即使输入没有标为敏感，错误里也不显示计算出的键。工作流显式返回的内容仍会交给调用方，请勿在输出中写入秘密。
+
 缺必填项或步骤绑定的输入类型错误时，`error.details.inputs_template` 只包含需修正的键。
 例如，表格采集的 `max_rows` 绑定到整数输入 `row_limit` 时，传入字符串会返回以 `row_limit` 为键的数字示例。
 上传步骤可以通过 `with.inputs: "${{ inputs }}"` 接收整个输入对象。说明和报错会按步骤声明的附件键给出路径数组。
@@ -810,6 +830,31 @@ MCP 的 `describe_workflow` 按键返回原输入声明。两端都提供 `input
 `--permission desktop.observe --permission desktop.input`，并用 `--allow-upload-dir <DIR>` 指定授权目录。
 MCP 的上传目录由服务方启动 `aad mcp --allow-input --allow-upload-dir <DIR>` 时授予，
 调用方可以用 `control_capabilities` 查询 `upload_dirs`。
+
+### 回放前检查输入
+
+`aad workflows <名称>` 和 MCP `describe_workflow` 的 `actions`、`aad run <名称或文件> --dry-run` 的
+`steps` 都会展开顶层的 `control.session.act@1`。看 `recorded_action` 能分清点击、填值和勾选。
+`locator` 摘出控件的名称、角色等标识，拖拽终点在 `destination_locator`。预览不会激活窗口或试做动作。
+
+`execution_requirement` 按已保存的动作和原生驱动规则判断（`basis: static_contract`）。例如，Linux X11 上
+`click` 要用鼠标，可能把键盘焦点也带走。`fill` 走无障碍接口，仍要观察应用才能判断能否后台执行。
+`check` 勾选动作没有原生实现时会标为 `unsupported`，与只等待元素出现或消失的 `control.session.check@1` 不同。
+
+| 字段 | 怎么读 |
+| --- | --- |
+| `requires_foreground` | `required` 表示当前实现要求前台执行。`unknown` 不能当成可以后台执行。 |
+| `foreground_channel` | 默认前台路径。共享鼠标或键盘用 `global_input`，发给指定进程的事件用 `process_input`，无障碍接口用 `accessibility`，粘贴用 `shared_clipboard`。 |
+| `pointer`、`keyboard_focus`、`clipboard` | `may_change` 表示前台执行可能影响这一项。`unknown` 表示没有足够信息。 |
+| `support` | `unsupported` 表示驱动缺少这个动作或不支持所选模式。还要看实际控件或环境时为 `unknown`。 |
+| `background_refusal`、`background_candidate` | 已知的后台拒绝原因，或 Windows 后台可能使用的通道。能否使用还取决于控件。 |
+
+浏览器页面、未指定的驱动、第三方驱动等没有原生判断依据时保留 `unknown`。即使预览时给了
+`--execution background`，`foreground_channel` 仍显示普通回放的路径，后台执行不会退回这条路径。
+运行时会重新检查目标，实际影响见[后台执行回执](background-execution.md#回执)。
+
+新增的提示不带输入值。`--dry-run` 不展开动作参数。详细说明仍显示普通录制文字和选择项，
+绑定输入只显示引用，分享说明前请检查控件名称和普通文字中是否有隐私。
 
 ## 录制
 

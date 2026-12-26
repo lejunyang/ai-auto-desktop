@@ -28,9 +28,7 @@ pub(crate) fn read_capture(
     let mut read = engine
         .recognize_png_layout(&png, &languages, left()?, layout)
         .map_err(ocr_unavailable)?;
-    for key in ["format", "data", "width", "height", "clipped"] {
-        read[key] = shot[key].clone();
-    }
+    crate::copy_capture(&shot, &mut read);
     if let Some(region) = shot.get("canvas_region") {
         read["canvas_region"] = region.clone();
     }

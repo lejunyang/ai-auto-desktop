@@ -10,7 +10,7 @@
 use crate::tools::Tool;
 use aad_browser::launch::{self, Browser};
 use aad_browser::recording::Options;
-use aad_control::background::{self, Execution, Reason};
+use aad_control::background;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,7 +73,13 @@ pub fn catalogue() -> Vec<Tool> {
 by id and display name, for browser_open's copy_profile. Read-only.",
             schema: json!({
                 "type": "object",
-                "properties": {"browser": {"enum": BROWSERS}},
+                "properties": {
+                    "browser": {"enum": BROWSERS},
+                    "include_running": {
+                        "type": "boolean",
+                        "description": "Sample occupancy for the shared user-data directory without connecting to a browser. Returns occupied (verified PIDs), not_detected or unknown. Never guarantees availability."
+                    }
+                },
                 "required": ["browser"],
                 "additionalProperties": false
             }),
@@ -81,7 +87,7 @@ by id and display name, for browser_open's copy_profile. Read-only.",
         },
         Tool {
             name: "browser_status",
-            description: "Read configured browser ownership, process and profile mode. Does not probe endpoint liveness or read credentials.",
+            description: "Read configured session ownership, process and profile mode. For directory occupancy use browser_profiles with include_running. Does not probe endpoint liveness or read credentials.",
             schema: json!({"type":"object", "properties":{}, "additionalProperties":false}),
             mutating: false,
         },
@@ -116,7 +122,7 @@ requests are kept.",
                         "type": "boolean",
                         "description": "If a browser is using the profile to copy or the \
             working directory, close that browser first. Only when the person agreed: it \
-            closes their windows."
+            closes all windows sharing the directory and can lose unsaved work. Unavailable in background sessions."
                     },
                     "headless": {"type": "boolean", "description": "No visible window."},
                     "record": record_schema()
@@ -506,6 +512,16 @@ impl Browsers {
             }
             "browser_profiles" => {
                 let browser = browser_of(arguments)?;
+                if arguments
+                    .get("include_running")
+                    .is_some_and(|value| !value.is_boolean())
+                {
+                    return Err(refused(
+                        "MCP.INVALID_ARGUMENT",
+                        "include_running must be a boolean",
+                        None,
+                    ));
+                }
                 let root = launch::real_user_data(&browser).ok_or_else(|| {
                     refused(
                         "BROWSER.NOT_FOUND",
@@ -513,8 +529,8 @@ impl Browsers {
                         None,
                     )
                 })?;
-                let profiles = launch::list_profiles(&root).map_err(failed)?;
-                Ok(json!({"browser": browser, "profile_source": root, "profiles": profiles}))
+                launch::profile_listing(&browser, &root, arguments["include_running"] == true)
+                    .map_err(failed)
             }
             "browser_open" => self.open(session, context, arguments),
             "browser_close" => {
@@ -529,7 +545,9 @@ impl Browsers {
                     refused(
                         "BROWSER.NOT_CONNECTED",
                         "no browser is attached",
-                        Some("Start one with browser_open, or start the server with --cdp-port."),
+                        Some(
+                            "Start one with browser_open, or start the server with --browser-port.",
+                        ),
                     )
                 })?;
                 let page = match arguments["page_id"].as_str() {
@@ -623,14 +641,17 @@ impl Browsers {
             }
         }
         let headless = arguments["headless"].as_bool().unwrap_or(false);
-        if session.policy().execution == Some(Execution::Background)
-            && !headless
-            && !background::on_own_desktop()
-        {
-            let mut error = background::unavailable(Reason::RequiresForeground).to_json();
-            error["hint"] = json!("Pass headless: true, or ask the person to open the browser.");
-            return Err(error);
-        }
+        let close_running = arguments["close_running"] == true;
+        background::browser_launch(session.policy().execution, headless, close_running)
+            .map_err(|e| {
+                let mut error = e.to_json();
+                error["hint"] = if close_running {
+                    json!("Omit close_running. For a separate empty browser use headless: true without profile_dir or copy_profile.")
+                } else {
+                    json!("Pass headless: true, or ask the person to open the browser.")
+                };
+                error
+            })?;
         let copy = arguments["copy_profile"].as_str();
         if copy.is_some() && !self.allow_profile_copy {
             return Err(refused(
@@ -648,7 +669,12 @@ impl Browsers {
                         None,
                     )
                 })?;
-                launch::select_profile(&root, Some(id)).map_err(failed)?;
+                launch::select_profile(&root, Some(id)).map_err(|error| {
+                    let mut payload = failed(error);
+                    payload["hint"] =
+                        json!("Use browser_profiles with the same browser to list profile IDs.");
+                    payload
+                })?;
                 Some(root)
             }
             None => None,
@@ -675,7 +701,7 @@ impl Browsers {
             .get("record")
             .map(|record| options(record, 0, String::new()))
             .transpose()?;
-        if session.browser_port().is_some() && arguments["close_running"] == true {
+        if session.browser_port().is_some() && close_running {
             return Err(refused("BROWSER.UNSAFE_REPLACEMENT",
                 "close_running could terminate the attached external browser; the existing session has been preserved",
                 Some("Use an independent profile without close_running.")));
@@ -708,16 +734,15 @@ impl Browsers {
             profile_dir: arguments["profile_dir"].as_str().map(PathBuf::from),
             copy_from,
             profile_id: copy.unwrap_or("Default").to_string(),
-            kill_browser: arguments["close_running"].as_bool().unwrap_or(false),
+            kill_browser: close_running,
             headless,
         }, &Guard(session, context))
         .map_err(|e| {
             if let Err(cancelled) = context.remaining() { return cancelled.to_json(); }
-            refused(
-                "BROWSER.START_FAILED",
-                e.to_string(),
-                Some("If the profile is in use, close that browser or pass close_running with the person's agreement."),
-            )
+            let hint = e.is::<launch::ProfileConflict>().then_some(
+                "Inspect existing windows with control_targets then control_observe. For a separate empty browser, use headless: true without copy_profile, profile_dir or close_running."
+            );
+            refused("BROWSER.START_FAILED", e.to_string(), hint)
         })?;
         // Install the policy on the blank candidate before its first navigation.
         // Publication acquires the same owner while this reference is alive.
@@ -867,7 +892,7 @@ impl Browsers {
                 let graceful_thread = graceful.clone();
                 let reason = Arc::new(Mutex::new(None));
                 let worker_reason = reason.clone();
-                let (ready, started) = mpsc::channel();
+                let (ready, started) = mpsc::channel::<aad_browser::recording::Result<()>>();
                 let stop = cancel.clone();
                 let thread = std::thread::spawn(move || {
                     #[cfg(feature = "lifecycle-test-hooks")]
@@ -879,7 +904,7 @@ impl Browsers {
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
                         if stop.load(Ordering::SeqCst) {
-                            let _ = ready.send(Err("recording startup cancelled".to_string()));
+                            let _ = ready.send(Err("recording startup cancelled".into()));
                             return Err("recording startup cancelled".to_string());
                         }
                     }
@@ -892,7 +917,7 @@ impl Browsers {
                             recorder
                         }
                         Err(e) => {
-                            let _ = ready.send(Err(e.to_string()));
+                            let _ = ready.send(Err(e));
                             return Err("did not start".to_string());
                         }
                     };
@@ -931,9 +956,14 @@ impl Browsers {
         };
         match startup {
             Ok(Ok(())) => {}
-            Ok(Err(message)) => {
+            Ok(Err(error)) => {
                 let _ = self.stop_recording();
-                return Err(failed(message));
+                let mut payload = failed(&error);
+                if let Some(failure) = error.downcast_ref::<aad_browser::cdp::AttachFailure>() {
+                    failure.add_diagnostics(&mut payload,
+                        "Recording needs a working CDP port. For an external browser, check the server's --browser-port. To inspect existing desktop windows, use control_targets then control_observe.");
+                }
+                return Err(payload);
             }
             Err(_) => {
                 let _ = self.stop_recording();

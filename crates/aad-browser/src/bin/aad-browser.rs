@@ -1,6 +1,6 @@
 //! Standalone startup for legacy watch users, with explicit profile selection.
 use aad_browser::launch::{
-    browser_exe_for, copy_selected_profile, ensure_available, list_profiles, real_user_data,
+    browser_exe_for, copy_selected_profile, ensure_available, profile_listing, real_user_data,
     select_profile,
 };
 use clap::Parser;
@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 #[derive(Parser)]
-#[command(about = "Launch a Chromium browser with CDP; occupied profiles require --kill-browser")]
+#[command(about = "Launch a Chromium browser with CDP; occupied profiles are preserved by default")]
 struct Args {
     #[arg(long, default_value = "edge", value_parser = ["edge", "chrome", "brave"])]
     browser: String,
@@ -27,7 +27,10 @@ struct Args {
     /// List available profile IDs and names without starting a browser.
     #[arg(long)]
     profiles: bool,
-    /// Explicitly close the browser occupying the selected user-data directory.
+    /// Include a read-only sample of browser occupancy for the whole user-data directory.
+    #[arg(long, requires = "profiles")]
+    include_running: bool,
+    /// Close all browser windows sharing the directory. Unsaved work may be lost.
     #[arg(long)]
     kill_browser: bool,
     #[arg(long)]
@@ -37,7 +40,26 @@ struct Args {
     url: Option<String>,
 }
 
+fn on_private_desktop() -> bool {
+    #[cfg(windows)]
+    return aad_windows::own_desktop::here();
+    #[cfg(not(windows))]
+    false
+}
+
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // This helper also runs directly, without the CLI's launch preflight.
+    // It has no headless mode. Listing profiles never launches anything.
+    let background = match std::env::var("AAD_EXECUTION").as_deref() {
+        Ok("background") => true,
+        Ok("" | "foreground") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("AAD_EXECUTION must be foreground or background".into()),
+    };
+    let private_desktop = on_private_desktop();
+    if !args.profiles && (background || private_desktop) && (args.kill_browser || !private_desktop)
+    {
+        return Err("CONTROL.BACKGROUND_UNAVAILABLE: cannot launch a visible browser on a shared desktop or close existing windows in the background. Inspect windows with `aad apps` then `aad describe <resource_id>`.".into());
+    }
     let source = if args.existing_profile.is_some() || args.profiles {
         Some(
             args.profile_source
@@ -55,7 +77,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let source = source.unwrap();
         println!(
             "{}",
-            json!({"browser":args.browser,"profile_source":source,"profiles":list_profiles(&source)?})
+            profile_listing(&args.browser, &source, args.include_running)?
         );
         return Ok(());
     }
@@ -79,7 +101,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let id = select_profile(
             source,
             args.existing_profile.as_ref().and_then(|id| id.as_deref()),
-        )?;
+        ).map_err(|e| format!("{e}. List IDs with `aad-browser --profiles --browser {}` using the same profile source.", args.browser))?;
         aad_browser::launch::validate_copy_destination(source, &work)?;
         ensure_available(source, &args.browser, args.kill_browser)?;
         copy_selected_profile(source, &work, &id)?;
@@ -128,7 +150,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !ready {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("debug endpoint did not start; browser may already use this profile; retry with --kill-browser or choose another profile".into());
+        return Err("debug endpoint did not start; check the port and profile. Inspect existing windows with `aad apps` then `aad describe <resource_id>`.".into());
     }
     if args.detached {
         drop(child);
@@ -143,6 +165,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 fn main() {
     if let Err(error) = run(Args::parse()) {
         eprintln!("{error}");
+        if let Some(conflict) = error.downcast_ref::<aad_browser::launch::ProfileConflict>() {
+            eprintln!("{}", conflict.cli_hint(!on_private_desktop()));
+        }
         std::process::exit(1);
     }
 }

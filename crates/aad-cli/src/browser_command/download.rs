@@ -73,6 +73,11 @@ fn download(args: &Args) -> Result<Value, Value> {
             json!({"code":"POLICY.DENIED","message":"download-export requires --allow-input to click the observed task control"}),
         );
     }
+    crate::execution::browser_launch(
+        args.headless,
+        false,
+        "Use --headless to start the export browser without a visible window.",
+    )?;
     if !args.url.starts_with("http://") && !args.url.starts_with("https://") {
         return Err(
             json!({"code":"BROWSER.EXPORT_INVALID","message":"supply the exact HTTP(S) task page URL"}),
@@ -103,7 +108,13 @@ fn download(args: &Args) -> Result<Value, Value> {
         kill_browser: false,
         headless: args.headless,
     })
-    .map_err(|err| json!({"code":"BROWSER.LAUNCH_FAILED","message":err.to_string()}))?;
+    .map_err(|err| {
+        let mut payload = json!({"code":"BROWSER.LAUNCH_FAILED","message":err.to_string()});
+        if let Some(conflict) = err.downcast_ref::<aad_browser::launch::ProfileConflict>() {
+            payload["hint"] = conflict.cli_hint(false).into();
+        }
+        payload
+    })?;
     let session = Session::native_with_browser(
         Policy {
             allow_input: true,

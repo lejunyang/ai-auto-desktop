@@ -120,6 +120,24 @@ pub fn unavailable(reason: Reason) -> AutomationError {
         .with_detail("dispatched", json!(false))
 }
 
+/// Check before profile selection, copying or shutdown. A headless replacement
+/// can still close visible windows, including ones on a different desktop.
+pub fn browser_launch(
+    execution: Option<Execution>,
+    headless: bool,
+    close_running: bool,
+) -> Result<()> {
+    if execution == Some(Execution::Background) {
+        if close_running {
+            return Err(unavailable(Reason::SessionIsBackground));
+        }
+        if !headless && !on_own_desktop() {
+            return Err(unavailable(Reason::RequiresForeground));
+        }
+    }
+    Ok(())
+}
+
 /// What a request runs as, under what its session allows at most.
 pub fn resolve(
     request: Option<Execution>,

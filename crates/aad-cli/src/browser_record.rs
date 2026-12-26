@@ -31,6 +31,9 @@ pub enum Command {
         /// Custom source user-data directory; default is this browser's daily data.
         #[arg(long)]
         profile_source: Option<PathBuf>,
+        /// Include a read-only sample of browser occupancy for the whole user-data directory.
+        #[arg(long)]
+        include_running: bool,
     },
     /// List pages for explicit selection (does not start or restart a browser).
     Targets {
@@ -120,7 +123,7 @@ pub struct Start {
     /// Source user-data directory; defaults to the selected browser's daily data.
     #[arg(long, requires = "existing_profile")]
     profile_source: Option<PathBuf>,
-    /// If occupied, close the browser using this user-data directory before starting.
+    /// Close all browser windows sharing the directory. Unsaved work may be lost.
     #[arg(long, requires = "browser")]
     kill_browser: bool,
     /// Override executable discovery (use the matching --browser family).
@@ -152,6 +155,16 @@ pub struct Start {
     no_follow_popups: bool,
 }
 
+impl Start {
+    pub fn check_launch(&self) -> Result<(), Value> {
+        if self.browser.is_some() {
+            crate::execution::browser_launch(self.headless, self.kill_browser,
+                "Use --headless without --kill-browser, or attach to a known CDP page with --cdp-port and --page.")?;
+        }
+        Ok(())
+    }
+}
+
 pub fn run(command: &Command) -> recording::Result<Value> {
     match command {
         Command::Mixed(command) => mixed::run(command),
@@ -159,15 +172,22 @@ pub fn run(command: &Command) -> recording::Result<Value> {
         Command::Profiles {
             browser,
             profile_source,
+            include_running,
         } => {
             let root = source_root(browser, profile_source)?;
+            Ok(aad_browser::launch::profile_listing(
+                browser,
+                &root,
+                *include_running,
+            )?)
+        }
+        Command::Targets { cdp_port } => {
+            let targets = aad_browser::cdp::Client::list_targets(*cdp_port)
+                .map_err(|error| aad_browser::cdp::AttachFailure::new(*cdp_port, error))?;
             Ok(
-                json!({"browser":browser,"profile_source":root,"profiles":aad_browser::launch::list_profiles(&root)?}),
+                json!({"pages":targets.iter().map(|p|json!({"id":p.id,"title":p.title,"url":p.url})).collect::<Vec<_>>() }),
             )
         }
-        Command::Targets { cdp_port } => Ok(
-            json!({"pages":aad_browser::cdp::Client::list_targets(*cdp_port)?.iter().map(|p|json!({"id":p.id,"title":p.title,"url":p.url})).collect::<Vec<_>>()}),
-        ),
         Command::Start(args) => {
             if args.out.exists() {
                 return Err("recording output must be a new directory".into());
@@ -186,7 +206,8 @@ pub fn run(command: &Command) -> recording::Result<Value> {
                 };
                 let profile_id = match (&source, &args.existing_profile) {
                     (Some(root), Some(id)) => {
-                        aad_browser::launch::select_profile(root, id.as_deref())?
+                        aad_browser::launch::select_profile(root, id.as_deref())
+                            .map_err(|e| format!("{e}. List IDs with `aad browser record profiles --browser {name}` using the same profile source."))?
                     }
                     _ => "Default".into(),
                 };

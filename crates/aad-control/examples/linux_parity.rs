@@ -189,6 +189,14 @@ fn main() {
     let text = read["text"].as_str().unwrap().to_lowercase();
     assert!(text.contains("idle") && text.contains("status"), "{read}");
     assert_eq!(read["engine"], "tesseract");
+    let source = &read["provenance"];
+    assert_eq!(source["capture_method"], "x11_root_xgetimage");
+    assert_eq!(source["target_process_id"], pid);
+    assert_eq!(source["bounds"], label["bounds"]);
+    assert!(source["target_window"].is_u64());
+    assert!(source["snapshot_id"].is_string());
+    assert!(source["revision"].is_u64());
+    assert!(read.get("data").is_none());
     println!("read_text: {:?}", read["text"]);
     let unknown = call(
         endpoint,

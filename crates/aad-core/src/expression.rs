@@ -846,7 +846,7 @@ impl<'a> Evaluator<'a> {
                         return Err(self.error("dunder keys are not allowed", *position));
                     }
                 }
-                self.subscript(&value, &key, *position)
+                self.subscript(&value, &key, index, *position)
             }
             Node::Slice(_, _, _, position) => {
                 Err(self.error("a slice is only valid inside a subscript", *position))
@@ -934,7 +934,13 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn subscript(&self, value: &Value, key: &Value, position: Position) -> Result<Value> {
+    fn subscript(
+        &self,
+        value: &Value,
+        key: &Value,
+        index: &Node,
+        position: Position,
+    ) -> Result<Value> {
         match value {
             Value::Object(map) => {
                 let Value::String(key) = key else {
@@ -943,8 +949,16 @@ impl<'a> Evaluator<'a> {
                         position,
                     ));
                 };
-                map.get(key).cloned().ok_or_else(|| {
-                    self.error(format!("subscript lookup failed: key {key:?}"), position)
+                // Computed keys can carry input values through variables and
+                // other expressions. Only name a literal in the source.
+                map.get(key).cloned().ok_or_else(|| match index {
+                    Node::Constant(Value::String(name)) => {
+                        self.error(format!("subscript lookup failed: key {name:?}"), position)
+                    }
+                    _ => self.error(
+                        "subscript lookup failed: computed key was not found",
+                        position,
+                    ),
                 })
             }
             Value::Array(items) => {
@@ -1496,6 +1510,18 @@ mod tests {
 
     fn evaluate(source: &str, variables: Value) -> Result<Value> {
         evaluate_expression(source, &context(variables))
+    }
+
+    #[test]
+    fn missing_keys_are_named_only_when_written_in_the_expression() {
+        let values = json!({"table":{"known":42},"part":"hidden"});
+        let literal = evaluate("table['absent']", values.clone()).unwrap_err();
+        assert!(literal.message.contains("absent"));
+        let computed = evaluate("table[part + '_key']", values.clone()).unwrap_err();
+        assert_eq!(computed.lineno, Some(1));
+        assert_eq!(computed.col_offset, Some(5));
+        assert!(!computed.message.contains("hidden"));
+        assert_eq!(evaluate("table['kn' + 'own']", values).unwrap(), 42);
     }
 
     #[test]

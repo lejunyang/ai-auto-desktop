@@ -21,21 +21,39 @@ aad browser record start --browser edge --existing-profile --url 'https://exampl
 
 # 查看多个已有 profile 的目录 ID 和显示名称，再明确选择。
 aad browser record profiles --browser edge
+# 需要知道整个资料目录有没有被浏览器占用时再查。
+aad browser record profiles --browser edge --include-running
 aad browser record start --browser edge --existing-profile 'Profile 1' `
   --url 'https://example.com' --out ./work-recording
 
-# 被占用时默认报错。确认需要关闭占用浏览器并重新启动，再显式加此参数。
+# 被占用时默认保留原窗口。保存所有窗口里的工作、确认同意关闭后才能加此参数。
 aad browser record start --browser edge --existing-profile 'Profile 1' --kill-browser `
   --url 'https://example.com' --out ./restart-recording
 ```
 
 `--browser` 只选择 Edge、Chrome、Brave，不再接受 `*-login` 后缀。`--existing-profile [ID]` 独立选择日常已有 profile：不填 ID 且只有一个时自动选择；有多个时列出候选并报错；没有时也报错，不会退回新 profile 或猜测 `Default`。ID 是 `Default`、`Profile 1` 等目录名，不是可能重复的显示名称。`--profile-source <user-data-dir>` 可以覆盖日常资料来源，`profiles` 和 `start` 使用相同参数。
 
+`--include-running` 在列表顶层增加 `occupancy`，同一资料根下的所有 profile 共用这个结果。`aad-browser --profiles` 也支持该选项，MCP 用 `browser_profiles({"browser":"chrome","include_running":true})` 查询浏览器的日常资料根。默认只列资料，不查询进程。`browser_status` 仍只报告当前会话的配置和归属。
+
+| `occupancy.status` | 含义 |
+| --- | --- |
+| `occupied` | 确认有浏览器使用该资料根，`owner_pids` 列出核实过的进程号。 |
+| `not_detected` | 未检出占用。它不能保证这时可以启动或复制。 |
+| `unknown` | 进程信息无法核实，或存在可能残留的锁、端口文件。 |
+
+`sampled_at_ms` 是采样时的 Unix 毫秒时间。查询不会连接端口、清理锁、启动或关闭浏览器，也不会把外部进程接入会话。实际启动或复制前仍会重新检查。
+
 自动选择空闲 CDP 端口，创建明确的新标签，安装监听后才打开 `--url`，因此能记录目标页面首次加载时的请求。省略 URL 时打开空白页，随后自行访问网站。只需构建 `aad-cli`，不依赖旁边另装 `aad-browser`；浏览器发现与登录资料复制复用已有启动器的共享实现。
 
 停止时关闭本次启动的浏览器。默认新 profile 与临时登录副本随后清理；显式指定的 `--profile-dir` 保留。附加模式不关闭用户已有浏览器。当前不提供录制结束后保持新启动窗口的参数。
 
-`--profile-dir` 是完整的工作 **user-data-dir**（包含 `Local State`、`Default` 等），不是其中的 `Default` 子目录，也不应直接指向日常默认数据目录。源目录或工作目录被占用时，提示占用进程和 `--kill-browser`，默认不会关闭任何已有浏览器。显式加 `--kill-browser` 后，按当前用户、浏览器可执行文件、资料目录及进程身份确认归属后结束该浏览器进程树；其他资料目录的浏览器保持运行。**同一 user-data-dir 中多个 profile 可能共用浏览器进程，这些窗口会一起关闭**。无法验证归属时，即使指定该参数也要求手动处理，不按进程名称批量结束。
+`--profile-dir` 是完整的工作 **user-data-dir**（包含 `Local State`、`Default` 等），不是其中的 `Default` 子目录，也不应直接指向日常默认数据目录。源目录或工作目录被占用时，默认保留已有窗口。要继续工作，可以根据任务选一条路。
+
+- 只看现有窗口时，先用 `aad apps` 找到 `resource_id`，再用 `aad describe <resource_id>` 读取桌面无障碍接口提供的内容。MCP 用 `control_targets` 和 `control_observe`。这条路不能录制网页网络请求。
+- 现有浏览器已经开启 CDP 且知道端口时，用下文的附加模式。可以从空白环境重新开始时，MCP 用 `browser_open({"browser":"chrome","headless":true})`。它启动独立实例，不带原窗口的登录状态。只换资料目录但仍打开可见窗口，可能抢走焦点。
+- **同一 user-data-dir 中多个 profile 可能共用浏览器进程，关闭时会丢失未保存的输入。** 先征得使用者同意，再用 `--kill-browser` 或 MCP 的 `close_running: true`。启动器按当前用户、浏览器可执行文件、资料目录及进程身份确认归属后结束该浏览器进程树。无法核实归属时拒绝关闭，不按进程名称批量结束。
+
+设置 `AAD_EXECUTION=background` 后，录制器在读取资料前拒绝 `--kill-browser`。共享桌面上只允许启动带 `--headless` 的无界面浏览器，或[连接现有 CDP 端口](background-execution.md#怎么用)。
 
 Linux 上没有任何进程持有资料目录、只剩上次留下的 `SingletonLock` 时，按 Chromium 自己的规则判断它是不是残留，是就删掉 `SingletonLock`、`SingletonSocket`、`SingletonCookie` 再启动，不需要 `--kill-browser`（不结束任何进程）。判为残留要同时满足：aad 在初始 PID 命名空间里（看得到所有进程）；锁里的主机名是本机；锁里的 PID 已经不存在、是内核线程，或是可执行文件不属于 Chrome / Edge / Brave 的进程（沙箱里的浏览器随沙箱结束后，锁里记的是沙箱内部的 PID，在宿主上可能正好是别的进程）；`SingletonSocket` 不存在、指向已经不存在的文件，或者文件还在但连不上（浏览器被强杀后 socket 文件会留在 `/tmp`）。socket 有进程在听、PID 是正在运行的浏览器、读不到 PID 的信息、锁属于别的主机时照旧拒绝，错误信息的括号里写明是哪一条。Windows 的 `lockfile` 只在浏览器仍持有时拒绝，残留文件本来就不挡启动。
 
@@ -62,6 +80,10 @@ aad browser pages --cdp-port 9222
 # login-recording 必须是一个尚不存在的目录。
 aad browser record start --cdp-port 9222 --page '<page-id>' --out ./login-recording
 ```
+
+`aad browser record targets`（也可用 `aad browser pages`）或开始录制时连不上 CDP，CLI 仍退出 1，返回 `BROWSER.RECORDING_FAILED`。MCP 的 `browser_record_start` 返回 `BROWSER.FAILED`。两者的 `details.failed_stage` 为 `cdp_attach`，`details.browser_port` 是使用的端口，`cause.message` 保留底层原因，最多 512 字节。
+
+`details.reason` 区分端点不可达（`endpoint_unreachable`）、超时（`timeout`）和协议错误（`protocol_error`）。先核对目标浏览器的调试端口。连接失败不能判定哪个浏览器开启了调试，录制器不会扫描其他端口或重启浏览器。若端口能访问但原页面已关闭，重新列出标签，选择新的页面 ID。
 
 开始后正常操作网站。可以在另一个终端标记关键结果或停止：
 

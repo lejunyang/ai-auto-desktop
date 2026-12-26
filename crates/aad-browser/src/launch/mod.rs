@@ -3,7 +3,7 @@
 mod lease;
 mod occupancy;
 mod profile;
-pub use occupancy::ensure_available;
+pub use occupancy::{ensure_available, ProfileConflict};
 pub use profile::{
     browser_exe, browser_exe_for, copy_login_profile, copy_selected_profile, list_profiles,
     real_user_data, select_profile, selected_profile, validate_copy_destination,
@@ -18,6 +18,20 @@ use std::sync::{mpsc::Sender, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type Result<T> = crate::recording::Result<T>;
+
+/// All profiles in the same user-data directory share one browser lock.
+pub fn profile_listing(
+    browser: &str,
+    root: &Path,
+    include_running: bool,
+) -> std::result::Result<serde_json::Value, String> {
+    let mut listing =
+        json!({"browser":browser, "profile_source":root, "profiles":list_profiles(root)?});
+    if include_running {
+        listing["occupancy"] = occupancy::sample(root);
+    }
+    Ok(listing)
+}
 
 pub trait Authority {
     fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
@@ -202,7 +216,7 @@ impl Browser {
         while Instant::now() < deadline {
             authority.check()?;
             if let Some(status) = self.child.lock().unwrap().try_wait()? {
-                return Err(format!("browser exited before CDP startup ({status}); close any browser using this profile, or choose a new --profile-dir").into());
+                return Err(format!("browser exited before CDP startup ({status}). Check the executable and try a separate working profile.").into());
             }
             if let Ok(contents) = fs::read_to_string(self.profile.path.join("DevToolsActivePort")) {
                 let mut lines = contents.lines();

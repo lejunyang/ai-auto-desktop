@@ -133,6 +133,8 @@ Linux（KDE/X11）上 key、scroll、hover、drag 和带选项的 click 经 XTes
 ```powershell
 aad record 99e160f2 --seconds 20 --save 报销填写   # 在这段时间里操作那个窗口
 aad record 99e160f2 --until-stdin-closes --save 报销填写   # 由宿主决定何时停：关掉标准输入就停（最长 1 小时）
+aad workflows 报销填写                             # 先看每步要操作的控件和前台输入风险
+aad run 报销填写 --dry-run                         # 也可以传工作流文件
 aad run <输出里的 workflow_path> --permission desktop.input --permission desktop.observe
 ```
 
@@ -140,6 +142,10 @@ aad run <输出里的 workflow_path> --permission desktop.input --permission des
 连续输入合并成一次“填写”，点进输入框或点勾选框的那一下并入它引起的修改；普通打字记成最终文本，
 密码框的内容不保存，改成运行时输入。无法识别元素的动作不会被猜成步骤，而是列在 `skipped` 里。
 macOS 记点击和按键需要“输入监控”权限；没有时只记录文本和勾选的变化。
+
+预览里，`execution_requirement.requires_foreground` 为 `required` 的步骤要用前台。
+`unknown` 表示还无法确定。需要保留鼠标和键盘给自己用时，运行时加 `--execution background`。
+[如何看每步的提示](docs/control-sessions.md#回放前检查输入) · [后台执行](docs/background-execution.md)
 
 ## 运行工作流
 
@@ -351,7 +357,8 @@ aad mcp --allow-input --provider browser.firefox_bidi --browser-bidi-port 9223
 之后 `control_targets` 就能列出它的页面。用户目录三选一：不给（临时目录，关掉即删）、`profile_dir`（工作目录，
 登录一次之后一直保留）、`copy_profile`（复制已有 profile 的登录文件，要启动服务时加 `--allow-profile-copy`；
 `browser_profiles` 列出可选的 profile，`profile_source` 是它们所在的浏览器：Linux 上没有 Chrome 的
-用户目录时改用 Chromium 的，并用 Chromium 打开）。占用中的浏览器只有传 `close_running` 才会被关掉。
+用户目录时改用 Chromium 的，并用 Chromium 打开）。给 `browser_profiles` 传 `include_running: true` 可[只读查询整个资料目录的占用](docs/browser-recording.md#开始录制)。
+占用中的浏览器默认保留。前台显式传 `close_running: true` 会关闭同目录的窗口，可能丢失未保存的输入。
 `browser_record_start` / `browser_record_stop` 记录一个页面：页面上的动作和引起的变化、网络请求与响应正文
 （默认保留原值，`redact_network` 才抹掉敏感字段）、WebSocket 消息和关键时刻的截图，停止时给出写入的目录和文件。
 `browser_open` 带 `record` 时在打开网址之前就开始记录。这些是过程数据，据此写技能、筛接口由 Agent 自己做。
@@ -418,7 +425,9 @@ run_workflow(greeter, ...)  → {"status":"succeeded","outputs":{...}}
 `aad workflows <名称>` 的 `inputs` 逐项列出 `schema`、`required`、`sensitive` 和类型示例。
 `inputs_template` 是带真实键名的对象，`inputs_json` 是同一模板的 JSON 字符串。
 在 CLI 可以复制 `cli_example`，替换占位值后传给 `aad run <名称>`。MCP 的 `describe_workflow`
-也提供同一模板，将对象填入 `run_workflow` 的 `inputs` 即可。模板中的敏感输入使用类型占位值。
+也提供同一模板，将对象填入 `run_workflow` 的 `inputs` 即可。
+
+两种说明都用 `redacted_inputs` 列出敏感输入，省略默认值和枚举值等内容，模板用类型占位值。
 漏填必填项（`INPUT.MISSING`）或填错步骤绑定的输入类型（`STEP.INVALID`）时，`error.details`
 里的模板只列出需要补填或修正的键。把这些键补进原输入对象，再提交完整对象重试。
 

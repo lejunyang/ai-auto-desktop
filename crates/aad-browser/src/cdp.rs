@@ -25,6 +25,61 @@ use std::time::Duration;
 pub use crate::connection::EventBatch;
 pub use crate::ws::CdpError;
 
+/// Only for the initial CDP handshake. Missing pages and failures during
+/// recording must not be described as a failure to reach the selected port.
+#[derive(Debug)]
+pub struct AttachFailure {
+    port: u16,
+    reason: &'static str,
+    cause: String,
+}
+
+pub(crate) fn bounded_cause(cause: impl std::fmt::Display) -> String {
+    let mut cause = cause.to_string();
+    let end = (0..=512.min(cause.len()))
+        .rev()
+        .find(|at| cause.is_char_boundary(*at))
+        .unwrap_or(0);
+    cause.truncate(end);
+    cause
+}
+
+impl CdpError {
+    pub(crate) fn attach_reason(&self) -> &'static str {
+        match self {
+            // A refused port is one or the other, depending on the system.
+            Self::Connect(_) | Self::Io(_) => "endpoint_unreachable",
+            Self::CommandTimeout | Self::TransportTimeout(_) => "timeout",
+            Self::Protocol(_) | Self::BadUrl | Self::Interrupted(_) => "protocol_error",
+        }
+    }
+}
+
+impl AttachFailure {
+    pub fn new(port: u16, error: CdpError) -> Self {
+        Self {
+            port,
+            reason: error.attach_reason(),
+            cause: bounded_cause(error),
+        }
+    }
+
+    pub fn add_diagnostics(&self, error: &mut serde_json::Value, hint: &str) {
+        error["details"] = serde_json::json!({
+            "failed_stage":"cdp_attach", "reason":self.reason, "browser_port":self.port
+        });
+        error["cause"] = serde_json::json!({"message":self.cause});
+        error["hint"] = hint.into();
+    }
+}
+
+impl std::fmt::Display for AttachFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.cause)
+    }
+}
+impl std::error::Error for AttachFailure {}
+
 /// A page/frame target exposed at `/json/list`. The websocket field keeps the
 /// devtools protocol's camelCase name; it is an external contract.
 #[allow(non_snake_case)]
@@ -481,7 +536,7 @@ pub(crate) fn http_get_cancellable(
                 let header_text = String::from_utf8_lossy(&raw[..headers]);
                 let status_ok = header_text.starts_with("HTTP/1.1 200");
                 if !status_ok {
-                    return Err(CdpError::connect(format!(
+                    return Err(CdpError::protocol(format!(
                         "non-200 from /json: {}",
                         header_text.lines().next().unwrap_or("")
                     )));
