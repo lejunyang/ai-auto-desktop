@@ -17,6 +17,7 @@
 - 不写 `execution` 时行为和以前一样，回答里也不多任何字段。写 `foreground` 只多出下面的回执。
 - 工作流允许运行的脚本和插件是你自己的代码，不在管辖范围内。直接调用驱动动作的步骤只放行“只看不动”的。
 - 后台会话里 `browser_open` 要带 `headless: true`（独立桌面除外）。即使新浏览器没有窗口，也不能用 `close_running: true` 关闭现有浏览器。要保留原窗口，可用[只读观察或独立实例](browser-recording.md#开始录制)。
+- `AAD_EXECUTION=background` 同样约束命令行。在共享桌面上，`aad browser record start --browser` 和 `aad browser download-export` 需要 `--headless`，`aad-browser` 只能用 `--profiles` 查询。后台禁止 `--kill-browser`，在独立桌面也一样。用 `aad watch` 观察已开启 CDP 的浏览器时只传 `--cdp-port`，省略 `--browser`。
 - 后台会话拒绝全局快捷键，`desktop_launch` 只在独立桌面上可用。
 
 ## 哪些动作可以

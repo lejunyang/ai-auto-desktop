@@ -216,7 +216,7 @@ impl Browser {
         while Instant::now() < deadline {
             authority.check()?;
             if let Some(status) = self.child.lock().unwrap().try_wait()? {
-                return Err(format!("browser exited before CDP startup ({status}); close any browser using this profile, or choose a new --profile-dir").into());
+                return Err(format!("browser exited before CDP startup ({status}). Check the executable and try a separate working profile.").into());
             }
             if let Ok(contents) = fs::read_to_string(self.profile.path.join("DevToolsActivePort")) {
                 let mut lines = contents.lines();

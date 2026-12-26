@@ -53,6 +53,8 @@ aad browser record start --browser edge --existing-profile 'Profile 1' --kill-br
 - 现有浏览器已经开启 CDP 且知道端口时，用下文的附加模式。可以从空白环境重新开始时，MCP 用 `browser_open({"browser":"chrome","headless":true})`。它启动独立实例，不带原窗口的登录状态。只换资料目录但仍打开可见窗口，可能抢走焦点。
 - **同一 user-data-dir 中多个 profile 可能共用浏览器进程，关闭时会丢失未保存的输入。** 先征得使用者同意，再用 `--kill-browser` 或 MCP 的 `close_running: true`。启动器按当前用户、浏览器可执行文件、资料目录及进程身份确认归属后结束该浏览器进程树。无法核实归属时拒绝关闭，不按进程名称批量结束。
 
+设置 `AAD_EXECUTION=background` 后，录制器在读取资料前拒绝 `--kill-browser`。共享桌面上只允许启动带 `--headless` 的无界面浏览器，或[连接现有 CDP 端口](background-execution.md#怎么用)。
+
 Linux 上没有任何进程持有资料目录、只剩上次留下的 `SingletonLock` 时，按 Chromium 自己的规则判断它是不是残留，是就删掉 `SingletonLock`、`SingletonSocket`、`SingletonCookie` 再启动，不需要 `--kill-browser`（不结束任何进程）。判为残留要同时满足：aad 在初始 PID 命名空间里（看得到所有进程）；锁里的主机名是本机；锁里的 PID 已经不存在、是内核线程，或是可执行文件不属于 Chrome / Edge / Brave 的进程（沙箱里的浏览器随沙箱结束后，锁里记的是沙箱内部的 PID，在宿主上可能正好是别的进程）；`SingletonSocket` 不存在、指向已经不存在的文件，或者文件还在但连不上（浏览器被强杀后 socket 文件会留在 `/tmp`）。socket 有进程在听、PID 是正在运行的浏览器、读不到 PID 的信息、锁属于别的主机时照旧拒绝，错误信息的括号里写明是哪一条。Windows 的 `lockfile` 只在浏览器仍持有时拒绝，残留文件本来就不挡启动。
 
 正在使用的 CDP profile 也可以直接用下面的附加模式。异常强杀录制器可能留下进程、临时目录或 `.aad-recording.lock`；确认对应进程已退出后再清理，正常 Ctrl+C/stop 会自动收尾。

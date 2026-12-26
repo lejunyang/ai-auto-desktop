@@ -10,7 +10,7 @@
 use crate::tools::Tool;
 use aad_browser::launch::{self, Browser};
 use aad_browser::recording::Options;
-use aad_control::background::{self, Execution, Reason};
+use aad_control::background;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -641,22 +641,17 @@ impl Browsers {
             }
         }
         let headless = arguments["headless"].as_bool().unwrap_or(false);
-        // A headless replacement can still close a person's visible windows.
-        if session.policy().execution == Some(Execution::Background)
-            && arguments["close_running"] == true
-        {
-            let mut error = background::unavailable(Reason::SessionIsBackground).to_json();
-            error["hint"] = json!("Omit close_running. For a separate empty browser use headless: true without profile_dir or copy_profile.");
-            return Err(error);
-        }
-        if session.policy().execution == Some(Execution::Background)
-            && !headless
-            && !background::on_own_desktop()
-        {
-            let mut error = background::unavailable(Reason::RequiresForeground).to_json();
-            error["hint"] = json!("Pass headless: true, or ask the person to open the browser.");
-            return Err(error);
-        }
+        let close_running = arguments["close_running"] == true;
+        background::browser_launch(session.policy().execution, headless, close_running)
+            .map_err(|e| {
+                let mut error = e.to_json();
+                error["hint"] = if close_running {
+                    json!("Omit close_running. For a separate empty browser use headless: true without profile_dir or copy_profile.")
+                } else {
+                    json!("Pass headless: true, or ask the person to open the browser.")
+                };
+                error
+            })?;
         let copy = arguments["copy_profile"].as_str();
         if copy.is_some() && !self.allow_profile_copy {
             return Err(refused(
@@ -706,7 +701,7 @@ impl Browsers {
             .get("record")
             .map(|record| options(record, 0, String::new()))
             .transpose()?;
-        if session.browser_port().is_some() && arguments["close_running"] == true {
+        if session.browser_port().is_some() && close_running {
             return Err(refused("BROWSER.UNSAFE_REPLACEMENT",
                 "close_running could terminate the attached external browser; the existing session has been preserved",
                 Some("Use an independent profile without close_running.")));
@@ -739,7 +734,7 @@ impl Browsers {
             profile_dir: arguments["profile_dir"].as_str().map(PathBuf::from),
             copy_from,
             profile_id: copy.unwrap_or("Default").to_string(),
-            kill_browser: arguments["close_running"].as_bool().unwrap_or(false),
+            kill_browser: close_running,
             headless,
         }, &Guard(session, context))
         .map_err(|e| {

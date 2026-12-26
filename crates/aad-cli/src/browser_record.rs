@@ -155,6 +155,16 @@ pub struct Start {
     no_follow_popups: bool,
 }
 
+impl Start {
+    pub fn check_launch(&self) -> Result<(), Value> {
+        if self.browser.is_some() {
+            crate::execution::browser_launch(self.headless, self.kill_browser,
+                "Use --headless without --kill-browser, or attach to a known CDP page with --cdp-port and --page.")?;
+        }
+        Ok(())
+    }
+}
+
 pub fn run(command: &Command) -> recording::Result<Value> {
     match command {
         Command::Mixed(command) => mixed::run(command),

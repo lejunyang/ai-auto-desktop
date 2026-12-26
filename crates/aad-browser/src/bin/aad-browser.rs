@@ -40,7 +40,26 @@ struct Args {
     url: Option<String>,
 }
 
+fn on_private_desktop() -> bool {
+    #[cfg(windows)]
+    return aad_windows::own_desktop::here();
+    #[cfg(not(windows))]
+    false
+}
+
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // This helper also runs directly, without the CLI's launch preflight.
+    // It has no headless mode. Listing profiles never launches anything.
+    let background = match std::env::var("AAD_EXECUTION").as_deref() {
+        Ok("background") => true,
+        Ok("" | "foreground") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("AAD_EXECUTION must be foreground or background".into()),
+    };
+    let private_desktop = on_private_desktop();
+    if !args.profiles && (background || private_desktop) && (args.kill_browser || !private_desktop)
+    {
+        return Err("CONTROL.BACKGROUND_UNAVAILABLE: cannot launch a visible browser on a shared desktop or close existing windows in the background. Inspect windows with `aad apps` then `aad describe <resource_id>`.".into());
+    }
     let source = if args.existing_profile.is_some() || args.profiles {
         Some(
             args.profile_source
@@ -147,7 +166,7 @@ fn main() {
     if let Err(error) = run(Args::parse()) {
         eprintln!("{error}");
         if let Some(conflict) = error.downcast_ref::<aad_browser::launch::ProfileConflict>() {
-            eprintln!("{}", conflict.cli_hint());
+            eprintln!("{}", conflict.cli_hint(!on_private_desktop()));
         }
         std::process::exit(1);
     }

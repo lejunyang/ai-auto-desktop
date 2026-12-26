@@ -23,8 +23,8 @@ impl ProfileConflict {
         }
     }
 
-    pub fn cli_hint(&self) -> &'static str {
-        if self.verified {
+    pub fn cli_hint(&self, allow_close: bool) -> &'static str {
+        if self.verified && allow_close {
             "Inspect existing windows with `aad apps` then `aad describe <resource_id>`. Only with consent: --kill-browser closes all windows sharing this directory and can lose unsaved work."
         } else {
             "Inspect existing windows with `aad apps` then `aad describe <resource_id>`. Wait for the profile to become available before retrying."

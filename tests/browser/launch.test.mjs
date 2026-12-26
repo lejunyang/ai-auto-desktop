@@ -13,8 +13,8 @@ const aad=process.env.AAD_TEST_CLI || resolve('target/debug/aad');
 // Use the installed browser family for operations that select its profiles.
 const exe=basename(process.env.AAD_TEST_CHROME||'').toLowerCase();
 const family=/msedge|microsoft-edge/.test(exe)?'edge':/brave/.test(exe)?'brave':'chrome';
-function command(args,executable=aad) {
-  const child=spawn(executable,args,{stdio:['ignore','pipe','pipe']});let stdout='',stderr='';
+function command(args,executable=aad,env={}) {
+  const child=spawn(executable,args,{stdio:['ignore','pipe','pipe'],env:{...process.env,...env}});let stdout='',stderr='';
   child.stdout.on('data',d=>stdout+=d);child.stderr.on('data',d=>stderr+=d);
   const done=new Promise((resolve,reject)=>{child.on('error',reject);child.on('exit',(code,signal)=>resolve({code,signal,stdout,stderr}));});
   return {child,done};
@@ -53,6 +53,37 @@ test('background browser_open refuses close_running before profile selection, ev
   assert.match(refused.hint,/close_running/);
 });
 
+test('background CLI refuses browser interruption before touching profiles', {timeout:15000},async t=>{
+  const root=await mkdtemp(join(tmpdir(),'aad-background-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const background={AAD_EXECUTION:'background'};
+  const missing=['--browser',family,'--existing-profile','Missing','--profile-source',join(root,'absent')];
+  const record=['browser','record','start',...missing,'--out',join(root,'recording')];
+  const watch=['watch','--seconds','1',...missing,'--kill-browser','--out',join(root,'watch')];
+  const download=['browser','download-export','--allow-input','--url','https://example.com','--spec',join(root,'missing.json')];
+  for(const args of [record,[...record,'--headless','--kill-browser'],watch,download]) {
+    const refused=await command(args,aad,background).done;
+    assert.equal(refused.code,1,refused.stderr);
+    const payload=JSON.parse(refused.stdout);
+    const error=payload.error??payload;
+    assert.equal(error.code,'CONTROL.BACKGROUND_UNAVAILABLE');
+    assert.equal(error.effect,'not_applied');
+    assert.equal(error.details.dispatched,false);
+    assert.ok(error.hint);
+  }
+  const helper=join(dirname(aad),process.platform==='win32'?'aad-browser.exe':'aad-browser');
+  const blocked=await command([...missing,'--kill-browser'],helper,background).done;
+  assert.equal(blocked.code,1);
+  assert.match(blocked.stderr,/CONTROL.BACKGROUND_UNAVAILABLE/);
+  const visible=await command(record,aad,{AAD_EXECUTION:'foreground'}).done;
+  const invisible=await command([...record,'--headless'],aad,background).done;
+  for(const r of [visible,invisible]) {
+    assert.equal(JSON.parse(r.stdout).error.code,'BROWSER.RECORDING_FAILED');
+    assert.match(r.stdout,/aad browser record profiles/);
+  }
+  assert.deepEqual(await readdir(root),[]);
+});
+
 test('browser_record_start preserves diagnostics when the configured CDP port goes away', {timeout:15000}, async t=>{
   const root=await mkdtemp(join(tmpdir(),'aad-attach-test-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -78,7 +109,7 @@ test('profile occupancy is opt-in, shared by siblings and leaves locks and endpo
   }
   const source=['--browser',family,'--profile-source',root];
   const cli=['browser','record','profiles',...source];
-  const plain=JSON.parse((await command(cli).done).stdout);
+  const plain=JSON.parse((await command(cli,aad,{AAD_EXECUTION:'background'}).done).stdout);
   assert.equal('occupancy' in plain,false);
   const result=await command([...cli,'--include-running']).done;
   assert.equal(result.code,0,result.stderr);
@@ -98,7 +129,7 @@ test('profile occupancy is opt-in, shared by siblings and leaves locks and endpo
   await writeFile(join(root,'.aad-recording.lock'),'');
   const names=await readdir(root);
   const helper=join(dirname(aad),process.platform==='win32'?'aad-browser.exe':'aad-browser');
-  const stale=await command(['--profiles',...source,'--include-running'],helper).done;
+  const stale=await command(['--profiles',...source,'--include-running'],helper,{AAD_EXECUTION:'background'}).done;
   assert.equal(stale.code,0,stale.stderr);
   const report=JSON.parse(stale.stdout);
   assert.equal(report.occupancy.status,'unknown');
@@ -300,7 +331,7 @@ test('occupied non-CDP profiles require opt-in termination and unrelated browser
     assert.equal(await other.cdp.eval('document.title'),'Unrelated browser');
   }
   try {
-    const seed=await command([...base,'--out',join(root,'seed'),'--profile-dir',profile]).done;
+    const seed=await command([...base,'--out',join(root,'seed'),'--profile-dir',profile],aad,{AAD_EXECUTION:'background'}).done;
     assert.equal(seed.code,0,seed.stderr+seed.stdout);
     await occupy();
     const selection=['--existing-profile','--profile-source',profile];
@@ -311,6 +342,12 @@ test('occupied non-CDP profiles require opt-in termination and unrelated browser
     assert.match(error.message,/occupied by browser PID/);
     assert.match(error.hint,/aad apps.*aad describe/);
     assert.match(error.hint,/unsaved/);
+    const background=await command([...base,'--out',join(root,'blocked'),'--profile-dir',profile],
+      aad,{AAD_EXECUTION:'background'}).done;
+    const quiet=JSON.parse(background.stdout).error;
+    assert.equal(quiet.code,'BROWSER.RECORDING_FAILED');
+    assert.match(quiet.hint,/aad apps.*aad describe/);
+    assert.doesNotMatch(quiet.hint,/--kill-browser/);
     await assertAlive();assert.equal(await exists(join(root,'blocked')),false);
     const helper=join(dirname(aad),process.platform==='win32'?'aad-browser.exe':'aad-browser');
     const helperRefused=await command(['--browser',family,'--existing-profile','--profile-source',profile,'--port','19333'],helper).done;
@@ -323,6 +360,15 @@ test('occupied non-CDP profiles require opt-in termination and unrelated browser
     assert.doesNotMatch(mcp.message,/--kill-browser/);
     assert.match(mcp.hint,/control_targets.*control_observe/);
     assert.match(mcp.hint,/headless/);
+    const spec=join(root,'export.json');
+    await writeFile(spec,'{}');
+    const download=await command(['browser','download-export','--allow-input','--url',other.url,
+      '--spec',spec,'--browser',family,'--browser-executable',process.env.AAD_TEST_CHROME,'--headless',
+      '--profile-dir',profile],aad,{AAD_EXECUTION:'background'}).done;
+    const conflict=JSON.parse(download.stdout);
+    assert.equal(conflict.code,'BROWSER.LAUNCH_FAILED');
+    assert.match(conflict.hint,/aad apps.*aad describe/);
+    assert.doesNotMatch(conflict.hint,/--kill-browser/);
     await assertAlive();
     const invalid=await command([...base,'--out',join(root,'invalid'),'--existing-profile','Missing','--profile-source',profile,'--kill-browser']).done;
     assert.notEqual(invalid.code,0);

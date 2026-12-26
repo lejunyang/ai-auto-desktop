@@ -629,6 +629,12 @@ fn native_driver() -> Result<aad_desktop::UiaDriver, aad_desktop::DriverError> {
 /// snapshot. Only the incremental ChangeSet is emitted. A low-frequency poll
 /// covers applications whose events do not arrive.
 fn run_watch(args: &WatchArgs) -> (Value, u8) {
+    if args.browser.is_some() {
+        if let Err(error) = execution::browser_launch(false, args.kill_browser,
+            "Omit --browser to observe desktop windows. Use --cdp-port only for a known CDP endpoint.") {
+            return (json!({"status":"error","error":error}), EXIT_FAILED);
+        }
+    }
     let driver = match native_driver() {
         Ok(driver) => driver,
         Err(error) => {

@@ -27,3 +27,15 @@ pub fn floor(option: Option<Execution>) -> Option<Execution> {
     }
     Execution::stricter(option, environment().unwrap_or(Some(Execution::Background)))
 }
+
+pub fn browser_launch(
+    headless: bool,
+    close_running: bool,
+    hint: &str,
+) -> Result<(), serde_json::Value> {
+    aad_control::background::browser_launch(floor(None), headless, close_running).map_err(|error| {
+        let mut payload = error.to_json();
+        payload["hint"] = hint.into();
+        payload
+    })
+}
