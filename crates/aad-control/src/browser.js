@@ -412,7 +412,9 @@
         }
         // Reference only the already observed, bounded value in this isolated
         // observation. Never add the previous draft to action arguments.
-        const initialValue=plainText(el) && !node.states.protected && !node.value_truncated ? node.value : null;
+        // :disabled includes the state inherited from a fieldset, unlike el.disabled.
+        const initialValue=plainText(el) && !node.states.protected && !node.value_truncated &&
+          !el.matches(':disabled') ? node.value : null;
         nodes.set(node_id,{el,fingerprint:fingerprint(el),pickerOpen,initialValue});
         if (landmark(el)) node.landmark=true;
         if (el.tagName==='A' && el.hasAttribute('download') && el.href) node.download_link=true;
@@ -507,7 +509,7 @@
         // check() has already revalidated identity and protection. Compare and
         // set synchronously, before either input or change can be dispatched.
         if(args.behind && plainText(el) &&
-            (typeof found.initialValue!=='string' || found.initialValue!==el.value))
+            (el.matches(':disabled') || typeof found.initialValue!=='string' || found.initialValue!==el.value))
           return {error:'CONTROL.FILL_CONFLICT'};
         if(el.isContentEditable) el.textContent=args.value;
         else {

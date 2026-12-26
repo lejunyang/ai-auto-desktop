@@ -22,7 +22,8 @@ fn background_fill_preserves_changed_or_incomplete_plain_text_without_firing_eve
         page_value(
             &fixture,
             r#"
-        document.body.innerHTML='<input aria-label="Draft"><textarea aria-label="Notes"></textarea><div role="textbox" aria-label="Rich" contenteditable="true">start</div>';
+        document.body.innerHTML='<fieldset><input aria-label="Draft"></fieldset><textarea aria-label="Notes"></textarea><div role="textbox" aria-label="Rich" contenteditable="true">start</div>';
+        window.group=document.querySelector('fieldset');
         window.draft=document.querySelector('input');
         window.notes=document.querySelector('textarea');
         window.rich=document.querySelector('[contenteditable]');
@@ -62,6 +63,8 @@ fn background_fill_preserves_changed_or_incomplete_plain_text_without_firing_eve
         serde_json::from_value(field["target"].clone()).unwrap()
     };
     for (name, before, edit) in [
+        ("Draft", "group.disabled=false", "group.disabled=true"),
+        ("Draft", "group.disabled=true", "group.disabled=false"),
         ("Draft", "draft.value='first'", "draft.value='later'"),
         ("Draft", "draft.value=''", "draft.value='replacement'"),
         ("Notes", "notes.value='one'", "notes.value=''"),
