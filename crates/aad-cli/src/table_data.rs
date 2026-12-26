@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 mod workbook;
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T, E = String> = std::result::Result<T, E>;
 type Record = BTreeMap<String, String>;
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_DIFFERENCES: usize = 100;
@@ -93,8 +93,8 @@ pub struct CollectArgs {
     compare_csv: Option<PathBuf>,
     #[arg(long, requires = "compare_csv", value_name = "COLUMN")]
     decimal: Vec<String>,
-    /// Collection deadline in milliseconds.
-    #[arg(long,default_value_t=30000,value_parser=clap::value_parser!(u64).range(1..=30000))]
+    /// Collection deadline in milliseconds (1..120000). Does not raise the page limit.
+    #[arg(long,default_value_t=aad_control::MAX_TIMEOUT_MS,value_parser=clap::value_parser!(u64).range(1..=aad_control::MAX_COLLECTION_TIMEOUT_MS))]
     timeout_ms: u64,
 }
 
@@ -405,7 +405,7 @@ pub(crate) fn compare_download(collection: &Path, csv: &Path, decimal: &[String]
     )
 }
 
-pub fn collect(args: &CollectArgs) -> Result<Value> {
+pub fn collect(args: &CollectArgs) -> Result<Value, Value> {
     use aad_control::{
         browser::{BrowserBackend, PROVIDER},
         table::Collection,
@@ -423,9 +423,9 @@ pub fn collect(args: &CollectArgs) -> Result<Value> {
         .transpose()?;
     if let Some(output) = &args.output {
         match output.symlink_metadata() {
-            Ok(_) => return Err(format!("output already exists: {}", output.display())),
+            Ok(_) => return Err(format!("output already exists: {}", output.display()).into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         }
     }
     let session = Session::new(
@@ -438,17 +438,15 @@ pub fn collect(args: &CollectArgs) -> Result<Value> {
     );
     let request = |operation| {
         let mut req = Request::new(Some(session.id().into()), operation);
-        req.timeout_ms = args.timeout_ms;
+        req.timeout_ms = args.timeout_ms.min(req.operation.max_timeout_ms());
         let result = session.execute(&req);
-        result
-            .data
-            .ok_or_else(|| result.error.unwrap_or_default().to_string())
+        result.data.ok_or_else(|| result.error.unwrap_or_default())
     };
     let listed = request(Operation::Targets {
         provider: Some(PROVIDER.into()),
     })?;
     if let Some(failure) = listed["unavailable"].get(PROVIDER) {
-        return Err(format!("Chromium discovery failed: {failure}"));
+        return Err(format!("Chromium discovery failed: {failure}").into());
     }
     let matches: Vec<_> = listed["resources"]
         .as_array()
@@ -463,10 +461,7 @@ pub fn collect(args: &CollectArgs) -> Result<Value> {
         })
         .collect();
     let [page] = matches.as_slice() else {
-        return Err(format!(
-            "expected one Chromium resource, found {}",
-            matches.len()
-        ));
+        return Err(format!("expected one Chromium resource, found {}", matches.len()).into());
     };
     let resource_id = page["resource_id"]
         .as_str()
@@ -538,13 +533,48 @@ pub fn csv(command: &CsvCommand) -> Result<Value> {
     }
 }
 
-pub fn outcome(result: Result<Value>) -> (Value, u8) {
+pub fn outcome(result: Result<Value, impl Into<Value>>) -> (Value, u8) {
     use crate::{failure, EXIT_FAILED, EXIT_OK};
     match result {
         Ok(value) if value["complete"] == false || value["matches"] == false => {
             (value, EXIT_FAILED)
         }
         Ok(value) => (value, EXIT_OK),
-        Err(message) => (failure("CLI.TABLE_ERROR", &message, None), EXIT_FAILED),
+        Err(error) => {
+            let mut error = error.into();
+            // Keep the original code and metadata under cause. Surface its
+            // details once, at the same path as control and MCP.
+            let details = error
+                .as_object_mut()
+                .and_then(|fields| fields.remove("details"));
+            let message = error
+                .as_str()
+                .or_else(|| error["message"].as_str())
+                .unwrap_or("table request failed");
+            let extra = error.is_object().then(|| {
+                json!({
+                    "cause":error, "effect":error["effect"], "details":details
+                })
+            });
+            (failure("CLI.TABLE_ERROR", message, extra), EXIT_FAILED)
+        }
     }
+}
+
+#[test]
+fn control_details_are_structured_and_only_emitted_once() {
+    let inner = aad_control::error("CONTROL.AMBIGUOUS", "two grids matched")
+        .with_detail(
+            "candidates",
+            json!([{"name":"Ledger A"},{"name":"Ledger B"}]),
+        )
+        .to_json();
+    let (report, code) = outcome(Err(inner));
+    assert_eq!(code, crate::EXIT_FAILED);
+    assert_eq!(report["error"]["cause"]["code"], "CONTROL.AMBIGUOUS");
+    assert_eq!(
+        report["error"]["details"]["candidates"][0]["name"],
+        "Ledger A"
+    );
+    assert_eq!(report.to_string().matches("Ledger A").count(), 1);
 }

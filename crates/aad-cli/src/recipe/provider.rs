@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 struct TableStep {
     collect_table: Collection,
+    timeout_ms: Option<u64>,
 }
 
 /// Lower the typed table action using its provider's validation and contract.
@@ -36,6 +37,10 @@ pub(super) fn collect_table(
     let step: TableStep = serde_json::from_value(raw).map_err(|err| err.to_string())?;
     step.collect_table.validate().map_err(|err| err.message)?;
     let mut args = json!(step.collect_table);
+    if let Some(ms) = step.timeout_ms {
+        aad_control::table::collection_timeout(Some(ms))?;
+        args["timeout_ms"] = json!(ms);
+    }
     if args.to_string().contains("${{") {
         return Err("collect_table requires static columns, bounds and locators".into());
     }

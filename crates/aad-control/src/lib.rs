@@ -27,7 +27,7 @@ use aad_core::AutomationError;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -44,6 +44,40 @@ pub fn is_ambiguous(code: &str) -> bool {
 
 pub fn error(code: &str, message: impl Into<String>) -> AutomationError {
     AutomationError::new(code, message).with_effect("not_applied")
+}
+
+impl Request {
+    /// Deduct time spent waiting for a serial MCP worker or a transport writer.
+    /// Call after validating the original bounds, before the request can run.
+    pub fn after_queue(&mut self, elapsed: Duration, cancelled: bool) -> Result<()> {
+        let timeout = Duration::from_millis(self.timeout_ms);
+        if !cancelled && elapsed < timeout {
+            self.timeout_ms -= elapsed.as_millis() as u64;
+            return Ok(());
+        }
+        Err(self.queue_failure(elapsed, cancelled))
+    }
+
+    fn queue_failure(&self, elapsed: Duration, cancelled: bool) -> AutomationError {
+        let failure = if cancelled {
+            error("CONTROL.CANCELLED", "cancelled before it started")
+        } else {
+            error(
+                "CONTROL.TIMEOUT",
+                "request deadline elapsed before dispatch",
+            )
+        };
+        match &self.operation {
+            Operation::CollectTable { spec, .. } => table::interrupted(
+                failure,
+                elapsed,
+                Duration::from_millis(self.timeout_ms),
+                spec,
+                None,
+            ),
+            _ => failure,
+        }
+    }
 }
 
 /// A truncated observation cannot authorize input or prove uniqueness. Name
@@ -452,8 +486,12 @@ pub struct Context {
     cancellation: aad_runtime::CancellationToken,
     // 0=pending, 1=may have committed, 2=cancelled before, 3=cancelled after.
     phase: AtomicU8,
+    // A traversal may enter the may-commit boundary on several actions.
+    // Distinguish a fresh attempt from a refusal after a previous action.
+    commits: AtomicUsize,
     browser_publication: AtomicU8,
     browser_cancelled: Arc<AtomicBool>,
+    started: Instant,
     deadline: Instant,
     mutating: bool,
     execution: Option<background::Execution>,
@@ -505,13 +543,16 @@ fn capture_cancellable<T: Send + 'static>(
 
 impl Context {
     pub fn new(timeout: Duration, mutating: bool) -> Self {
+        let started = Instant::now();
         Self {
             effect_gate: Mutex::new(()),
             cancellation: aad_runtime::CancellationToken::new(),
             browser_publication: AtomicU8::new(0),
             browser_cancelled: Arc::new(AtomicBool::new(false)),
             phase: AtomicU8::new(0),
-            deadline: Instant::now() + timeout,
+            commits: AtomicUsize::new(0),
+            started,
+            deadline: started + timeout,
             mutating,
             execution: None,
         }
@@ -577,7 +618,9 @@ impl Context {
         let _ = self
             .phase
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
-        self.remaining()
+        let remaining = self.remaining()?;
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        Ok(remaining)
     }
     pub fn remaining(&self) -> Result<Duration> {
         let browser_phase = self.browser_publication.load(Ordering::SeqCst);
@@ -611,6 +654,13 @@ impl Context {
         }
         Ok(self.deadline.saturating_duration_since(Instant::now()))
     }
+}
+
+/// State retained until any browser request gate has also finished.
+#[derive(Default)]
+struct DispatchState<'a> {
+    download_source: Option<&'a mut Option<browser::export::DownloadSource>>,
+    collection: Option<table::Progress>,
 }
 
 pub struct Session {
@@ -1290,16 +1340,9 @@ impl Session {
         cancellation: aad_runtime::CancellationToken,
         download_source: Option<&mut Option<browser::export::DownloadSource>>,
     ) -> Result<Value> {
-        if request.request_id.is_empty()
-            || request.request_id.len() > 128
-            || request.timeout_ms == 0
-            || request.timeout_ms > MAX_TIMEOUT_MS
-        {
-            return Err(error(
-                "CONTROL.INVALID_REQUEST",
-                "bounded request id and timeout_ms (1..30000) required",
-            ));
-        }
+        request
+            .validate_bounds()
+            .map_err(|message| error("CONTROL.INVALID_REQUEST", message))?;
         if !matches!(request.operation, Operation::Capabilities {})
             && request.session_id.as_deref() != Some(self.id())
         {
@@ -1368,20 +1411,43 @@ impl Session {
             .unwrap()
             .cancelled_requests
             .remove(&request.request_id);
-        let context = Arc::new(Context {
-            effect_gate: Mutex::new(()),
+        let mut context = Context {
             cancellation,
-            browser_publication: AtomicU8::new(0),
-            browser_cancelled: Arc::new(AtomicBool::new(false)),
             phase: AtomicU8::new(if cancelled { 2 } else { 0 }),
-            deadline: Instant::now() + Duration::from_millis(request.timeout_ms),
-            mutating: request.mutating(),
             execution,
-        });
+            ..Context::new(
+                Duration::from_millis(request.timeout_ms),
+                request.mutating(),
+            )
+        };
+        if matches!(request.operation, Operation::CollectTable { .. }) {
+            context.deadline = context.deadline.min(self.created + self.lifetime);
+        }
+        let context = Arc::new(context);
         active.insert(request.request_id.clone(), context.clone());
         drop(active);
-        let (mut result, tracked) = {
-            let _gate = self.gate.lock().unwrap();
+        let mut dispatch = DispatchState {
+            download_source,
+            collection: None,
+        };
+        let (mut result, tracked) = 'request: {
+            // A long traversal must not keep another request waiting beyond
+            // its own deadline. Never hold the gate while sleeping.
+            let _gate = loop {
+                match self.gate.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        break 'request (
+                            Err(error("CONTROL.SESSION_CLOSED", "session lock failed")),
+                            None,
+                        )
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => match context.remaining() {
+                        Ok(left) => std::thread::sleep(left.min(Duration::from_millis(10))),
+                        Err(error) => break 'request (Err(error), None),
+                    },
+                }
+            };
             let resource_id = match &request.operation {
                 Operation::Act { target, .. } => Some(&target.resource_id),
                 Operation::CollectTable { resource_id, .. } => Some(resource_id),
@@ -1402,11 +1468,16 @@ impl Session {
                 if self.closed.load(Ordering::SeqCst) {
                     return Err(error("CONTROL.SESSION_CLOSED", "session is closed"));
                 }
-                self.dispatch(&request.operation, &context, download_source)
+                self.dispatch(&request.operation, &context, &mut dispatch)
             });
             let tracked = track
                 .filter(|_| context.phase.load(Ordering::SeqCst) == 1)
                 .map(|(tracker, page)| {
+                    if result.is_ok() {
+                        if let Some(progress) = &mut dispatch.collection {
+                            progress.stage = "request_gate";
+                        }
+                    }
                     // Target.createTarget navigates the newly created page.
                     let tab = result.as_ref().ok().map(|r| &r["backend_result"]);
                     let page = tab
@@ -1458,6 +1529,19 @@ impl Session {
             }
         }
         self.active.lock().unwrap().remove(&request.request_id);
+        if let Operation::CollectTable { spec, .. } = &request.operation {
+            return result
+                .and_then(|done| context.remaining().map(|_| done))
+                .map_err(|failure| {
+                    table::interrupted(
+                        failure,
+                        context.started.elapsed(),
+                        context.deadline.duration_since(context.started),
+                        spec,
+                        dispatch.collection,
+                    )
+                });
+        }
         result
     }
 
@@ -1475,7 +1559,7 @@ impl Session {
         &self,
         operation: &Operation,
         context: &Context,
-        download_source: Option<&mut Option<browser::export::DownloadSource>>,
+        state: &mut DispatchState<'_>,
     ) -> Result<Value> {
         match operation {
             Operation::BrowserNetwork { resource_id, limit } =>
@@ -1641,7 +1725,7 @@ impl Session {
                 let observation = self.observation(observation_id)?;
                 self.find_in(observation_id, &observation, locator, *expect, context)
             }
-            Operation::CollectTable {resource_id, spec} => self.collect_table(resource_id, spec, context)
+            Operation::CollectTable {resource_id, spec} => self.collect_table(resource_id, spec, context, &mut state.collection)
                 .map_err(|failure| if matches!(context.phase.load(Ordering::SeqCst), 1 | 3) && failure.effect == "not_applied" { failure.with_effect("unknown") } else { failure }),
             Operation::ReadTable { target, columns, max_characters } => self.read_table(target, columns, *max_characters, context),
             Operation::ReadCanvasGrid { resource_id, spec } => self.read_canvas_grid(resource_id, spec, context),
@@ -1926,7 +2010,7 @@ impl Session {
                             action,
                             context,
                         ),
-                        None => match download_source {
+                        None => match state.download_source.as_deref_mut() {
                             Some(source) => self.browser.as_ref()
                                 .filter(|_| observation.provider == browser::PROVIDER)
                                 .ok_or_else(|| error("CONTROL.ACTION_UNSUPPORTED", "download export requires Chromium"))?

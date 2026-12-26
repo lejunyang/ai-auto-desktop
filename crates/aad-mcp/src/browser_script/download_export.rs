@@ -152,7 +152,7 @@ impl Page {
             .click_for_export(
                 target,
                 &spec.expected,
-                self.request_timeout_ms()?,
+                self.request_timeout_ms(aad_control::MAX_TIMEOUT_MS)?,
                 self.stop.clone(),
             )
             .map_err(|err| err.to_json())?;

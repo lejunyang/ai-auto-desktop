@@ -738,7 +738,7 @@ page/frame/loader/document、节点连接状态及语义指纹。导航、frame 
 | `unknown` | 输入可能已派发，但取消、超时、断连或验证失败导致最终结果未知 |
 
 读取成功的 commit_state 为 not_committed。输入提交前后有原子取消边界；底层 OS 调用不能强制撤销。
-截止时间覆盖排队及传输，单请求上限 30 秒。原生系统调用可能不可中断；此时客户端按时返回 unknown，
+截止时间覆盖排队及传输。单请求默认 10 秒，上限 30 秒，只有 [`collect_table`](table-collection.md) 可以显式申请最多 120 秒。原生系统调用可能不可中断；此时客户端按时返回 unknown，
 服务端仍持有输入租约直到调用结束，避免下一会话抢占。取消/关闭不等待普通请求的串行 gate。
 
 会话上限 1 小时、10,000 个已见请求 ID；耗尽后撤销会话。仅保留有界去重集合，不缓存可重发的动作结果。
@@ -746,7 +746,7 @@ page/frame/loader/document、节点连接状态及语义指纹。导航、frame 
 关闭、EOF、断连和到期撤销观察与输入权限。重新连接创建全新会话，必须重新发现和观察；
 **不会恢复输入、自动重放或自动重试 unknown 动作**。
 
-MCP（`aad mcp`）一次只处理一个调用：回复上一个请求之后才开始下一个。
+MCP（`aad mcp`）一次只处理一个普通调用，回复上一个请求之后才开始下一个。控制请求的 `timeout_ms` 包含在 MCP 和远端发送队列里的等待时间。排队超时的请求仍按顺序回复，返回 `CONTROL.TIMEOUT` 和 `not_applied`，不会再派发输入。
 只有 `notifications/cancelled` 和 `control_cancel` 会提前处理，作用于正在处理或还在排队的控制调用；
 `control_cancel` 的回复可能先于更早请求的回复，客户端按 JSON-RPC id 对应。
 

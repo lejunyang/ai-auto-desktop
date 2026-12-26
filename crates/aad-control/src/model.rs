@@ -9,6 +9,7 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "aad-control/1";
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_COLLECTION_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_NODES: usize = 2_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -733,6 +734,15 @@ fn default_timeout() -> u64 {
     10_000
 }
 
+impl Operation {
+    pub fn max_timeout_ms(&self) -> u64 {
+        match self {
+            Self::CollectTable { .. } => MAX_COLLECTION_TIMEOUT_MS,
+            _ => MAX_TIMEOUT_MS,
+        }
+    }
+}
+
 impl Request {
     pub fn new(session_id: Option<String>, operation: Operation) -> Self {
         Self {
@@ -751,6 +761,19 @@ impl Request {
                 | Operation::Launch { .. }
                 | Operation::GlobalKey { .. }
         )
+    }
+
+    pub fn validate_bounds(&self) -> Result<(), String> {
+        let limit = self.operation.max_timeout_ms();
+        if self.request_id.is_empty()
+            || self.request_id.len() > 128
+            || !(1..=limit).contains(&self.timeout_ms)
+        {
+            return Err(format!(
+                "bounded request id and timeout_ms (1..{limit}) required"
+            ));
+        }
+        Ok(())
     }
 }
 

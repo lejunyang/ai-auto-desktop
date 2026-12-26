@@ -99,6 +99,14 @@ fn table_steps_use_the_validated_mutating_provider_contract() {
     assert_eq!(step["effect"]["class"], "non_idempotent");
     assert_eq!(step["with"]["app"]["provider"], "browser.cdp");
     assert_eq!(step["with"]["traversal"]["next"], json!({"name":"Next"}));
+    assert!(step["with"].get("timeout_ms").is_none());
+    source["phases"][0]["steps"][0]["timeout_ms"] = json!(120_001);
+    assert!(expand(source.clone()).unwrap_err().contains("timeout_ms"));
+    source["phases"][0]["steps"][0]["timeout_ms"] = json!(45_000);
+    assert_eq!(
+        expand(source.clone()).unwrap()["steps"][0]["with"]["timeout_ms"],
+        45_000
+    );
     assert_eq!(
         doc["steps"][1]["assign"]["vars.v1"],
         "${{ steps.r1_orders.output.complete }}"

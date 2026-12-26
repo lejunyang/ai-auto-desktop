@@ -112,34 +112,47 @@ fn invalid(message: impl Into<String>) -> AutomationError {
     error("STEP.INVALID", message)
 }
 
-fn invalid_table_collection(args: Value, cause: serde_json::Error) -> AutomationError {
-    let message = cause.to_string();
-    let failure = invalid(format!("invalid table collection: {message}"));
-    let Value::Object(mut spec) = args else {
-        return failure;
+/// Parse the outer arguments separately so Serde retains the collection
+/// field path. Its error text can contain resolved, sensitive input values.
+fn table_arguments(args: Value) -> Result<(App, Box<crate::table::Collection>, Duration)> {
+    let Value::Object(mut fields) = args else {
+        return Err(invalid("table collection requires an argument object"));
     };
-    if !spec
+    let bad_field = |key: &str| {
+        invalid(format!("invalid table collection: check {key}"))
+            .with_detail("input_argument", json!(key))
+    };
+    let app = fields
         .remove("app")
-        .is_some_and(|app| App::deserialize(app).is_ok())
-    {
-        return failure;
-    }
-    // Flattening hides the field path from Serde. Read it from the collection
-    // alone and use it only if it identifies the original failure.
-    let Err(tracked) =
-        serde_path_to_error::deserialize::<_, crate::table::Collection>(Value::Object(spec))
-    else {
-        return failure;
-    };
-    let mut path = tracked.path().iter();
-    match (path.next(), path.next()) {
-        (Some(serde_path_to_error::Segment::Map { key }), None)
-            if tracked.inner().to_string() == message =>
+        .and_then(|value| App::deserialize(value).ok())
+        .ok_or_else(|| bad_field("app"))?;
+    let budget = fields
+        .remove("timeout_ms")
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| "table timeout_ms must be an integer".to_string())
+        })
+        .transpose()
+        .and_then(crate::table::collection_timeout)
+        .map_err(|message| invalid(message).with_detail("input_argument", json!("timeout_ms")))?;
+    let spec =
+        serde_path_to_error::deserialize(Value::Object(fields)).map_err(|failure| match failure
+            .path()
+            .iter()
+            .next()
         {
-            failure.with_detail("input_argument", json!(key))
-        }
-        _ => failure,
-    }
+            Some(serde_path_to_error::Segment::Map { key }) => match key.as_str() {
+                "table" | "columns" | "row_key" | "traversal" | "expected_rows" | "max_rows"
+                | "max_pages" => bad_field(key),
+                _ if valid_id(key) => {
+                    invalid(format!("invalid table collection: unknown field `{key}`"))
+                }
+                _ => invalid("invalid table collection: unknown field"),
+            },
+            _ => invalid("invalid table collection: provide table, columns, row_key and traversal"),
+        })?;
+    Ok((app, spec, budget))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -424,7 +437,8 @@ fn request(run: &StepSession<'_>, operation: Operation, deadline: Instant) -> Re
         return Err(error("STEP.TIMEOUT", "the step ran out of time"));
     }
     let mut request = Request::new(Some(run.session.id().to_string()), operation);
-    request.timeout_ms = (remaining.as_millis() as u64).clamp(1, crate::MAX_TIMEOUT_MS);
+    request.timeout_ms =
+        (remaining.as_millis() as u64).clamp(1, request.operation.max_timeout_ms());
     let timed = run.timings.map(|timings| (timings, Instant::now()));
     let response = run.session.execute_cancellable(&request, run.token.clone());
     if let Some((timings, start)) = timed {
@@ -1139,27 +1153,17 @@ impl Provider for StepProvider {
             .and_then(|rest| rest.split('@').next())
             .unwrap_or(action);
         if name == "collect_table" {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Args {
-                app: App,
-                #[serde(flatten)]
-                spec: Box<crate::table::Collection>,
-            }
-            let args = Args::deserialize(&args).map_err(|e| invalid_table_collection(args, e))?;
-            if args.app == App::default() {
+            let (app, spec, budget) = table_arguments(args)?;
+            if app == App::default() {
                 return Err(invalid("table collection requires an application selector"));
             }
-            let deadline = Instant::now() + timeout.unwrap_or(Duration::from_secs(30));
-            let resource_id = resource(&run, &args.app, deadline)?.ok_or_else(|| {
+            let deadline = Instant::now() + timeout.map_or(budget, |outer| outer.min(budget));
+            let resource_id = resource(&run, &app, deadline)?.ok_or_else(|| {
                 error("STEP.APP_NOT_FOUND", "no open page matches the application")
             })?;
             return request(
                 &run,
-                Operation::CollectTable {
-                    resource_id,
-                    spec: args.spec,
-                },
+                Operation::CollectTable { resource_id, spec },
                 deadline,
             );
         }

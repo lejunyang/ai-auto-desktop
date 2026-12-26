@@ -21,6 +21,7 @@ use aad_control::transport::Endpoint;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const SERVER_NAME: &str = "ai-auto-desktop";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -193,7 +194,9 @@ impl Server {
     /// that arrives while it waits is not lost.
     fn queue(&self, id: &Value) {
         let mut calls = self.calls.lock().unwrap();
-        calls.waiting.insert(id.to_string(), false);
+        calls
+            .waiting
+            .insert(id.to_string(), (Instant::now(), false));
     }
 
     /// Start answering a call, unless it was cancelled while it waited. A
@@ -202,31 +205,36 @@ impl Server {
     fn start(
         &self,
         rpc_id: Option<&Value>,
-        control_request: Option<&str>,
+        control_request: Option<&mut aad_control::Request>,
         batch: Option<&aad_runtime::CancellationToken>,
-    ) -> bool {
+    ) -> Result<(), Value> {
         let Some(id) = rpc_id else {
-            return true;
+            return Ok(());
         };
         let key = id.to_string();
         let mut calls = self.calls.lock().unwrap();
-        if calls.waiting.remove(&key) == Some(true) {
-            return false;
-        }
-        if let Some(request_id) = control_request {
-            calls.current = Some((key.clone(), request_id.to_string()));
+        let waiting = calls.waiting.remove(&key);
+        if let Some(request) = control_request {
+            if let Some((queued, cancelled)) = waiting {
+                request
+                    .after_queue(queued.elapsed(), cancelled)
+                    .map_err(|e| e.to_json())?;
+            }
+            calls.current = Some((key.clone(), request.request_id.clone()));
+        } else if matches!(waiting, Some((_, true))) {
+            return Err(cancelled_before_start());
         }
         if let Some(token) = batch {
             calls.batch = Some((key, token.clone()));
         }
-        true
+        Ok(())
     }
 
     fn cancel_rpc(&self, id: &Value) {
         let key = id.to_string();
         let request_id = {
             let mut calls = self.calls.lock().unwrap();
-            if let Some(cancelled) = calls.waiting.get_mut(&key) {
+            if let Some((_, cancelled)) = calls.waiting.get_mut(&key) {
                 *cancelled = true;
                 return;
             }
@@ -248,8 +256,8 @@ impl Server {
         self.control.request(&request);
     }
 
-    /// The session's own answer to a control call cancelled before admission.
-    fn not_started(&self, request: &aad_control::Request) -> aad_control::Response {
+    /// A control call cancelled or timed out before admission.
+    fn not_started(&self, request: &aad_control::Request, error: Value) -> aad_control::Response {
         aad_control::Response {
             protocol_version: aad_control::PROTOCOL_VERSION.into(),
             request_id: request.request_id.clone(),
@@ -257,7 +265,7 @@ impl Server {
             effect: "not_applied".into(),
             commit_state: aad_control::CommitState::NotCommitted,
             data: None,
-            error: Some(cancelled_before_start()),
+            error: Some(error),
         }
     }
 
@@ -396,16 +404,18 @@ notifications/cancelled to request cancellation of an in-flight JSON-RPC request
 
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
         if control_tools::method(name).is_some() {
-            let request = control_tools::prepare(name, &arguments, self.control.as_ref())
+            let mut request = control_tools::prepare(name, &arguments, self.control.as_ref())
                 .map_err(|e| (protocol::INVALID_PARAMS, e))?;
             // A cancel runs beside the call it stops, so it never becomes the
             // current one: that would lose the call a notification may still name.
             let beside = name == control_tools::CANCEL;
-            if !beside && !self.start(rpc_id, Some(&request.request_id), None) {
-                return Ok(content(
-                    &control_tools::payload(self.not_started(&request)),
-                    true,
-                ));
+            if !beside {
+                if let Err(error) = self.start(rpc_id, Some(&mut request), None) {
+                    return Ok(content(
+                        &control_tools::payload(self.not_started(&request, error)),
+                        true,
+                    ));
+                }
             }
             let response = self.control.request(&request);
             if !beside {
@@ -430,8 +440,8 @@ notifications/cancelled to request cancellation of an in-flight JSON-RPC request
         let batch = (name == browser_script::NAME
             || matches!(name, "run_steps" | "run_workflow") && self.allows_input())
         .then(aad_runtime::CancellationToken::new);
-        if !self.start(rpc_id, None, batch.as_ref()) {
-            return Ok(content(&cancelled_before_start(), true));
+        if let Err(error) = self.start(rpc_id, None, batch.as_ref()) {
+            return Ok(content(&error, true));
         }
         let writes = matches!(name, "save_workflow" | "run_workflow" | "run_steps")
             || durable_tools::MUTATING.contains(&name)
@@ -537,9 +547,8 @@ notifications/cancelled to request cancellation of an in-flight JSON-RPC request
 #[derive(Default)]
 struct Calls {
     batch: Option<(String, aad_runtime::CancellationToken)>,
-    /// JSON-RPC ids read ahead and not started yet, with whether a
-    /// cancellation arrived while they waited.
-    waiting: std::collections::HashMap<String, bool>,
+    /// Waiting JSON-RPC ids, their arrival times and cancellation flags.
+    waiting: std::collections::HashMap<String, (Instant, bool)>,
     /// The control call being answered, as (JSON-RPC id, control request id).
     current: Option<(String, String)>,
 }
@@ -793,6 +802,30 @@ mod tests {
 
     fn server() -> Server {
         Server::new()
+    }
+
+    #[test]
+    fn queued_control_requests_use_the_remaining_default_budget() {
+        use std::time::Duration;
+        let server = Server::local(aad_control::Session::new(Vec::new(), Default::default()));
+        let id = json!(1);
+        let mut request =
+            aad_control::Request::new(None, aad_control::Operation::Targets { provider: None });
+        let wait = |seconds| {
+            server.calls.lock().unwrap().waiting.insert(
+                id.to_string(),
+                (Instant::now() - Duration::from_secs(seconds), false),
+            );
+        };
+        wait(11);
+        let failure = server
+            .start(Some(&id), Some(&mut request), None)
+            .unwrap_err();
+        assert_eq!(failure["code"], "CONTROL.TIMEOUT");
+        assert!(server.calls.lock().unwrap().current.is_none());
+        wait(2);
+        server.start(Some(&id), Some(&mut request), None).unwrap();
+        assert!((7_000..=8_000).contains(&request.timeout_ms));
     }
 
     #[test]
