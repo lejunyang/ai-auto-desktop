@@ -75,9 +75,10 @@ pub fn select_profile(root: &Path, requested: Option<&str>) -> Result<String, St
 pub fn selected_profile(root: &Path, id: &str) -> Result<PathBuf, String> {
     validate_profile_id(id)?;
     let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let selected = root.join(id).canonicalize().map_err(|_| {
-        format!("profile '{id}' not found; run browser-record profiles to list directory IDs")
-    })?;
+    let selected = root
+        .join(id)
+        .canonicalize()
+        .map_err(|_| format!("profile '{id}' not found"))?;
     if selected.parent() != Some(root.as_path()) || !selected.join("Preferences").is_file() {
         return Err(format!(
             "'{id}' is not a browser profile inside {}",

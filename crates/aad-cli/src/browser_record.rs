@@ -31,6 +31,9 @@ pub enum Command {
         /// Custom source user-data directory; default is this browser's daily data.
         #[arg(long)]
         profile_source: Option<PathBuf>,
+        /// Include a read-only sample of browser occupancy for the whole user-data directory.
+        #[arg(long)]
+        include_running: bool,
     },
     /// List pages for explicit selection (does not start or restart a browser).
     Targets {
@@ -159,11 +162,14 @@ pub fn run(command: &Command) -> recording::Result<Value> {
         Command::Profiles {
             browser,
             profile_source,
+            include_running,
         } => {
             let root = source_root(browser, profile_source)?;
-            Ok(
-                json!({"browser":browser,"profile_source":root,"profiles":aad_browser::launch::list_profiles(&root)?}),
-            )
+            Ok(aad_browser::launch::profile_listing(
+                browser,
+                &root,
+                *include_running,
+            )?)
         }
         Command::Targets { cdp_port } => {
             let targets = aad_browser::cdp::Client::list_targets(*cdp_port)
@@ -190,7 +196,8 @@ pub fn run(command: &Command) -> recording::Result<Value> {
                 };
                 let profile_id = match (&source, &args.existing_profile) {
                     (Some(root), Some(id)) => {
-                        aad_browser::launch::select_profile(root, id.as_deref())?
+                        aad_browser::launch::select_profile(root, id.as_deref())
+                            .map_err(|e| format!("{e}. List IDs with `aad browser record profiles --browser {name}` using the same profile source."))?
                     }
                     _ => "Default".into(),
                 };

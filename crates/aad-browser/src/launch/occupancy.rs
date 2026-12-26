@@ -129,6 +129,48 @@ enum Scan {
     Unverified(Pid),
 }
 
+/// One read-only sample per user-data root. Never call ensure_available here:
+/// it can reclaim leases, remove stale locks and connect to an endpoint.
+pub(super) fn sample(root: &Path) -> serde_json::Value {
+    let mut owner_pids = Vec::new();
+    let status = match root
+        .canonicalize()
+        .ok()
+        .and_then(|root| scan(&mut System::new(), &root).ok())
+    {
+        Some(Scan::Owners(owners)) if !owners.is_empty() => {
+            owner_pids.extend(owners.into_iter().map(Pid::as_u32));
+            owner_pids.sort_unstable();
+            "occupied"
+        }
+        Some(Scan::Owners(_)) => {
+            // Leftovers and live locks look alike without active checks.
+            let no_markers = [
+                "SingletonLock",
+                "lockfile",
+                "DevToolsActivePort",
+                ".aad-recording.lock",
+            ]
+            .iter()
+            .all(|name| {
+                std::fs::symlink_metadata(root.join(name))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            });
+            if no_markers {
+                "not_detected"
+            } else {
+                "unknown"
+            }
+        }
+        Some(Scan::Unverified(_)) | None => "unknown",
+    };
+    let sampled_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    serde_json::json!({"status":status,"owner_pids":owner_pids,"sampled_at_ms":sampled_at_ms})
+}
+
 /// Browser processes that own `path`. A process caught while starting or
 /// exiting briefly exposes no command line, executable or owner (on Windows
 /// the system Edge and WebView2 hosts spawn and reap children constantly), so

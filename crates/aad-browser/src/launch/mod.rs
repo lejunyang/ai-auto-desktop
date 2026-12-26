@@ -19,6 +19,20 @@ use std::time::{Duration, Instant};
 
 type Result<T> = crate::recording::Result<T>;
 
+/// All profiles in the same user-data directory share one browser lock.
+pub fn profile_listing(
+    browser: &str,
+    root: &Path,
+    include_running: bool,
+) -> std::result::Result<serde_json::Value, String> {
+    let mut listing =
+        json!({"browser":browser, "profile_source":root, "profiles":list_profiles(root)?});
+    if include_running {
+        listing["occupancy"] = occupancy::sample(root);
+    }
+    Ok(listing)
+}
+
 pub trait Authority {
     fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None

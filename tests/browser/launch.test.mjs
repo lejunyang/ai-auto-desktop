@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {mkdtemp,readFile,rm,stat,lstat,writeFile,mkdir} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm,stat,lstat,writeFile,mkdir,symlink,readlink} from 'node:fs/promises';
 import {join,resolve,dirname,basename} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -67,6 +67,49 @@ test('browser_record_start preserves diagnostics when the configured CDP port go
   assert.deepEqual(error.details,{failed_stage:'cdp_attach',reason:'endpoint_unreachable',browser_port:port});
   assert.equal(error.cause.message,error.message);
   assert.match(error.hint,/--browser-port.*control_targets.*control_observe/);
+});
+
+test('profile occupancy is opt-in, shared by siblings and leaves locks and endpoints alone', {timeout:20000},async t=>{
+  const root=await mkdtemp(join(tmpdir(),'aad-occupancy-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  for(const id of ['Default','Profile 1']) {
+    await mkdir(join(root,id));
+    await writeFile(join(root,id,'Preferences'),'{}');
+  }
+  const source=['--browser',family,'--profile-source',root];
+  const cli=['browser','record','profiles',...source];
+  const plain=JSON.parse((await command(cli).done).stdout);
+  assert.equal('occupancy' in plain,false);
+  const result=await command([...cli,'--include-running']).done;
+  assert.equal(result.code,0,result.stderr);
+  const {occupancy,...rest}=JSON.parse(result.stdout);
+  assert.deepEqual(rest,plain);
+  assert.equal(occupancy.status,'not_detected');
+  assert.deepEqual(occupancy.owner_pids,[]);
+  assert.ok(occupancy.sampled_at_ms>0);
+  assert.deepEqual((await readdir(root)).sort(),['Default','Profile 1']);
+
+  let contacts=0;
+  const server=createServer((_req,res)=>{contacts++;res.end('{}');});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  await writeFile(join(root,'DevToolsActivePort'),String(server.address().port));
+  if(process.platform!=='win32') await symlink('old-host-123',join(root,'SingletonLock'));
+  await writeFile(join(root,'.aad-recording.lock'),'');
+  const names=await readdir(root);
+  const helper=join(dirname(aad),process.platform==='win32'?'aad-browser.exe':'aad-browser');
+  const stale=await command(['--profiles',...source,'--include-running'],helper).done;
+  assert.equal(stale.code,0,stale.stderr);
+  const report=JSON.parse(stale.stdout);
+  assert.equal(report.occupancy.status,'unknown');
+  assert.deepEqual(report.occupancy.owner_pids,[]);
+  assert.deepEqual(report.profiles,plain.profiles);
+  assert.deepEqual(await readdir(root),names);
+  if(process.platform!=='win32') assert.equal(await readlink(join(root,'SingletonLock')),'old-host-123');
+  assert.equal(contacts,0);
+  const invalid=await browserTool('browser_profiles',{browser:family,include_running:'true'},[],
+    {HOME:root,LOCALAPPDATA:root,CHROME_CONFIG_HOME:root});
+  assert.equal(invalid.code,'MCP.INVALID_ARGUMENT');
 });
 
 test('launch records initial traffic, reuses profiles and cleans only owned browser state', {skip:!process.env.AAD_TEST_CHROME,timeout:90000},async()=>{
@@ -228,7 +271,8 @@ test('an unconfirmed or failed startup navigation finalizes an incomplete record
 
 test('occupied non-CDP profiles require opt-in termination and unrelated browsers survive', {skip:!process.env.AAD_TEST_CHROME,timeout:90000},async()=>{
   const root=await mkdtemp(join(tmpdir(),'aad-busy-profile-test-'));
-  const profile=join(root,'source with spaces');
+  const config=join(root,'source with spaces');
+  const profile=join(config,{chrome:'chromium',edge:'microsoft-edge',brave:'BraveSoftware/Brave-Browser'}[family]);
   const other=await fixture((req,res)=>res.end('<title>Unrelated browser</title>'));
   const base=['browser-record','start','--browser',family,'--browser-executable',process.env.AAD_TEST_CHROME,'--headless','--seconds','1','--no-screenshots'];
   let owner;
@@ -237,6 +281,18 @@ test('occupied non-CDP profiles require opt-in termination and unrelated browser
     await until(async()=>await lstat(join(profile,'SingletonLock')).then(()=>true,()=>false) || process.platform==='win32'&&await exists(join(profile,'lockfile')));
     await delay(500);
     assert.equal(owner.exitCode,null);
+    if(process.platform==='linux') {
+      const env={CHROME_CONFIG_HOME:config};
+      const plain=await browserTool('browser_profiles',{browser:family},[],env);
+      assert.equal('occupancy' in plain,false);
+      const listed=await browserTool('browser_profiles',{browser:family,include_running:true},[],env);
+      assert.deepEqual(listed.profiles,plain.profiles);
+      assert.equal(listed.occupancy.status,'occupied');
+      const pid=Number((await readlink(join(profile,'SingletonLock'))).split('-').at(-1));
+      assert.deepEqual(listed.occupancy.owner_pids,[pid]);
+      const cli=await command(['browser-record','profiles','--browser',family,'--profile-source',profile,'--include-running']).done;
+      assert.deepEqual(JSON.parse(cli.stdout).occupancy.owner_pids,[pid]);
+    }
   }
   async function assertAlive() {
     assert.equal(owner.exitCode,null,'source browser must remain running');
@@ -269,7 +325,15 @@ test('occupied non-CDP profiles require opt-in termination and unrelated browser
     assert.match(mcp.hint,/headless/);
     await assertAlive();
     const invalid=await command([...base,'--out',join(root,'invalid'),'--existing-profile','Missing','--profile-source',profile,'--kill-browser']).done;
-    assert.notEqual(invalid.code,0);await assertAlive();
+    assert.notEqual(invalid.code,0);
+    assert.match(invalid.stdout,/aad browser record profiles --browser/);
+    if(process.platform==='linux') {
+      const missing=await browserTool('browser_open',{browser:family,copy_profile:'Missing',headless:true},
+        ['--allow-input','--allow-profile-copy'],{CHROME_CONFIG_HOME:config});
+      assert.equal(missing.code,'BROWSER.FAILED');
+      assert.match(missing.hint,/browser_profiles/);
+    }
+    await assertAlive();
     const invalidCopy=await command([...base,'--out',join(root,'bad-copy'),...selection,'--profile-dir',profile,'--kill-browser']).done;
     assert.notEqual(invalidCopy.code,0);await assertAlive();
     const restart=await command([...base,'--out',join(root,'restarted'),...selection,'--kill-browser']).done;

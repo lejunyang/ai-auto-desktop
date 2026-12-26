@@ -73,7 +73,13 @@ pub fn catalogue() -> Vec<Tool> {
 by id and display name, for browser_open's copy_profile. Read-only.",
             schema: json!({
                 "type": "object",
-                "properties": {"browser": {"enum": BROWSERS}},
+                "properties": {
+                    "browser": {"enum": BROWSERS},
+                    "include_running": {
+                        "type": "boolean",
+                        "description": "Sample occupancy for the shared user-data directory without connecting to a browser. Returns occupied (verified PIDs), not_detected or unknown. Never guarantees availability."
+                    }
+                },
                 "required": ["browser"],
                 "additionalProperties": false
             }),
@@ -81,7 +87,7 @@ by id and display name, for browser_open's copy_profile. Read-only.",
         },
         Tool {
             name: "browser_status",
-            description: "Read configured browser ownership, process and profile mode. Does not probe endpoint liveness or read credentials.",
+            description: "Read configured session ownership, process and profile mode. For directory occupancy use browser_profiles with include_running. Does not probe endpoint liveness or read credentials.",
             schema: json!({"type":"object", "properties":{}, "additionalProperties":false}),
             mutating: false,
         },
@@ -506,6 +512,16 @@ impl Browsers {
             }
             "browser_profiles" => {
                 let browser = browser_of(arguments)?;
+                if arguments
+                    .get("include_running")
+                    .is_some_and(|value| !value.is_boolean())
+                {
+                    return Err(refused(
+                        "MCP.INVALID_ARGUMENT",
+                        "include_running must be a boolean",
+                        None,
+                    ));
+                }
                 let root = launch::real_user_data(&browser).ok_or_else(|| {
                     refused(
                         "BROWSER.NOT_FOUND",
@@ -513,8 +529,8 @@ impl Browsers {
                         None,
                     )
                 })?;
-                let profiles = launch::list_profiles(&root).map_err(failed)?;
-                Ok(json!({"browser": browser, "profile_source": root, "profiles": profiles}))
+                launch::profile_listing(&browser, &root, arguments["include_running"] == true)
+                    .map_err(failed)
             }
             "browser_open" => self.open(session, context, arguments),
             "browser_close" => {
@@ -658,7 +674,12 @@ impl Browsers {
                         None,
                     )
                 })?;
-                launch::select_profile(&root, Some(id)).map_err(failed)?;
+                launch::select_profile(&root, Some(id)).map_err(|error| {
+                    let mut payload = failed(error);
+                    payload["hint"] =
+                        json!("Use browser_profiles with the same browser to list profile IDs.");
+                    payload
+                })?;
                 Some(root)
             }
             None => None,

@@ -21,6 +21,8 @@ aad browser record start --browser edge --existing-profile --url 'https://exampl
 
 # 查看多个已有 profile 的目录 ID 和显示名称，再明确选择。
 aad browser record profiles --browser edge
+# 需要知道整个资料目录有没有被浏览器占用时再查。
+aad browser record profiles --browser edge --include-running
 aad browser record start --browser edge --existing-profile 'Profile 1' `
   --url 'https://example.com' --out ./work-recording
 
@@ -30,6 +32,16 @@ aad browser record start --browser edge --existing-profile 'Profile 1' --kill-br
 ```
 
 `--browser` 只选择 Edge、Chrome、Brave，不再接受 `*-login` 后缀。`--existing-profile [ID]` 独立选择日常已有 profile：不填 ID 且只有一个时自动选择；有多个时列出候选并报错；没有时也报错，不会退回新 profile 或猜测 `Default`。ID 是 `Default`、`Profile 1` 等目录名，不是可能重复的显示名称。`--profile-source <user-data-dir>` 可以覆盖日常资料来源，`profiles` 和 `start` 使用相同参数。
+
+`--include-running` 在列表顶层增加 `occupancy`，同一资料根下的所有 profile 共用这个结果。`aad-browser --profiles` 也支持该选项，MCP 用 `browser_profiles({"browser":"chrome","include_running":true})` 查询浏览器的日常资料根。默认只列资料，不查询进程。`browser_status` 仍只报告当前会话的配置和归属。
+
+| `occupancy.status` | 含义 |
+| --- | --- |
+| `occupied` | 确认有浏览器使用该资料根，`owner_pids` 列出核实过的进程号。 |
+| `not_detected` | 未检出占用。它不能保证这时可以启动或复制。 |
+| `unknown` | 进程信息无法核实，或存在可能残留的锁、端口文件。 |
+
+`sampled_at_ms` 是采样时的 Unix 毫秒时间。查询不会连接端口、清理锁、启动或关闭浏览器，也不会把外部进程接入会话。实际启动或复制前仍会重新检查。
 
 自动选择空闲 CDP 端口，创建明确的新标签，安装监听后才打开 `--url`，因此能记录目标页面首次加载时的请求。省略 URL 时打开空白页，随后自行访问网站。只需构建 `aad-cli`，不依赖旁边另装 `aad-browser`；浏览器发现与登录资料复制复用已有启动器的共享实现。
 

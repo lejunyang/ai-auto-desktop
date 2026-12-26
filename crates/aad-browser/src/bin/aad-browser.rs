@@ -1,6 +1,6 @@
 //! Standalone startup for legacy watch users, with explicit profile selection.
 use aad_browser::launch::{
-    browser_exe_for, copy_selected_profile, ensure_available, list_profiles, real_user_data,
+    browser_exe_for, copy_selected_profile, ensure_available, profile_listing, real_user_data,
     select_profile,
 };
 use clap::Parser;
@@ -27,6 +27,9 @@ struct Args {
     /// List available profile IDs and names without starting a browser.
     #[arg(long)]
     profiles: bool,
+    /// Include a read-only sample of browser occupancy for the whole user-data directory.
+    #[arg(long, requires = "profiles")]
+    include_running: bool,
     /// Close all browser windows sharing the directory. Unsaved work may be lost.
     #[arg(long)]
     kill_browser: bool,
@@ -55,7 +58,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let source = source.unwrap();
         println!(
             "{}",
-            json!({"browser":args.browser,"profile_source":source,"profiles":list_profiles(&source)?})
+            profile_listing(&args.browser, &source, args.include_running)?
         );
         return Ok(());
     }
@@ -79,7 +82,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let id = select_profile(
             source,
             args.existing_profile.as_ref().and_then(|id| id.as_deref()),
-        )?;
+        ).map_err(|e| format!("{e}. List IDs with `aad-browser --profiles --browser {}` using the same profile source.", args.browser))?;
         aad_browser::launch::validate_copy_destination(source, &work)?;
         ensure_available(source, &args.browser, args.kill_browser)?;
         copy_selected_profile(source, &work, &id)?;
