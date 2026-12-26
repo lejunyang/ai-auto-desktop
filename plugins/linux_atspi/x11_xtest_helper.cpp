@@ -441,6 +441,7 @@ struct InputProgress {
     Window proven_window = None;
     std::bitset<256> attempted_keys;
     unsigned attempted_buttons = 0;
+    std::string_view keyboard_mapping;
 
     InputProgress(std::string_view unit, std::size_t total) : unit(unit), total(total) {}
 
@@ -474,6 +475,9 @@ struct InputProgress {
                   << "\",\"delivered\":" << delivered << ",\"total\":" << total
                   << ",\"proven_window\":" << proven_window << ",\"released\":"
                   << (released ? "true" : "false");
+        if (!keyboard_mapping.empty()) {
+            std::cout << ",\"keyboard_mapping\":\"" << keyboard_mapping << '"';
+        }
         if (timed_click) {
             std::cout << ",\"moves\":" << timed_click->moves
                       << ",\"press_check_ms\":" << timed_click->press_check_ms
@@ -837,21 +841,37 @@ class LentKeys {
         }).empty();
     }
 
-    bool Return(Display *display) const {
-        return AtomicBurst(display, []() -> std::string_view { return {}; }, [&] {
+    char Return(Display *display) const {
+        bool conflict = false;
+        const auto problem = AtomicBurst(display, []() -> std::string_view { return {}; }, [&] {
             PhysicalMap current(display, XkbAllMapComponentsMask);
             if (!current.value || XkbGetControls(display, XkbPerKeyRepeatMask, current.value) != Success ||
                 g_x_error) return false;
+            std::bitset<256> cleared;
             for (std::size_t i = 0; i < lent_.size(); ++i) {
                 const auto row = Read(current.value, lent_[i]);
                 const auto &was = installed_[i];
                 if (row && row->device == was.device && row->width == was.width &&
                     row->type == was.type && row->shifted == was.shifted && row->repeats == was.repeats) {
                     Clear(display, lent_[i].keycode);
+                    cleared.set(lent_[i].keycode);
+                } else {
+                    conflict = true;
                 }
             }
+            // A successful change request alone does not prove the original
+            // spare is back. Check only our rows, still under the same grab.
+            if (cleared.none()) return true;
+            PhysicalMap after(display, XkbAllMapComponentsMask);
+            if (!after.value || XkbGetControls(display, XkbPerKeyRepeatMask, after.value) != Success ||
+                after.value->device_spec != current.value->device_spec) return false;
+            for (const auto &entry : lent_) {
+                if (cleared.test(entry.keycode) && !Spare(after.value, entry.keycode)) return false;
+            }
             return true;
-        }, [] {}).empty();
+        }, [] {});
+        if (!problem.empty()) return 'f';
+        return conflict ? 'c' : 'd';
     }
 
     static bool Signal(int peer, char mark) {
@@ -892,7 +912,7 @@ class LentKeys {
         }
         if (count == 1 && request == 'r') {
             Signal(peer, 'a');
-            Signal(peer, Return(own) ? 'd' : 'f');
+            Signal(peer, Return(own));
         } else {
             // The last key's client may still have to look it up.
             usleep(200'000);
@@ -946,23 +966,36 @@ public:
             return false;
         }
         guard_ = ends[0];
+        // Older clients reject unknown events. Report the loan only when
+        // requested, before the first focus proof and without claiming input.
+        const char *notice = std::getenv("AAD_X11_KEYBOARD_MAPPING_V1");
+        if (notice && std::strcmp(notice, "1") == 0) {
+            std::cout << R"({"event":"keyboard_mapping","state":"borrowed"})" << std::endl;
+        }
         // Let GTK/Qt consume the MappingNotify events before the first key.
         usleep(50'000);
         return true;
     }
 
-    bool Restore() {
+    bool Restore(std::string_view *receipt = nullptr) {
         if (guard_ < 0) return true;
         // Only one process may return a key: immediately after it is freed a
         // second action can borrow the very same key for the very same symbol.
         // Never replay a cleanup the guard accepted, even if its reply is lost.
         const int accepted = Signal(guard_, 'r') ? Reply(guard_) :
             (errno == EPIPE || errno == ECONNRESET ? 0 : -1);
-        const bool returned = accepted == 0 ? Return(display_) :
-                              accepted == 'a' && Reply(guard_) == 'd';
+        const int result = accepted == 0 ? Return(display_) : accepted == 'a' ? Reply(guard_) : -1;
         close(guard_);
         guard_ = -1;
-        return returned;
+        if (receipt) {
+            switch (result) {
+                case 'd': *receipt = "restored"; break;
+                case 'c': *receipt = "conflict"; break;
+                case 'f': *receipt = "failed"; break;
+                default: *receipt = "unknown";
+            }
+        }
+        return result == 'd' || result == 'c';
     }
 };
 
@@ -4113,7 +4146,7 @@ int main(int argc, char **argv) {
     LentKeys lent(display, plan->lent);
     auto finish_failure = [&](std::string_view code, std::string_view phase,
                               int pre_dispatch_exit) {
-        lent.Restore();
+        lent.Restore(&progress->keyboard_mapping);
         progress->Emit(display);
         XCloseDisplay(display);
         EmitError(code, phase, dispatch_started);
@@ -4172,7 +4205,7 @@ int main(int argc, char **argv) {
             return finish_failure(wait, "keyboard_dispatch", kExitTargetMismatch);
         }
     }
-    const bool final_error = !lent.Restore();
+    const bool final_error = !lent.Restore(&progress->keyboard_mapping);
     progress->Emit(display);
     XCloseDisplay(display);
     if (final_error) {

@@ -103,15 +103,24 @@ class Window:
         X.XSync(self.display, 0)
 
 
-def start(text):
+def start(text, window=None):
     deadline = time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 8_000_000_000
+    args = [HELPER, "type-text", "--expected-pid", str(os.getpid()),
+            "--deadline-monotonic-ns", str(deadline)]
+    if window:
+        args += ["--window-id", str(window.window.value), "--window-x", "0", "--window-y", "0",
+                 "--window-width", "300", "--window-height", "200",
+                 "--anchor-token", "0123456789abcdef0123456789abcdef"]
     child = subprocess.Popen(
-        [HELPER, "type-text", "--expected-pid", str(os.getpid()),
-         "--deadline-monotonic-ns", str(deadline)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True)
-    child.stdin.write(text.encode())
-    child.stdin.close()
+        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True, env={**os.environ, "AAD_X11_KEYBOARD_MAPPING_V1": "1"})
+    raw = text.encode()
+    if window:
+        child.stdin.write(f"text {len(raw)}\n".encode() + raw)
+        child.stdin.flush()
+    else:
+        child.stdin.write(raw)
+        child.stdin.close()
     return child
 
 
@@ -157,11 +166,29 @@ def main():
     output = child.stdout.read().decode() + child.stderr.read().decode()
     check("a lock change stops the typing", child.returncode != 0 and set(received) == {"a"}
           and "keyboard_state_changed" in output, (child.returncode, received, output[-200:]))
+    check("native keys did not report a loan", "keyboard_mapping" not in output, output)
+
+    # Withhold the first element ACK. The loan must already be visible,
+    # independently of dispatch and of the guard's eventual cleanup.
+    window.lock(False, 0)
+    child = start("é中", window)
+    first = json.loads(child.stdout.readline())
+    borrowed = window.keymap() != before
+    os.killpg(child.pid, signal.SIGKILL)
+    child.wait(timeout=3)
+    child.stdin.close()
+    frames = [json.loads(line) for line in child.stdout]
+    until = time.monotonic() + 3
+    while window.keymap() != before and time.monotonic() < until:
+        time.sleep(0.02)
+    check("SIGKILL before the first key reports only the loan",
+          borrowed and first == {"event": "keyboard_mapping", "state": "borrowed"}
+          and all(f.get("event") == "validate_segment" for f in frames)
+          and not window.read(0.05) and window.keymap() == before, (first, frames))
 
     # A second client may keep the base letter and change just its Shift level.
     # Both the helper and its guard must leave that edit intact and return the
     # other key. Wait for that return before checking the edited key.
-    window.lock(False, 0)
     for stop, edit in ((signal.SIGKILL, False), (signal.SIGTERM, True), (signal.SIGKILL, True)):
         child, received = start("é中" * 200), ""
         while len(received) < 5 and child.poll() is None:
@@ -178,6 +205,11 @@ def main():
         child.wait(timeout=3)
         if stop == signal.SIGKILL:
             assert child.returncode == -stop, child.returncode
+        frames = [json.loads(line) for line in child.stdout]
+        states = [f["state"] if f["event"] == "keyboard_mapping" else f["keyboard_mapping"]
+                  for f in frames if f.get("event") == "keyboard_mapping" or "keyboard_mapping" in f]
+        check(f"{stop.name} reports only observed mapping changes",
+              states == (["borrowed"] if stop == signal.SIGKILL else ["borrowed", "conflict"]), frames)
         until = time.monotonic() + 3
         while (lent.keys() - {code}) & window.keymap().keys() and time.monotonic() < until:
             window.read(0.05)
@@ -190,6 +222,9 @@ def main():
     code, received, output = typed(window, "é中")
     check("fresh typing after cleanup", code == 0 and received == "é中" and window.keymap() == before,
           (code, received, output[-200:]))
+    frames = [json.loads(line) for line in output.splitlines()]
+    check("mapping restoration reported", frames[0] == {"event": "keyboard_mapping", "state": "borrowed"}
+          and frames[-2].get("keyboard_mapping") == "restored", frames)
     print(f"{len(failures)} failed")
     return 1 if failures else 0
 

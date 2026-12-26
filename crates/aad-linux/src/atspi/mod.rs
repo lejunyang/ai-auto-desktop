@@ -865,11 +865,19 @@ impl AtspiProvider {
                             state.invalidate_all();
                         }
                     }
-                    return Err(token.check().unwrap_err().with_effect(if written {
+                    let cancelled = token.check().unwrap_err().with_effect(if written {
                         "unknown"
                     } else {
                         "not_applied"
-                    }));
+                    });
+                    return Err(with_typing_cleanup(
+                        cancelled,
+                        short,
+                        match &result {
+                            Ok(reply) => reply["backend_result"]["input"].as_object(),
+                            Err(error) => Some(&error.details),
+                        },
+                    ));
                 }
             }
         }
@@ -2373,7 +2381,9 @@ impl AtspiProvider {
                         record.valid = false;
                     }
                 }
-                remaining(deadline, true)?;
+                remaining(deadline, true).map_err(|error| {
+                    with_typing_cleanup(error, Some(action), backend_result["input"].as_object())
+                })?;
                 Ok(
                     json!({"ok": true, "action": action, "resolved": target(&fresh, &fresh_id), "backend_result": backend_result}),
                 )
@@ -3988,6 +3998,25 @@ fn parse_bounds(value: Option<&Value>) -> Result<Bounds, AutomationError> {
     })
 }
 
+// Publication may time out or be cancelled after the helper returned. Keep
+// only the sanitized typing receipts, never the full backend reply.
+fn with_typing_cleanup(
+    mut error: AutomationError,
+    action: Option<&str>,
+    input: Option<&Map<String, Value>>,
+) -> AutomationError {
+    if let Some(input) =
+        input.filter(|i| action == Some("type_text") && i.contains_key("keyboard_mapping"))
+    {
+        for key in ["keyboard_mapping", "input_progress"] {
+            if let Some(value) = input.get(key) {
+                error.details.insert(key.into(), value.clone());
+            }
+        }
+    }
+    error
+}
+
 fn remaining(deadline: Instant, post_dispatch: bool) -> Result<Duration, AutomationError> {
     let value = deadline.saturating_duration_since(Instant::now());
     if value.is_zero() {
@@ -5238,10 +5267,21 @@ mod tests {
             _window: Option<&WindowAnchor>,
             _text: &str,
             _process_id: u32,
-            _deadline: Instant,
+            deadline: Instant,
             interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
+            if self.late_write_success || self.cancel_in_write {
+                if self.late_write_success {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                } else {
+                    self.cancellation.as_ref().unwrap().cancel();
+                }
+                return Ok(json!({"input":{
+                    "keyboard_mapping":{"modified":true,"scope":"x11_core_keyboard","restore":"restored"},
+                    "input_progress":{"unit":"codepoint","released":true},"text":"private"
+                }}));
+            }
             Ok(json!({"mode": "unicode", "interval_ms":interval.map(|value| value.as_millis())}))
         }
         fn type_text_keys(
@@ -6862,6 +6902,37 @@ mod tests {
             .unwrap_err();
         assert_eq!(stale.code, "DRIVER.STALE_SNAPSHOT");
         assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn typing_cleanup_survives_cancellation_or_deadline_after_helper_reply() {
+        for late in [false, true] {
+            let provider = AtspiProvider::new(Arc::new(FakeBackend {
+                late_write_success: late,
+                cancel_in_write: !late,
+                ..Default::default()
+            }))
+            .unwrap();
+            let observed = take_snapshot(&provider);
+            let error = provider.invoke_cancellable(
+                "desktop.linux_atspi.type_text@1",
+                json!({"target":{"snapshot_id":observed["snapshot_id"],"revision":observed["revision"],"node_id":"n0"},"locator":locator(),"text":"private"}),
+                Some(Duration::from_millis(100)),
+                &CancellationToken::new(),
+            ).unwrap_err();
+            assert_eq!(
+                error.code,
+                if late {
+                    "DRIVER.TIMEOUT"
+                } else {
+                    "DRIVER.CANCELLED"
+                }
+            );
+            assert_eq!(error.effect, "unknown");
+            assert_eq!(error.details["keyboard_mapping"]["restore"], "restored");
+            assert_eq!(error.details["input_progress"]["released"], true);
+            assert!(!error.to_json().to_string().contains("private"));
+        }
     }
 
     #[test]

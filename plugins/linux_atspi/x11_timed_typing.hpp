@@ -92,7 +92,7 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
             held = held_shift = 0;
         }
         if (!restore_repeat()) problem = "keyboard_restore_failed";
-        if (lent && !lent->Restore()) problem = "keyboard_restore_failed";
+        if (lent && !lent->Restore(&progress.keyboard_mapping)) problem = "keyboard_restore_failed";
         progress.Emit(display);
         XCloseDisplay(display);
         if (!problem.empty()) {

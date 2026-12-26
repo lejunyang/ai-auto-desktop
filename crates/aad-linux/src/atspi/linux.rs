@@ -3340,12 +3340,54 @@ fn helper_dispatched(bytes: &[u8]) -> bool {
         .any(|value| value["event"] == "dispatch_started" || value["dispatch_started"] == true)
 }
 
-fn helper_progress(bytes: &[u8]) -> Option<Value> {
-    let progress = bytes
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find(|value| value["event"] == "input_progress")?;
-    parse_helper_progress(&progress)
+fn mapping_notice(frame: &Value) -> bool {
+    frame["event"] == "keyboard_mapping"
+        && frame["state"] == "borrowed"
+        && frame.as_object().is_some_and(|object| object.len() == 2)
+}
+
+fn helper_input_receipt(bytes: &[u8]) -> Map<String, Value> {
+    let mut receipt = Map::new();
+    let mut mapping = None;
+    let mut duplicate = false;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let complete = line.ends_with(b"\n");
+        if complete && mapping_notice(&frame) {
+            // The guard can outlive a killed helper. Its eventual result is
+            // unknown unless the helper actually reported it before exiting.
+            duplicate |= mapping.replace("unknown").is_some();
+        }
+        if frame["event"] == "input_progress" {
+            if let Some(progress) = parse_helper_progress(&frame) {
+                if complete
+                    && mapping.is_some()
+                    && !duplicate
+                    && progress["unit"] == "codepoint"
+                    && frame.get("ok").is_none()
+                {
+                    mapping = match frame["keyboard_mapping"].as_str() {
+                        Some("restored") => Some("restored"),
+                        Some("conflict") => Some("conflict"),
+                        Some("failed") => Some("failed"),
+                        Some("unknown") => Some("unknown"),
+                        _ => mapping,
+                    };
+                }
+                receipt.insert("input_progress".into(), progress);
+            }
+            break;
+        }
+    }
+    if let Some(restore) = mapping {
+        receipt.insert(
+            "keyboard_mapping".into(),
+            json!({"modified":true, "restore":restore, "scope":"x11_core_keyboard"}),
+        );
+    }
+    receipt
 }
 
 fn parse_helper_progress(progress: &Value) -> Option<Value> {
@@ -3424,9 +3466,7 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
 }
 
 fn with_helper_receipt(mut error: AutomationError, stdout: &[u8]) -> AutomationError {
-    if let Some(progress) = helper_progress(stdout) {
-        error = error.with_detail("input_progress", progress);
-    }
+    error.details.extend(helper_input_receipt(stdout));
     for frame in stdout
         .split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
@@ -3530,9 +3570,10 @@ fn parse_input_helper(
             ));
         }
         let mut answer = json!({"native_interface": "XTEST", "synthetic_input": true, "submitted": true, "events": result["events"], "codepoints": result.get("codepoints").cloned().unwrap_or(Value::Null), "expected_process_id": process_id});
-        if let Some(progress) = helper_progress(&output.stdout) {
-            answer["input_progress"] = progress;
-        }
+        answer
+            .as_object_mut()
+            .unwrap()
+            .extend(helper_input_receipt(&output.stdout));
         // Window and paste commands report what they observed afterwards.
         for key in [
             "consumed",
@@ -3624,7 +3665,7 @@ fn parse_input_helper(
         Some(74) => (
             "DRIVER.ACTION_UNSUPPORTED",
             "the current X11 keyboard group and lock state cannot produce the requested \
-             text or keys; nothing was sent and the layout was left unchanged",
+             text or keys; nothing was sent",
             false,
         ),
         Some(75) => (
@@ -4871,6 +4912,78 @@ mod capture_tests {
             br#"{"ok":false,"restored":"none"}"#,
         );
         assert!(obsolete.details.get("clipboard_restored").is_none());
+    }
+
+    #[test]
+    fn keyboard_mapping_receipt_requires_evidence_separate_from_released_keys() {
+        let borrowed = json!({"event":"keyboard_mapping", "state":"borrowed"});
+        let dispatch = format!("{}\n{}", borrowed, json!({"event":"dispatch_started"}));
+        let progress = json!({"event":"input_progress","unit":"codepoint","total":2,
+            "delivered":1,"proven_window":42,"released":true,"text":"private","keycode":42});
+        let output = |status, stdout: String| HelperOutput {
+            status: ExitStatus::from_raw(status),
+            stdout: stdout.into_bytes(),
+            stderr: vec![],
+        };
+        let expected = |state| json!({"modified":true,"restore":state,"scope":"x11_core_keyboard"});
+        let before_input = parse_input_helper(
+            output(libc::SIGKILL, format!("{borrowed}\n")),
+            "keyboard_dispatch",
+            2,
+            42,
+        )
+        .unwrap_err();
+        assert_eq!(before_input.details["dispatch_started"], false);
+        assert_eq!(
+            before_input.details["keyboard_mapping"],
+            expected("unknown")
+        );
+        let killed = parse_input_helper(
+            output(libc::SIGKILL, format!("{dispatch}\n")),
+            "keyboard_dispatch",
+            2,
+            42,
+        )
+        .unwrap_err();
+        assert_eq!(killed.code, "DRIVER.UNKNOWN_EFFECT");
+        assert_eq!(killed.details["keyboard_mapping"], expected("unknown"));
+        assert!(!killed.details.contains_key("input_progress"));
+
+        for state in ["restored", "failed", "conflict", "unknown", "private"] {
+            let mut frame = progress.clone();
+            frame["keyboard_mapping"] = json!(state);
+            let error = with_helper_receipt(
+                driver_error("DRIVER.CANCELLED", "cancelled"),
+                format!("{dispatch}\n{frame}\n").as_bytes(),
+            );
+            let safe = if state == "private" { "unknown" } else { state };
+            assert_eq!(error.details["keyboard_mapping"], expected(safe));
+            assert_eq!(error.details["input_progress"]["released"], true);
+            assert!(!error.to_json().to_string().contains("private"));
+            assert!(!error.to_json().to_string().contains("keycode"));
+            assert!(!helper_input_receipt(frame.to_string().as_bytes())
+                .contains_key("keyboard_mapping"));
+            let repeated = format!("{borrowed}\n{borrowed}\n{frame}\n");
+            let incomplete = format!("{borrowed}\n{frame}");
+            assert_eq!(
+                helper_input_receipt(incomplete.as_bytes())["keyboard_mapping"],
+                expected("unknown")
+            );
+            assert_eq!(
+                helper_input_receipt(repeated.as_bytes())["keyboard_mapping"],
+                expected("unknown")
+            );
+        }
+        let legacy = with_helper_receipt(
+            driver_error("DRIVER.TIMEOUT", "timeout"),
+            format!("{progress}\n").as_bytes(),
+        );
+        assert!(!legacy.details.contains_key("keyboard_mapping"));
+        let interrupted = with_helper_receipt(
+            driver_error("DRIVER.TIMEOUT", "timeout"),
+            format!("{dispatch}\n{progress}\n").as_bytes(),
+        );
+        assert_eq!(interrupted.details["keyboard_mapping"], expected("unknown"));
     }
 
     #[test]

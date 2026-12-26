@@ -108,7 +108,16 @@ impl LinuxBackend {
                             -> Result<anchored_helper::KeyboardDecision, AutomationError>
                 }),
             })?;
-            timed.complete(&input["input_progress"])?;
+            timed
+                .complete(&input["input_progress"])
+                .map_err(|mut error| {
+                    if let Some(mapping) = input.get("keyboard_mapping") {
+                        error
+                            .details
+                            .insert("keyboard_mapping".into(), mapping.clone());
+                    }
+                    error
+                })?;
             Ok(
                 json!({"native_interface":"Component.grab_focus -> XTEST", "focus":focus,
                 "input":input,"synthetic_input":true,"mode":if keys {"keys"} else {"unicode"},

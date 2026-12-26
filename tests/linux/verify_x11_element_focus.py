@@ -730,6 +730,8 @@ def trial(aad, helper, out, baseline, scenario):
             case = "cancelled_stroke"
             reply, values, _ = type_text(case, "a汉b", queue_delay_ms=450, before_reply=cancel_at_ping)
             denied(reply, "DRIVER.CANCELLED", ("dispatch_started", True), 1, 3, "unknown")
+            assert reply["error"]["details"]["keyboard_mapping"] == {
+                "modified": True, "restore": "restored", "scope": "x11_core_keyboard"}, reply
             assert values == {"Target entry": "a", "Sibling entry": ""}, values
             until(lambda: any(r["kind"] == "key_up" for r in rows("owner", case)), "GTK key release")
             keys = [(r["kind"], r["target"], r["key"]) for role in events for r in rows(role, case)

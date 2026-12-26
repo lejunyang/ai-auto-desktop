@@ -346,6 +346,11 @@ fn collect_frames(
             if output.len() + line.len() > XTEST_OUTPUT_LIMIT {
                 return Err(protocol("helper output exceeded its limit"));
             }
+            if value["event"] == "keyboard_mapping" {
+                validate(&value)?;
+                output.extend_from_slice(line);
+                continue;
+            }
             output.extend_from_slice(line);
             if value["event"] == "dispatch_started" {
                 validate(&value)?;
@@ -414,6 +419,14 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     helper_environment(&mut command);
+    // Opt in only for Unicode typing. Older helpers ignore this variable.
+    let mut allow_loan = matches!(
+        args.first().map(String::as_str),
+        Some("type-text" | "timed-type")
+    ) && !args.windows(2).any(|p| p[0] == "--mode" && p[1] == "keys");
+    if allow_loan {
+        command.env("AAD_X11_KEYBOARD_MAPPING_V1", "1");
+    }
     use std::os::unix::process::CommandExt;
     unsafe {
         command.pre_exec(|| {
@@ -459,6 +472,8 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
     let mut ready = false;
     let mut validation_pending = false;
     let mut phase = StreamPhase::Dispatch;
+    let mut loan_announced = false;
+    let mut invalid_frames = false;
     let mut proof_timeout = Duration::ZERO;
     let mut decision = KeyboardDecision::Continue;
     let result = (|| loop {
@@ -475,6 +490,14 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
         drain(&mut stderr, &mut diagnostics)?;
         let mut validation_requested = false;
         collect_frames(&mut frames, &mut output, &mut phase, |value| {
+            let first_notice = std::mem::take(&mut allow_loan);
+            if value["event"] == "keyboard_mapping" {
+                if !first_notice || !pending.is_empty() || !mapping_notice(value) {
+                    return Err(protocol("unexpected keyboard mapping notice"));
+                }
+                loan_announced = true;
+                return Ok(());
+            }
             if value["event"] == "stroke" {
                 if let Some(timed) = &mut timed {
                     timed.observe(value)?;
@@ -503,7 +526,8 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             }
             validation_requested = true;
             Ok(())
-        })?;
+        })
+        .inspect_err(|_| invalid_frames = true)?;
         if let Some(status) = status {
             if !frames.is_empty() {
                 return Err(protocol("incomplete helper frame"));
@@ -662,10 +686,34 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             }
             let clean = terminate_with_grace(&mut child, cleanup_grace);
             let _ = drain(&mut stdout, &mut frames);
+            // Cancellation can win the race with reading the very first
+            // frame. Only a complete, first notice is still admissible here.
+            if allow_loan && pending.is_empty() && phase == StreamPhase::Dispatch && !invalid_frames
+            {
+                loan_announced = frames
+                    .split_inclusive(|byte| *byte == b'\n')
+                    .next()
+                    .filter(|line| line.ends_with(b"\n"))
+                    .and_then(|line| serde_json::from_slice(line).ok())
+                    .is_some_and(|frame| mapping_notice(&frame));
+            }
             // Include evidence written during cleanup, even if a malformed
             // frame caused the protocol loop to stop.
             output.extend_from_slice(&frames);
             let dispatched = helper_dispatched(&output);
+            // Salvaging key-release evidence must not turn a rejected notice
+            // or invalid completion frame into proof of mapping restoration.
+            let receipt = |error| {
+                let mut error = with_helper_receipt(error, &output);
+                if !loan_announced {
+                    error.details.remove("keyboard_mapping");
+                } else if invalid_frames {
+                    if let Some(mapping) = error.details.get_mut("keyboard_mapping") {
+                        mapping["restore"] = json!("unknown");
+                    }
+                }
+                error
+            };
             if let Some(timed) = &mut timed {
                 for value in frames
                     .split(|byte| *byte == b'\n')
@@ -675,11 +723,10 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                     })
                 {
                     if let Err(error) = timed.observe(&value) {
-                        return Err(with_helper_receipt(
+                        return Err(receipt(
                             error
                                 .with_effect("unknown")
                                 .with_detail("dispatch_started", json!(dispatched)),
-                            &output,
                         ));
                     }
                 }
@@ -696,7 +743,7 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
             } else {
                 error
             };
-            Err(with_helper_receipt(
+            Err(receipt(
                 error
                     .with_effect(if dispatched || !clean {
                         "unknown"
@@ -705,7 +752,6 @@ pub(super) fn run(request: Request<'_>) -> Result<HelperOutput, AutomationError>
                     })
                     .with_detail("dispatch_started", json!(dispatched))
                     .with_detail("helper_exited_before_kill", json!(clean)),
-                &output,
             ))
         }
     }
@@ -842,7 +888,7 @@ fi
                 let output = result.unwrap();
                 assert!(output.status.success());
                 timing
-                    .complete(&helper_progress(&output.stdout).unwrap())
+                    .complete(&helper_input_receipt(&output.stdout)["input_progress"])
                     .unwrap();
             }
             assert_eq!(timing.receipt()["measured_hold_ms"]["max"], 100);
@@ -1387,6 +1433,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
         let initial_progress = PROGRESS.replace("\"delivered\":1", "\"delivered\":0");
         let result = r#"{"ok":false,"code":"focus_owner_changed","dispatch_started":false}"#;
         let invalid_progress = PROGRESS.replace("\"total\":1", "\"total\":0");
+        let invalid_loan = r#"{"event":"keyboard_mapping","state":"borrowed"}"#;
         for (body, expected) in [
             (
                 format!("printf '%s\\n' '{initial_progress}' '{result}'"),
@@ -1394,6 +1441,10 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             ),
             (
                 format!("printf '%s\\n' '{invalid_progress}' '{result}'"),
+                "DRIVER.ACTION_FAILED",
+            ),
+            (
+                format!("printf '%s\\n' '{invalid_loan}' '{{\"event\":\"input_progress\",\"unit\":\"codepoint\",\"total\":1,\"delivered\":0,\"proven_window\":42,\"released\":true,\"keyboard_mapping\":\"restored\"}}'"),
                 "DRIVER.ACTION_FAILED",
             ),
             (
@@ -1425,6 +1476,7 @@ printf '{{"ok":true,"dispatch_started":true,"events":5}}\n'
             .and_then(|output| parse_input_helper(output, "drag_path", 5, 42))
             .unwrap_err();
             assert_eq!(error.code, expected, "{body}");
+            assert!(!error.details.contains_key("keyboard_mapping"));
             if expected == "DRIVER.FOCUS_LOST" {
                 assert_eq!(error.details["input_progress"]["released"], true);
                 assert_eq!(error.effect, "not_applied");
