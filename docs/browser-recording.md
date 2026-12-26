@@ -81,6 +81,13 @@ aad browser pages --cdp-port 9222
 aad browser record start --cdp-port 9222 --page '<page-id>' --out ./login-recording
 ```
 
+多个窗口里有同名标签时，用 `aad browser pages --cdp-port 9222 --windows` 查看每页所属的窗口。普通 `pages` 和 `browser record targets` 仍只列 `id`、`title`、`url`。
+
+- `cdp_window_id` 由当前浏览器分配，同一窗口的标签共用这个编号。录制时仍传页面的 `id`，这个编号也不能用作系统窗口句柄。
+- `window_state` 可能为 `normal`、`minimized`、`maximized` 或 `fullscreen`。窗口状态和列表顺序都无法说明哪个标签被选中、哪个窗口有焦点或哪个页面有弹窗。
+
+查询只向浏览器读取窗口信息，不连接页面、运行网页脚本或切换标签。页面列表和所有窗口查询共用 3 秒，单页窗口查询最多等 250 毫秒。列表读取成功后，即使窗口信息不受支持、页面关闭或查询超时，也按原顺序保留各页，无法确认的字段填 `null`。
+
 `aad browser record targets`（也可用 `aad browser pages`）或开始录制时连不上 CDP，CLI 仍退出 1，返回 `BROWSER.RECORDING_FAILED`。MCP 的 `browser_record_start` 返回 `BROWSER.FAILED`。两者的 `details.failed_stage` 为 `cdp_attach`，`details.browser_port` 是使用的端口，`cause.message` 保留底层原因，最多 512 字节。
 
 `details.reason` 区分端点不可达（`endpoint_unreachable`）、超时（`timeout`）和协议错误（`protocol_error`）。先核对目标浏览器的调试端口。连接失败不能判定哪个浏览器开启了调试，录制器不会扫描其他端口或重启浏览器。若端口能访问但原页面已关闭，重新列出标签，选择新的页面 ID。
