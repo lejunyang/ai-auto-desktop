@@ -228,6 +228,132 @@ fn only_collection_accepts_a_longer_timeout_and_session_expiry_still_wins() {
 }
 
 #[test]
+fn workflow_timeout_errors_keep_the_binding_without_echoing_the_input() {
+    use aad_runtime::Provider;
+    let (grid, session) = fixture(Stop::Observe);
+    let provider = steps::StepProvider::new(Arc::new(session));
+    for value in [
+        json!("private-value"),
+        json!(0),
+        json!(120_001),
+        json!(-5),
+        json!(1.5),
+        Value::Null,
+    ] {
+        let mut args = spec();
+        args["app"] = json!({"provider":browser::PROVIDER});
+        args["timeout_ms"] = value;
+        let failure = provider
+            .invoke("control.session.collect_table@1", args, None)
+            .unwrap_err();
+        assert_eq!(failure.code, "STEP.INVALID");
+        assert_eq!(
+            failure.details.get("input_argument"),
+            Some(&json!("timeout_ms"))
+        );
+        assert!(failure.message.contains("timeout_ms"));
+        assert!(!failure.to_json().to_string().contains("private-value"));
+    }
+    assert_eq!(grid.observations.load(SeqCst), 0);
+}
+
+#[test]
+fn explicit_timeout_preserves_other_collection_input_bindings() {
+    use aad_runtime::Provider;
+    let (_, session) = fixture(Stop::Observe);
+    let provider = steps::StepProvider::new(Arc::new(session));
+    for (field, value) in [
+        ("max_pages", json!("private-value")),
+        ("columns", json!("private-value")),
+        ("traversal", json!("private-value")),
+        ("traversal", json!({"mode":"private-value"})),
+        ("app", json!({"private-value":"extra"})),
+        ("table", json!({"private-value":"extra"})),
+    ] {
+        let mut args = spec();
+        args["app"] = json!({"provider":browser::PROVIDER});
+        args["timeout_ms"] = json!(45_000);
+        args[field] = value;
+        let failure = provider
+            .invoke("control.session.collect_table@1", args, None)
+            .unwrap_err();
+        assert_eq!(failure.code, "STEP.INVALID");
+        assert_eq!(failure.details.get("input_argument"), Some(&json!(field)));
+        assert!(!failure.to_json().to_string().contains("private-value"));
+    }
+    let mut args = spec();
+    args["app"] = json!({"provider":browser::PROVIDER});
+    args["extra"] = json!("private-value");
+    let failure = provider
+        .invoke("control.session.collect_table@1", args, None)
+        .unwrap_err();
+    assert_eq!(
+        failure.message,
+        "invalid table collection: unknown field `extra`"
+    );
+    assert!(!failure.details.contains_key("input_argument"));
+}
+
+#[test]
+fn sensitive_table_bindings_keep_guidance_without_entering_the_journal() {
+    let (grid, session) = fixture(Stop::Observe);
+    let provider = Arc::new(steps::StepProvider::new(Arc::new(session)));
+    for (field, kind, placeholder) in [
+        ("timeout_ms", "integer", json!(0)),
+        ("max_pages", "integer", json!(0)),
+        ("columns", "array", json!(["<secret>"])),
+        ("traversal", "object", json!({})),
+    ] {
+        let mut args = spec();
+        args["app"] = json!({"provider":browser::PROVIDER});
+        args["timeout_ms"] = json!(45_000);
+        args[field] = json!("${{ inputs.limit }}");
+        let raw = json!({
+            "apiVersion":"ai-auto-desktop.dev/v1alpha1","kind":"Workflow",
+            "metadata":{"name":"ledger","version":"0.1.0"},
+            "requires":{"capabilities":[{"name":"control.session","version":">=0.1.0"}],"permissions":["desktop.observe","desktop.input"]},
+            "budgets":{"max_duration":"1m","max_executed_steps":1},
+            "inputs":{"limit":{"schema":{"type":kind},"sensitive":true,"required":true}},
+            "steps":[{"id":"collect","type":"action","uses":"control.session.collect_table@1",
+                "effect":{"class":"non_idempotent"},"risk":{"category":"modify","level":"high"},"with":args}]
+        });
+        let descriptor = aad_core::compile_descriptor(raw, None).unwrap();
+        let mut providers = aad_runtime::ProviderRegistry::new();
+        providers.insert(provider.clone());
+        let result = aad_runtime::run(
+            &descriptor,
+            aad_runtime::RunOptions::default()
+                .with_providers(providers)
+                .with_granted_permissions(["desktop.observe", "desktop.input"])
+                .with_inputs(serde_json::Map::from_iter([(
+                    "limit".into(),
+                    json!("private-value"),
+                )])),
+        );
+        let error = result.error.unwrap();
+        assert_eq!(error.code, "STEP.INVALID");
+        assert!(!result.events.is_empty());
+        assert!(
+            !result
+                .events
+                .iter()
+                .any(|event| event.to_json().to_string().contains("private-value")),
+            "journal echoed {field}"
+        );
+        assert!(
+            !error.to_json().to_string().contains("private-value"),
+            "error echoed {field}"
+        );
+        assert_eq!(error.details["input"], "limit");
+        assert_eq!(
+            error.details["inputs_template"],
+            json!({"limit":placeholder})
+        );
+    }
+    assert_eq!(grid.observations.load(SeqCst), 0);
+}
+
+#[test]
 fn workflow_collection_respects_the_step_and_explicit_collection_limits() {
     use aad_runtime::Provider;
     let (grid, session) = fixture(Stop::Observe);
