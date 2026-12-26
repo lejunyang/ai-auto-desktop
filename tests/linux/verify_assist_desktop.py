@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check `aad assist --desktop` on X11, inside an Xvfb of its own.
 
-Needs Xvfb, openbox, xev, xdotool, xsetroot and xclip. Starts a private X
+Needs Xvfb, xauth, openbox, xprop, xev, xdotool, xsetroot and xclip. Starts a private X
 server, so the user's desktop is not touched. Checks, each by an effect:
 - the stream's pixels are the screen's (the root colour set with xsetroot);
 - a still screen sends nothing; moving a window sends patches smaller than
@@ -17,12 +17,16 @@ server, so the user's desktop is not touched. Checks, each by an effect:
 AAD overrides the aad binary (default target/debug/aad).
 """
 import base64
+from contextlib import ExitStack, contextmanager
 import io
 import json
 import os
+from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,17 +40,22 @@ from verify_assist_video import frames_until, listen  # noqa: E402
 
 AAD = os.environ.get("AAD", os.path.join(REPO, "target", "debug", "aad"))
 verify_assist.AAD = AAD
-DISPLAY = ":77"
 WIDTH, HEIGHT = 1280, 800
+PROBE = "AADAssistProbe"
 
 
+@contextmanager
 def start_assist(*arguments):
     process = subprocess.Popen([AAD, "--compact", "assist", *arguments], stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, encoding="utf-8")
-    line = process.stdout.readline()
-    if not line:
-        raise RuntimeError(process.stderr.read())
-    return process, json.loads(line)
+    try:
+        line = process.stdout.readline()
+        if not line:
+            stop(process)
+            raise RuntimeError(f"aad assist did not announce a viewer: {process.stderr.read()}")
+        yield process, json.loads(line)
+    finally:
+        stop(process)
 
 
 def x(*command, **kwargs):
@@ -71,25 +80,104 @@ def collect(viewer, kind, seconds):
     return found
 
 
-def main():
-    os.environ["DISPLAY"] = DISPLAY
-    server = subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-nolisten", "tcp"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1.0)
-    manager = subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1.0)
-    x("xsetroot", "-solid", "#336699")
-    events = open("/tmp/aad-assist-xev.log", "w")
-    xev = subprocess.Popen(["xev", "-geometry", "400x300+200+150", "-name", "AADAssistProbe"],
-                           stdout=events, stderr=subprocess.DEVNULL)
-    time.sleep(1.5)
-    result = {}
-    try:
-        listed = json.loads(x(AAD, "--compact", "assist", "--list-screens").stdout)
-        probe = next((w for w in listed["windows"] if "AADAssistProbe" in w["title"]), None)
-        result["lists_display_and_window"] = bool(listed["monitors"]) and probe is not None
-        assist, announce = start_assist("--desktop", "--codecs", "tiles")
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
         try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def private_desktop(stack, directory):
+    # Share the former three startup sleeps across the actual readiness checks.
+    deadline = time.monotonic() + 3.5
+    children = []
+
+    def start(*args, stdout=subprocess.DEVNULL, **kwargs):
+        child = subprocess.Popen(args, stdout=stdout, **kwargs)
+        stack.callback(stop, child)
+        children.append(child)
+
+    def remaining(stage):
+        for child in children:
+            if child.poll() is not None:
+                raise RuntimeError(f"{child.args[0]} exited with {child.returncode} while waiting for {stage}")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError(f"desktop startup timed out waiting for {stage}")
+        return left
+
+    def wait(stage, ready):
+        while True:
+            try:
+                value = ready(remaining(stage))
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(f"desktop startup timed out waiting for {stage}") from error
+            left = remaining(stage)
+            if value:
+                return value
+            time.sleep(min(0.05, left))
+
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SESSION_MANAGER"):
+        os.environ.pop(key, None)
+    os.environ.update(XDG_SESSION_TYPE="x11", XAUTHORITY=str(directory / "Xauthority"))
+    cookie = secrets.token_hex(16)
+
+    def authorize(display):
+        x("xauth", "-q", input=f"add {display} . {cookie}\n", check=True, timeout=remaining("xauth"))
+
+    # Xvfb loads the cookie before it chooses a free display. Add the
+    # matching client entry only after this server reports its number.
+    authorize(":0")
+    number = directory / "display"
+    with number.open("w") as output:
+        fd = output.fileno()
+        start("Xvfb", "-displayfd", str(fd), "-screen", "0", f"{WIDTH}x{HEIGHT}x24",
+              "-nolisten", "tcp", "-noreset", "-auth", os.environ["XAUTHORITY"], pass_fds=(fd,))
+    display = wait("Xvfb -displayfd", lambda _: re.fullmatch(r"([0-9]+)\n", number.read_text()))
+    os.environ["DISPLAY"] = ":" + display[1]
+    authorize(os.environ["DISPLAY"])
+    start("openbox")
+    wait("Openbox _NET_SUPPORTING_WM_CHECK", lambda left: re.search(
+        r"0x[1-9a-fA-F]", x("xprop", "-root", "_NET_SUPPORTING_WM_CHECK", timeout=left).stdout))
+    x("xsetroot", "-solid", "#336699", check=True, timeout=remaining("xsetroot"))
+    events = directory / "xev.log"
+    start("xev", "-geometry", "400x300+200+150", "-name", PROBE,
+          stdout=stack.enter_context(events.open("w")))
+
+    def visible(left):
+        # xev reports its own outer window ID. Match it against the mapped
+        # client list, even when another window happens to have the same name.
+        window = re.match(r"Outer window is (0x[0-9a-fA-F]+),", events.read_text())
+        if not window:
+            return None
+        listing = x(AAD, "--compact", "assist", "--list-screens", check=True, timeout=left)
+        try:
+            listed = json.loads(listing.stdout)
+            matches = [w for w in listed["windows"] if w["title"] == PROBE]
+            monitors = listed["monitors"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise RuntimeError("invalid aad assist --list-screens response") from error
+        if len(matches) > 1:
+            raise RuntimeError(f"expected one visible {PROBE} window, found {len(matches)}")
+        if not matches or not monitors:
+            return None
+        if matches[0].get("window") != window[1] or not int(window[1], 16):
+            raise RuntimeError(f"{PROBE} window ID does not match xev's {window[1]}")
+        return listed, matches[0]
+
+    listed, probe = wait(f"xev {PROBE} in aad assist --list-screens", visible)
+    return listed, probe, events
+
+
+def main():
+    result = {}
+    with tempfile.TemporaryDirectory(prefix="aad-assist-") as tmp, ExitStack() as stack:
+        listed, probe, events = private_desktop(stack, Path(tmp))
+        result["lists_display_and_window"] = bool(listed["monitors"]) and probe is not None
+        with start_assist("--desktop", "--codecs", "tiles") as (assist, announce):
             result["capture"] = announce["source"].get("capture")
             viewer = listen(Viewer(announce["websocket"]))
             # Cursor messages are kept as they pass, the first with its shape.
@@ -116,7 +204,7 @@ def main():
             _, still = frames_until(viewer, 3.0)
             result["still_screen_frames"] = len([f for f in still if f["codec"] == 6])
             # Move the window: only where it was and is are sent.
-            wid = probe["window"] if probe else None
+            wid = probe["window"]
             x("xdotool", "windowmove", str(int(wid, 16)), "420", "260")
             moved = tiles_frame(viewer, 3)
             area = sum(p["rect"][2] * p["rect"][3] for f in moved for p in patches(f))
@@ -166,12 +254,8 @@ def main():
                     errors.append(message["message"])
             result["clipboard_errors"] = errors
             second.close()
-        finally:
-            assist.terminate()
-            assist.wait()
-            result["assist_stderr"] = assist.stderr.read()[-800:]
-        events.flush()
-        log = open("/tmp/aad-assist-xev.log").read()
+        result["assist_stderr"] = assist.stderr.read()[-800:]
+        log = events.read_text()
         # What each key press typed, as xev decodes it.
         presses = re.findall(r'KeyPress event[^\n]*\n[^\n]*\n[^\n]*\n\s+XLookupString gives \d+ bytes: (?:\([0-9a-f ]+\) )?"(.*)"', log)
         result["typed_strings"] = [t for t in presses if t]
@@ -185,21 +269,12 @@ def main():
             shaped[0]["shape"]["width"], shaped[0]["shape"]["height"])
         result["clipboard"] = answers[0].get("text") if answers else None
         # Just the window.
-        if probe:
-            assist, announce = start_assist("--desktop", "--window", probe["window"], "--codecs", "tiles", "--view-only")
-            try:
-                viewer = listen(Viewer(announce["websocket"]))
-                viewer.send({"type": "hello", "accept": ["tiles"]})
-                window_frames = tiles_frame(viewer)
-                viewer.close()
-                result["window_frame_size"] = [window_frames[0]["width"], window_frames[0]["height"]]
-            finally:
-                assist.terminate()
-                assist.wait()
-    finally:
-        xev.terminate()
-        manager.terminate()
-        server.terminate()
+        with start_assist("--desktop", "--window", wid, "--codecs", "tiles", "--view-only") as (_, announce):
+            viewer = listen(Viewer(announce["websocket"]))
+            viewer.send({"type": "hello", "accept": ["tiles"]})
+            window_frames = tiles_frame(viewer)
+            viewer.close()
+            result["window_frame_size"] = [window_frames[0]["width"], window_frames[0]["height"]]
     result["passed"] = (result.get("lists_display_and_window") and result.get("capture") == "x11-damage"
                         and result.get("frame_size") == [WIDTH, HEIGHT] and result.get("root_colour_seen")
                         and result.get("still_screen_frames") == 0 and 0 < result.get("move_patch_share", 1) < 0.5
