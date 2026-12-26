@@ -9,7 +9,7 @@
 | provider | 类型化动作 | 实际语义 / 限制 |
 | --- | --- | --- |
 | `desktop.windows_uia` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | UIA + 原生输入；click 带 button/count/fraction 时走原生手势；invoke 和 fill 不抢前台（Win32 单选按钮例外）；列表项、标签页、单选项等可选中的元素，invoke 就是选中它并回读确认，要打开它用 count 为 2 的 click；节点必须暴露对应能力。指针动作先对落点做 UIA 命中检查，键盘动作先证明窗口在前台、焦点在元素内（见下文）。另有只读的 capture / read_text，以及需单独授权的 launch、clipboard_read、global_key |
-| `desktop.linux_atspi` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AT-SPI；指针/键盘经 X11 XTest helper，本机 KDE/X11 已验收，GNOME/XFCE X11 待真机验收，原生 Wayland 的 GTK 表单已验证 AT-SPI 填写和触发按钮，物理键鼠仍需 portal 支持；派发前核对焦点、PID 与落点，drag 起止两点都核对；窗口动作只在顶层窗口节点上、需要 EWMH 窗口管理器。另有只读 capture / read_text（Tesseract），以及需单独授权的 launch、clipboard_read、global_key（见下文“其他平台”） |
+| `desktop.linux_atspi` | focus, invoke, click, fill, select, check, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AT-SPI；select 限 X11 的 GTK 3 非编辑单选组合框，check 限 X11 的 GTK 3 和 Qt 5 复选框；指针/键盘经 X11 XTest helper，本机 KDE/X11 已验收，GNOME/XFCE X11 待真机验收，原生 Wayland 的 GTK 表单已验证 AT-SPI 填写和触发按钮，物理键鼠仍需 portal 支持；派发前核对焦点、PID 与落点，drag 起止两点都核对；窗口动作只在顶层窗口节点上、需要 EWMH 窗口管理器。另有只读 capture / read_text（Tesseract），以及需单独授权的 launch、clipboard_read、global_key（见下文“其他平台”） |
 | `desktop.macos_ax` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AX helper；需要同一登录用户的辅助功能权限；指针动作要求目标应用在前台并经 AX 命中检查，事件只投递给目标进程；key 名称按字面（`ctrl` 是 Control，`cmd` 是 Command）；窗口动作只在 AXWindow 节点上，maximize 即全屏。另有 capture（需屏幕录制权限）、read_text、launch、clipboard_read、global_key。[待验证] 全部新增项需 macOS 真机 |
 | `browser.cdp` | focus, click, fill, type_text, key, scroll, hover, drag, select, check, navigate, back, forward, reload, open_tab, activate_page, close_page, accept, dismiss, upload, choose_files, emulate, clear_site_data | 普通 click 为 `HTMLElement.click()` 的 DOM 激活；带 button/count/fraction 的 click、scroll、hover、drag 为可信 CDP Input（任何 frame，含跨进程 OOPIF），落点先在页面里命中检查；fill/select 为 DOM 值及 input/change 事件；check 已是目标状态时不点击；type_text/key 为发给焦点元素的可信 CDP 键盘输入；navigate/back/forward/reload、标签页动作 open_tab/activate_page/close_page 以及 emulate/clear_site_data 在 body 节点上，只限主 frame；accept/dismiss 只在 JavaScript 对话框节点上；upload 用于文件框，choose_files 可操作上传按钮，两者的文件路径受 `--allow-upload-dir` 限制 |
 | `browser.firefox_bidi` | focus, invoke, fill, click, hover, scroll, key, type_text, select, check, navigate, back, forward, reload, open_tab, activate_page, close_page | Firefox WebDriver BiDi；主文档支持下列动作，子 frame 支持 focus、invoke、fill、check、select；click/hover/scroll/key/keys 文本使用可信输入，invoke/fill/check/select 使用 DOM 语义。key/单击支持有界长按。支持安全局部 capture 和锚定 body 的导航/标签页操作；历史只支持可证明目标的连续同源 HTTP(S) 片段。双击、指针修饰键尚未实现，参数范围见下文 Firefox 专节 |
@@ -18,6 +18,28 @@
 
 以 `capabilities` 和观察节点的 `capabilities` 为准。可列出 provider 不表示当前 OS 已授予
 桌面权限。启动失败或不可用原因在 `unavailable` 中返回。
+
+在 Linux X11 上，先用 `aad find <资源> --role combo_box --name "字号"` 查看 GTK 3 组合框。
+有 `select` 能力时，`value` 是当前选项，`options` 按原顺序列出全部标签，包括重名和禁用项。
+用 `aad do select <资源> --role combo_box --name "字号" --option "大"` 选择。
+control、MCP 和保存的步骤都用 `"action":{"type":"select","option":"大"}`。
+
+- 只接受一个已选中、不可编辑、收起的单选组合框。列表是平铺的，最多 100 项。每个标签 1–1024 个字符，不能全为空白或含控制字符。
+- 按标签原文匹配，不修剪空格。缺失、禁用、重名都不派发。即使标签没变，重新排序或替换选项、切换当前选择后也要重新观察。
+- 已选中目标时，`submitted` 和 `backend_result.dispatched` 都是 `false`。发生选择时只发一次 AT-SPI 请求，立即回读，再在原期限内等 200 毫秒复核。成功时 `backend_result.selected` 是选中的标签。
+- 派发后回读失败、状态回退、超时或取消都按 `effect: unknown` 处理。先重新观察，不要重试。AT-SPI 不能把最后一次核对和按行选择合成一个原子操作，也不能保证程序此后不改值。
+
+原生 Linux 复选框用 `aad do check <资源> --name "自动换行" --checked true`，取消时改成 `false`。
+control 的 `act` 和 MCP 的 `control_act` 都把观察得到的 `target` 与
+`"action":{"type":"check","checked":true}` 一起传入。只对列出 `check` 的 `check_box` 生效。
+禁用、状态不明或混合态的复选框不提供这个动作。观察后状态变了，重新观察再决定。
+
+成功时 `backend_result.checked` 给出复核后的状态。状态原本就一致时，`submitted` 和
+`backend_result.dispatched` 均为 `false`，`backend_result.no_op` 为 `true`。
+这时 control 和 MCP 回答 `effect: not_applied`、`commit_state: not_committed`。
+AT-SPI 的读写不是原子操作。派发后立即回读，确认一致再在原超时内等 20 毫秒复读。
+任一次回读失败、进入混合态、程序撤销了变更或超过期限，都返回 `effect: unknown`，不再派发。
+`details.readback` 标明哪次回读失败（`immediate` 或 `settled`）。再晚发生的变更需另行观察。
 
 原生 provider 与 `browser.cdp` 的 `key`、单次 `click` 和 `drag` 接受可选 `hold_ms`，范围 1–5000 毫秒。
 按键在按下组合键后等待，点击在按下按钮后等待，拖拽在起点按下后等待再移动；
@@ -210,9 +232,13 @@ control、MCP、即时步骤、保存工作流及原生 `desktop.linux_atspi.typ
 实测持按和间隔摘要、已派发计数、阶段及释放状态。计划时间和应用事件时间分别保留。
 即时与保存步骤按 step id 带上回执；失败回执也保留进度。回执不包含正文、字符、键码或坐标。
 
-X11 上按当前生效的布局组和锁定状态选键：Caps Lock 开着、正用第二布局时，收到的仍是所给的字符。
-当前布局没有的字符临时借用空闲键码，用完归还；helper 中途被强行结束时，由它的守护进程归还。
-打字途中布局组或锁定状态变了，剩下的字符按新状态重新选键。
+X11 上按当前生效的布局组和锁定状态选键。打字途中布局组或锁定状态变了，停止发送后续字符。
+默认 Unicode 模式遇到当前布局没有的字符，会临时借用空闲键码，期间同一显示上的其他程序也能看到这些映射。
+写入前会再次检查键码是否空闲。用完后只清除仍与借用时一致的映射，其他程序改过的键位会保留。
+检查针对 X11 核心键盘，未覆盖单独配置映射的附属键盘。
+
+helper 被强行结束时，守护进程会接手清理映射。若当时按键还没松开，按下状态可能保留。
+守护进程在安装或清理期间被强行结束，或两个进程都被强行结束时，映射可能残留。
 用 Xvfb 的独立检查：`python3 tests/linux/verify_x11_type_layout.py`。
 [待真机验收] KDE/GNOME 桌面上实际切换输入法和布局时的表现。
 
@@ -798,6 +824,10 @@ CDP 仅接受 loopback 调试地址，显式 `--browser-port` 才启用；不会
 窗口动作也可以保存为步骤（定位窗口根节点）。
 回放时列目标 → 选出唯一的应用 → observe → find → act，每次都重新定位。
 
+录制或保存勾选操作时，目标状态写在 `action` 里，例如
+`{"id":"wrap","app":{"provider":"desktop.linux_atspi","title":"设置"},"locator":{"role":"check_box","name":"自动换行"},"action":{"type":"check","checked":true}}`。
+这个步骤会设置勾选状态。步骤顶层的 `"check":{"present":true}` 只等元素出现。
+
 录制文档是 `kind: Recording`、`format: control-steps/1`；编译出的工作流只用
 `control.session.act@1` / `check@1`，声明 `desktop.input`、`desktop.observe` 权限。
 `aad run` 和 MCP `run_workflow` 都注册这个 provider。只含步骤的工作流不在会话串行锁下运行
@@ -839,7 +869,8 @@ MCP 的上传目录由服务方启动 `aad mcp --allow-input --allow-upload-dir 
 
 `execution_requirement` 按已保存的动作和原生驱动规则判断（`basis: static_contract`）。例如，Linux X11 上
 `click` 要用鼠标，可能把键盘焦点也带走。`fill` 走无障碍接口，仍要观察应用才能判断能否后台执行。
-`check` 勾选动作没有原生实现时会标为 `unsupported`，与只等待元素出现或消失的 `control.session.check@1` 不同。
+Linux X11 的 `check` 和 `select` 也走无障碍接口，预览时还不知道具体控件，`support` 为 `unknown`。
+Wayland、Windows 和 macOS 的原生勾选和组合框选择标为 `unsupported`。只等元素出现或消失的 `control.session.check@1` 没有这项提示。
 
 | 字段 | 怎么读 |
 | --- | --- |

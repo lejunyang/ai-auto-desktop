@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QAccessible>
+#include <QCheckBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -69,6 +70,13 @@ int main(int argc, char **argv) {
     QObject::connect(reset, &QPushButton::clicked, status, [status]() {
         status->setText(kStatusInitial);
         status->setAccessibleName(kStatusInitial);
+    });
+
+    auto *wrap = new QCheckBox("Wrap", &window);
+    layout->addWidget(wrap);
+    QObject::connect(wrap, &QCheckBox::toggled, status, [status](bool checked) {
+        status->setText(checked ? "wrap on" : "wrap off");
+        status->setAccessibleName(status->text());
     });
 
     window.show();

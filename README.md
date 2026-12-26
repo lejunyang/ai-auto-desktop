@@ -102,6 +102,8 @@ aad do invoke    99e160f2 --name "保存"            # 触发默认动作
 aad do click     99e160f2 --name "保存"            # 点击元素中心
 aad do click     99e160f2 --name "文件" --button right
 aad do fill      99e160f2 --role Edit --value "写入的内容"
+aad do select    99e160f2 --name "字号" --option "大"  # X11 的 GTK 3 组合框，按唯一标签选择
+aad do check     99e160f2 --name "自动换行" --checked true  # false 取消勾选，已是目标状态时保持原样
 aad do type-text 99e160f2 --role Edit --text "逐字输入"            # 默认 Unicode
 # Raw Input 应用使用 keys；字符必须能由目标键盘布局表达，IME 开启时会明确拒绝
 aad do type-text 99e160f2 --role Edit --text "aA1!" --mode keys
@@ -332,7 +334,9 @@ aad mcp --own-desktop --allow-input --allow-launch charmap.exe   # Windows：在
 - `control_wait` 反复观察一个目标，直到定位到的元素出现（`appears`）、消失（`disappears`）或达到给定 `states`（`state`），
   或 `timeout_ms` 用完（`CONTROL.WAIT_TIMEOUT`）；出现时直接返回可以 act 的 target。所有 provider 都有，多个匹配不算找到。
 - `control_act` 的动作：focus、invoke、click（可选 button、count、元素内 fraction）、fill、type_text（unicode/keys）、
-  key、scroll、hover、drag、select（列表框选项）、check（复选框、开关、单选）。drag 默认锚定同一次观察里的两端，
+  key、scroll、hover、drag、select（网页选项、Linux X11 上 GTK 3 的单选组合框）、
+  check（Linux X11 上 GTK 3 和 Qt 5 的复选框，网页还支持开关和单选）。
+  select 要传 `option`，原生组合框按 `options` 中的完整标签匹配。check 要传布尔值 `checked`。drag 默认锚定同一次观察里的两端，
   支持的 surface 可用同一节点的不同 fraction；Linux AT-SPI 另支持声明了跨资源能力的双端观察。
   浏览器页面还有 navigate（默认 http/https；本地文件目录与内部来源需服务器显式授权）、back、forward、reload，标签页的 open_tab、activate_page、close_page，
   JavaScript 对话框的 accept（prompt 可带 text）、dismiss，文件框的 upload（只能读启动时 `--allow-upload-dir` 给出的目录）。

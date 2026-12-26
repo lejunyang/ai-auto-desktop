@@ -1305,6 +1305,12 @@ impl Session {
             Operation::CollectTable { .. } => result
                 .as_ref()
                 .is_ok_and(|v| v["actions"].as_u64().is_some_and(|n| n > 0)),
+            Operation::Act {
+                action: Action::Check { .. } | Action::Select { .. },
+                ..
+            } => result
+                .as_ref()
+                .is_ok_and(|value| value["submitted"] == true),
             _ => request.mutating(),
         };
         let (data, failure, effect) = match result {
@@ -2032,11 +2038,15 @@ impl Session {
                     };
                     (background::receipt(mode, channel), seen)
                 });
+                // A control already in the desired state sent no input. A
+                // simultaneous window switch belongs in the observation only.
+                let no_op = matches!(action, Action::Check { .. } | Action::Select { .. }) && result.as_ref()
+                    .is_ok_and(|value| value["no_op"] == true && value["dispatched"] == false);
                 let value = match (result, &report) {
                     (Err(failure), Some((receipt, seen))) => return Err(failure
                         .with_detail("execution", receipt.clone())
                         .with_detail("interference", seen.to_json())),
-                    (Ok(_), Some((receipt, seen))) if context.in_background() && seen.target_took_over => {
+                    (Ok(_), Some((receipt, seen))) if !no_op && context.in_background() && seen.target_took_over => {
                         return Err(error(background::INTERRUPTED, "the action was carried out, but its window came to the front of the person's; nothing was put back")
                             .with_effect("applied")
                             .with_retryable(false)
@@ -2047,6 +2057,9 @@ impl Session {
                     (result, _) => result?,
                 };
                 let reported = |mut answer: Value| {
+                    if no_op {
+                        answer["submitted"] = json!(false);
+                    }
                     if let Some((receipt, seen)) = &report {
                         answer["execution"] = receipt.clone();
                         answer["interference"] = seen.to_json();

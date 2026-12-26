@@ -97,6 +97,11 @@ class Window:
         X.XkbLockGroup(self.display, 0x100, group)
         X.XSync(self.display, 0)
 
+    def remap(self, code, *symbols):
+        row = (c.c_ulong * len(symbols))(*symbols)
+        X.XChangeKeyboardMapping(self.display, code, len(symbols), row, 1)
+        X.XSync(self.display, 0)
+
 
 def start(text):
     deadline = time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 8_000_000_000
@@ -143,7 +148,7 @@ def main():
     # Another client changing the layout mid-way must stop the typing.
     window.lock(False, 0)
     child, received = start("a" * 400), ""
-    while len(received) < 20:
+    while len(received) < 20 and child.poll() is None:
         received += window.read(0.005)
     window.lock(True, 0)
     while child.poll() is None:
@@ -153,19 +158,38 @@ def main():
     check("a lock change stops the typing", child.returncode != 0 and set(received) == {"a"}
           and "keyboard_state_changed" in output, (child.returncode, received, output[-200:]))
 
-    # Killed while keys are lent: the guard returns them.
+    # A second client may keep the base letter and change just its Shift level.
+    # Both the helper and its guard must leave that edit intact and return the
+    # other key. Wait for that return before checking the edited key.
     window.lock(False, 0)
-    child, received = start("é" * 400), ""
-    while len(received) < 5:
-        received += window.read(0.005)
-    check("keys are lent while typing", window.keymap() != before, "map is unchanged")
-    os.killpg(child.pid, signal.SIGKILL)
-    child.wait()
-    until = time.monotonic() + 3
-    while window.keymap() != before and time.monotonic() < until:
+    for stop, edit in ((signal.SIGKILL, False), (signal.SIGTERM, True), (signal.SIGKILL, True)):
+        child, received = start("é中" * 200), ""
+        while len(received) < 5 and child.poll() is None:
+            received += window.read(0.005)
+        lent = {k: v for k, v in window.keymap().items() if k not in before}
+        assert received.startswith("é中") and len(lent) == 2, (received, lent)
+        code = next(k for k, row in lent.items() if row[0] == ord("é"))
+        expected = before.copy()
+        if edit:
+            window.remap(code, ord("é"), ord("X"))
+            expected[code] = window.keymap()[code]
+            assert expected[code][:2] == (ord("é"), ord("X")), expected[code]
+        os.killpg(child.pid, stop)
+        child.wait(timeout=3)
+        if stop == signal.SIGKILL:
+            assert child.returncode == -stop, child.returncode
+        until = time.monotonic() + 3
+        while (lent.keys() - {code}) & window.keymap().keys() and time.monotonic() < until:
+            window.read(0.05)
+        actual = window.keymap()
+        check(f"{stop.name} returns only unmodified keys (edit={edit})", actual == expected,
+              {k: (expected.get(k), actual.get(k)) for k in lent})
+        if edit:
+            window.remap(code, 0)
         window.read(0.05)
-    check("a killed helper's keys are returned", window.keymap() == before,
-          {k: v for k, v in window.keymap().items() if before.get(k) != v})
+    code, received, output = typed(window, "é中")
+    check("fresh typing after cleanup", code == 0 and received == "é中" and window.keymap() == before,
+          (code, received, output[-200:]))
     print(f"{len(failures)} failed")
     return 1 if failures else 0
 

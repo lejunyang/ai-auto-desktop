@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 mod cross_resource;
+mod selection;
+#[doc(hidden)]
+pub use selection::Combo;
 mod timed_click;
 mod timed_drag;
 mod timed_scroll;
@@ -38,6 +41,7 @@ const MAX_CANDIDATE_SUMMARIES: usize = 10;
 const MAX_WITHIN_CONTAINERS: usize = 8;
 const WRITE_ACTIONS: &[&str] = &[
     "activate",
+    "check",
     "close_window",
     "collapse",
     "drag",
@@ -51,6 +55,7 @@ const WRITE_ACTIONS: &[&str] = &[
     "pointer_click",
     "pointer_gesture",
     "restore",
+    "select",
     "set_text",
     "secret_input",
     "toggle",
@@ -234,6 +239,24 @@ pub trait AtspiBackend: Send + Sync {
     ) -> BTreeMap<usize, X11WindowBinding> {
         BTreeMap::new()
     }
+    /// Only qualifying, complete combo subtrees may expose select.
+    #[doc(hidden)]
+    fn observed_combos(
+        &self,
+        _snapshot: &BackendSnapshot,
+        _deadline: Instant,
+    ) -> Result<BTreeMap<usize, Combo>, AutomationError> {
+        Ok(BTreeMap::new())
+    }
+    #[doc(hidden)]
+    fn select_option(
+        &self,
+        _combo: &Combo,
+        _index: usize,
+        _deadline: Instant,
+    ) -> Result<Value, AutomationError> {
+        Err(selection::unavailable())
+    }
     fn read_table(
         &self,
         _target: &NativeRef,
@@ -348,6 +371,21 @@ pub trait AtspiBackend: Send + Sync {
         deadline: Instant,
     ) -> Result<Value, AutomationError> {
         self.named_action(target, name, deadline)
+    }
+    /// Recheck the observed state at dispatch and confirm the requested state
+    /// on the same accessible. A generic activation cannot supply this contract.
+    fn set_checked(
+        &self,
+        _target: &NativeRef,
+        _verb: &str,
+        _observed: bool,
+        _checked: bool,
+        _deadline: Instant,
+    ) -> Result<Value, AutomationError> {
+        Err(driver_error(
+            "DRIVER.ACTION_UNSUPPORTED",
+            "setting a checkbox state is unavailable",
+        ))
     }
     fn set_text(
         &self,
@@ -700,6 +738,7 @@ struct Record {
     public: Value,
     handles: BTreeMap<String, NativeRef>,
     x11_windows: BTreeMap<String, X11WindowBinding>,
+    combos: BTreeMap<String, Combo>,
     fingerprints: BTreeMap<String, String>,
     members: BTreeSet<String>,
     application_selector: Map<String, Value>,
@@ -885,7 +924,8 @@ impl AtspiProvider {
                     200000,
                     "max_characters",
                 )? as usize;
-                let (_, _, node, native) = self.fresh_target(args, deadline, false, false)?;
+                let (_, _, node, native) =
+                    self.fresh_target(args, deadline, "read_table", false)?;
                 if node["states"]["protected"] != false
                     || node["provenance"]["scope_context"] == true
                 {
@@ -1140,6 +1180,12 @@ impl AtspiProvider {
                 "backend exceeded the requested node limit",
             ));
         }
+        let mut eligible = if raw.truncated {
+            BTreeMap::new()
+        } else {
+            self.backend.observed_combos(&raw, deadline)?
+        };
+        let mut combos = BTreeMap::new();
         let mut observed_windows = match pinned {
             None => self.backend.observe_x11_windows(&mut raw, deadline),
             // The running helper rechecks the pinned XID and geometry before
@@ -1225,16 +1271,21 @@ impl AtspiProvider {
                 states.insert("protected".into(), Value::Bool(true));
                 provenance.insert("value_redacted".into(), Value::Bool(true));
             }
+            let combo = eligible
+                .remove(&index)
+                .filter(|combo| member && !protected && combo.target == item.native);
             let actions = item
                 .actions
                 .into_iter()
-                .filter(|_| member)
+                .filter(|action| member && action != "select")
+                .chain(combo.as_ref().map(|_| "select".to_string()))
                 .filter(|action| WRITE_ACTIONS.contains(&action.as_str()))
                 .filter(|action| {
                     !protected
                         || !matches!(
                             action.as_str(),
                             "pointer_click"
+                                | "check"
                                 | "pointer_gesture"
                                 | "drag"
                                 | "key_chord"
@@ -1246,7 +1297,7 @@ impl AtspiProvider {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let node = json!({
+            let mut node = json!({
                 "node_id": node_id,
                 "parent_id": parent_id,
                 "role": role,
@@ -1259,6 +1310,10 @@ impl AtspiProvider {
                 "actions": actions,
                 "provenance": provenance,
             });
+            if let Some(combo) = combo {
+                combo.publish(&mut node);
+                combos.insert(node_id.clone(), combo);
+            }
             handles.insert(node_id.clone(), item.native);
             fingerprints.insert(node_id, fingerprint(&node));
             nodes.push(node);
@@ -1298,6 +1353,7 @@ impl AtspiProvider {
         let record = Record {
             public,
             handles,
+            combos,
             x11_windows,
             fingerprints,
             members,
@@ -1471,13 +1527,27 @@ impl AtspiProvider {
         &self,
         args: &Map<String, Value>,
         deadline: Instant,
-        pin_invoke_name: bool,
+        action: &str,
         pin_x11_window: bool,
     ) -> Result<(Record, String, Value, NativeRef), AutomationError> {
         let record = self.observed_record(args)?;
         // Reject invalid observed references before asking the backend for a
         // fresh tree. Both checks use the same identity/fingerprint rules.
         let (observed_id, observed, _) = Self::revalidate_target(args, &record, &record, deadline)?;
+        if action == "select" {
+            record
+                .combos
+                .get(&observed_id)
+                .ok_or_else(selection::unavailable)?
+                .index(args["option"].as_str().expect("validated option"))
+                .map_err(|error| error.with_detail("layer", json!("option")))?;
+        }
+        if action == "check" && checkbox_target(&observed).is_none() {
+            return Err(driver_error(
+                "DRIVER.ACTION_UNSUPPORTED",
+                "check requires an observed checkbox with a known state",
+            ));
+        }
         let fresh = self.capture_scoped(
             &record.application_selector,
             record.max_depth,
@@ -1492,7 +1562,7 @@ impl AtspiProvider {
         }
         // On a Chromium checkbox the default action can reverse while the
         // object, role and locator all remain identical.
-        if pin_invoke_name {
+        if action == "invoke" {
             let before = observed["provenance"]["native_invoke_name"].as_str();
             let after = resolved["provenance"]["native_invoke_name"].as_str();
             let role_specific = |name| matches!(name, Some("jump" | "check" | "uncheck"));
@@ -1501,6 +1571,16 @@ impl AtspiProvider {
                     "the observed native activation changed before dispatch",
                 ));
             }
+        }
+        if action == "select" && record.combos.get(&observed_id) != fresh.combos.get(&fresh_id) {
+            return Err(stale(
+                "combo, options or selection changed after observation",
+            ));
+        }
+        // A change even *to* the requested state makes the observation stale.
+        // Only the original, still-current state can authorize a no-op or write.
+        if action == "check" && checkbox_target(&observed) != checkbox_target(&resolved) {
+            return Err(stale("checkbox state or action changed after observation"));
         }
         Ok((fresh, fresh_id, resolved, native))
     }
@@ -1515,7 +1595,8 @@ impl AtspiProvider {
         let observed = self.observed_record(args)?;
         let (_, observed_node, _) = Self::revalidate_target(args, &observed, &observed, deadline)?;
         check_secret_target(&observed_node)?;
-        let (fresh, fresh_id, node, native) = self.fresh_target(args, deadline, false, false)?;
+        let (fresh, fresh_id, node, native) =
+            self.fresh_target(args, deadline, "secret_input", false)?;
         check_secret_target(&node)?;
         remaining(deadline, false)?;
         let result = self.backend.secret_input(&native, text, deadline);
@@ -1545,6 +1626,8 @@ impl AtspiProvider {
             allowed.push("text");
         }
         match action {
+            "check" => allowed.push("checked"),
+            "select" => allowed.push("option"),
             "type_text" => allowed.extend(["mode", "input_timing"]),
             "pointer_click" => allowed.extend(["button", "position"]),
             "pointer_gesture" => allowed.extend([
@@ -1572,6 +1655,18 @@ impl AtspiProvider {
             _ => {}
         }
         only_keys(args, &allowed)?;
+        if action == "select"
+            && !args
+                .get("option")
+                .and_then(Value::as_str)
+                .is_some_and(selection::valid_label)
+        {
+            return Err(invalid("select requires a nonblank option label up to 1024 characters without control characters"));
+        }
+        let checked = args.get("checked").and_then(Value::as_bool);
+        if action == "check" && checked.is_none() {
+            return Err(invalid("check requires a boolean checked"));
+        }
         let (type_timing, timing) = match action {
             "type_text" => (
                 args.get("input_timing")
@@ -1696,7 +1791,7 @@ impl AtspiProvider {
             || !modifiers.is_empty()
             || timing.is_some();
         let (fresh, fresh_id, node, native) =
-            self.fresh_target(args, deadline, action == "invoke", pin_x11_window)?;
+            self.fresh_target(args, deadline, action, pin_x11_window)?;
         let available = node["actions"].as_array().expect("normalized action array");
         if !available.iter().any(|value| value == action) {
             self.backend.check_action_support(action, deadline)?;
@@ -1933,6 +2028,28 @@ impl AtspiProvider {
             dispatched = timing.is_none() && drag_timing.is_none();
             match action {
                 "focus" => self.backend.focus(&native, window.as_ref(), deadline),
+                "select" => {
+                    dispatched = false;
+                    let combo = fresh
+                        .combos
+                        .get(&fresh_id)
+                        .ok_or_else(selection::unavailable)?;
+                    let index = combo.index(args["option"].as_str().expect("validated option"))?;
+                    self.backend.select_option(combo, index, deadline)
+                }
+                "check" => {
+                    // This backend distinguishes failures before DoAction from
+                    // an unconfirmed result after it, including for a no-op.
+                    dispatched = false;
+                    let (verb, observed) = checkbox_target(&node).expect("revalidated checkbox");
+                    self.backend.set_checked(
+                        &native,
+                        verb,
+                        observed,
+                        checked.expect("parsed checked"),
+                        deadline,
+                    )
+                }
                 "invoke" => match node["provenance"]["native_invoke_name"].as_str() {
                     Some(name) => self.backend.invoke_named(&native, name, deadline),
                     None => self.backend.invoke(&native, deadline),
@@ -2292,7 +2409,8 @@ impl AtspiProvider {
         args: &Map<String, Value>,
         deadline: Instant,
     ) -> Result<(Vec<u8>, Map<String, Value>), AutomationError> {
-        let (fresh, fresh_id, node, native) = self.fresh_target(args, deadline, false, false)?;
+        let (fresh, fresh_id, node, native) =
+            self.fresh_target(args, deadline, "capture", false)?;
         let expanded = self.private_window_record(&fresh, &fresh_id, "capture", deadline)?;
         let (visibility, visibility_id) = expanded
             .as_ref()
@@ -2909,6 +3027,21 @@ fn bounded_text(value: Option<&Value>, non_empty: bool) -> Result<&str, Automati
         return Err(invalid("text is outside the allowed range"));
     }
     Ok(value)
+}
+
+fn checkbox_target(node: &Value) -> Option<(&str, bool)> {
+    if node["role"] != "check_box"
+        || !node["actions"]
+            .as_array()?
+            .iter()
+            .any(|action| action == "check")
+    {
+        return None;
+    }
+    Some((
+        node["provenance"]["native_action_name"].as_str()?,
+        node["states"]["checked"].as_bool()?,
+    ))
 }
 
 fn check_secret_target(node: &Value) -> Result<(), AutomationError> {
@@ -4085,6 +4218,20 @@ fn manifest_document() -> Value {
             ),
         );
     }
+    actions.insert("select".into(), contract(
+        "按完整的已观察标签选择 X11 GTK 3 组合框中唯一可用的选项，不打开菜单。",
+        "idempotent", "modify", "medium", &["desktop.observe", "desktop.input"],
+        json!({"type":"object", "required":["target","locator","option"], "additionalProperties":false,
+            "properties":{"target":target_schema(), "locator":locator_schema(), "option":{"type":"string","minLength":1,"maxLength":selection::MAX_OPTION}}}),
+        write_output(), true, true,
+    ));
+    actions.insert("check".into(), contract(
+        "复核 X11 上 GTK 3 或 Qt 5 复选框的已观察状态，按需执行一次 AT-SPI 动作并回读。",
+        "idempotent", "modify", "medium", &["desktop.observe", "desktop.input"],
+        json!({"type":"object", "required":["target","locator","checked"], "additionalProperties":false,
+            "properties":{"target":target_schema(), "locator":locator_schema(), "checked":{"type":"boolean"}}}),
+        write_output(), true, true,
+    ));
     for (name, description, min_length) in [
         (
             "set_text",
@@ -4337,6 +4484,8 @@ mod tests {
         secret_editable: bool,
         secret_loses_protection: bool,
         secret_failure: bool,
+        checkbox: Option<[Option<bool>; 2]>,
+        combo: Option<&'static str>,
         hit_chain: u8,
         path_supported: bool,
         scroll_supported: bool,
@@ -4454,6 +4603,18 @@ mod tests {
                 ]),
             };
             if object_path == "/org/a11y/save" {
+                if self.combo.is_some() {
+                    node.role = "combo_box".into();
+                }
+                if let Some(states) = self.checkbox {
+                    let fresh = self.captures.load(Ordering::SeqCst) > 1;
+                    node.role = "check box".into();
+                    node.actions.push("check".into());
+                    node.states
+                        .insert("checked".into(), states[usize::from(fresh)]);
+                    node.provenance
+                        .insert("native_action_name".into(), json!("click"));
+                }
                 if let Some((description, value)) = &self.scroll_metadata {
                     node.description = description.clone();
                     node.value = value.clone();
@@ -4552,6 +4713,59 @@ mod tests {
     }
 
     impl AtspiBackend for FakeBackend {
+        fn observed_combos(
+            &self,
+            snapshot: &BackendSnapshot,
+            _: Instant,
+        ) -> Result<BTreeMap<usize, Combo>, AutomationError> {
+            let Some(case) = self.combo else {
+                return Ok(BTreeMap::new());
+            };
+            let native = |path: &str| NativeRef {
+                bus_name: ":1.42".into(),
+                object_path: path.into(),
+            };
+            let mut combo = Combo {
+                process_id: 4242,
+                parents: vec![native("/frame"), native("/org/a11y/app")],
+                target: snapshot.nodes[0].native.clone(),
+                menu: native("/menu"),
+                rows: ["Small", "Large", "Repeat", "Repeat", "Disabled"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| selection::Row {
+                        native: native(&format!("/item/{i}")),
+                        label: (*name).into(),
+                        enabled: i < 3,
+                    })
+                    .collect(),
+                current: native("/item/0"),
+            };
+            if self.captures.load(Ordering::SeqCst) > 1 {
+                match case {
+                    "selection" => combo.current = native("/item/1"),
+                    "new_item" => combo.rows[1].native = native("/replacement"),
+                    "moved" => combo.parents[0] = native("/other_frame"),
+                    "disabled" => combo.rows[1].enabled = false,
+                    "order" => combo.rows.swap(0, 1),
+                    "new_duplicate" => combo.rows[4].label = "Large".into(),
+                    "popup" => return Ok(BTreeMap::new()),
+                    _ => {}
+                }
+            }
+            Ok(BTreeMap::from([(0, combo)]))
+        }
+        fn select_option(
+            &self,
+            combo: &Combo,
+            index: usize,
+            _: Instant,
+        ) -> Result<Value, AutomationError> {
+            assert_eq!(combo.rows[index].label, "Large");
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"selected":"Large","dispatched":true}))
+        }
+
         fn observe_x11_windows(
             &self,
             snapshot: &mut BackendSnapshot,
@@ -5579,6 +5793,8 @@ mod tests {
             "key_chord",
             "set_text",
             "type_text",
+            "check",
+            "select",
             "toggle",
             "expand",
             "collapse",
@@ -6708,6 +6924,99 @@ mod tests {
         );
         let error = provider.invoke("desktop.linux_atspi.find@1", json!({"snapshot_id": snapshot["snapshot_id"], "revision": snapshot["revision"], "locator": locator()}), Some(Duration::from_secs(2))).unwrap_err();
         assert_eq!(error.code, "DRIVER.SNAPSHOT_TRUNCATED");
+    }
+
+    #[test]
+    fn select_requires_a_unique_enabled_observed_label_and_same_ordered_rows() {
+        for (case, option, expected) in [
+            ("same", "Large", ""),
+            ("same", "Missing", "DRIVER.NOT_FOUND"),
+            ("same", "Repeat", "DRIVER.AMBIGUOUS"),
+            ("same", "Disabled", "DRIVER.ACTION_UNSUPPORTED"),
+            ("same", "   ", "DRIVER.INVALID_REQUEST"),
+            ("selection", "Large", "DRIVER.STALE_SNAPSHOT"),
+            ("new_item", "Large", "DRIVER.STALE_SNAPSHOT"),
+            ("new_duplicate", "Large", "DRIVER.STALE_SNAPSHOT"),
+            ("moved", "Large", "DRIVER.STALE_SNAPSHOT"),
+            ("disabled", "Large", "DRIVER.STALE_SNAPSHOT"),
+            ("order", "Large", "DRIVER.STALE_SNAPSHOT"),
+            ("popup", "Large", "DRIVER.STALE_SNAPSHOT"),
+        ] {
+            let backend = Arc::new(FakeBackend {
+                combo: Some(case),
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            assert_eq!(snapshot["nodes"][0]["options"][1], "Large");
+            let mut args = json!({"target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n0"},
+              "locator":{"role":"combo_box","name":"Save"},"option":option});
+            let select = |args| {
+                provider.invoke(
+                    "desktop.linux_atspi.select@1",
+                    args,
+                    Some(Duration::from_secs(2)),
+                )
+            };
+            args["target"]["revision"] = json!(999);
+            if !option.trim().is_empty() {
+                assert_eq!(
+                    select(args.clone()).unwrap_err().code,
+                    "DRIVER.STALE_SNAPSHOT"
+                );
+            }
+            args["target"]["revision"] = snapshot["revision"].clone();
+            let result = select(args);
+            if expected.is_empty() {
+                assert_eq!(result.unwrap()["backend_result"]["selected"], "Large");
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, expected, "{case}");
+                assert_eq!(err.effect, "not_applied");
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn check_requires_a_boolean_and_the_same_known_state_in_both_snapshots() {
+        for (states, code) in [
+            ([None, Some(false)], "DRIVER.ACTION_UNSUPPORTED"),
+            ([Some(false), None], "DRIVER.STALE_SNAPSHOT"),
+            ([Some(false), Some(true)], "DRIVER.STALE_SNAPSHOT"),
+            ([Some(true), Some(false)], "DRIVER.STALE_SNAPSHOT"),
+        ] {
+            let backend = Arc::new(FakeBackend {
+                checkbox: Some(states),
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            assert_eq!(snapshot["nodes"][0]["role"], "check_box");
+            let mut args = json!({
+                "target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n0"},
+                "locator":{"name":"Save"}
+            });
+            let check = |args| {
+                provider
+                    .invoke(
+                        "desktop.linux_atspi.check@1",
+                        args,
+                        Some(Duration::from_secs(2)),
+                    )
+                    .unwrap_err()
+            };
+            assert_eq!(check(args.clone()).code, "DRIVER.INVALID_REQUEST");
+            args["checked"] = json!("false");
+            assert_eq!(check(args.clone()).code, "DRIVER.INVALID_REQUEST");
+            assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
+            args["checked"] = json!(true);
+            let err = check(args);
+            assert_eq!(err.code, code);
+            assert_eq!(err.effect, "not_applied");
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]

@@ -162,6 +162,8 @@ impl Flavor {
             "click" => "pointer_click",
             "fill" if matches!(self, Flavor::Linux) => "set_text",
             "fill" => "set_value",
+            "check" if self.x11() => "check",
+            "select" if self.x11() => "select",
             "type_text" => "type_text",
             "secret_input" => "secret_input",
             "key" => "key_chord",
@@ -270,9 +272,13 @@ fn windows_background_input(
 
 /// Background rule once Windows' control-specific input has been considered.
 /// Passing this still requires an observed application and control.
-pub(crate) fn background_action(action: &Action) -> std::result::Result<(), Reason> {
+pub(crate) fn background_action(
+    flavor: Flavor,
+    action: &Action,
+) -> std::result::Result<(), Reason> {
     match action {
         Action::Fill { .. } | Action::Invoke {} => Ok(()),
+        Action::Check { .. } | Action::Select { .. } if flavor.x11() => Ok(()),
         Action::Focus {} | Action::Activate {} | Action::Restore {} => {
             Err(Reason::RequiresForeground)
         }
@@ -666,7 +672,7 @@ impl Backend for NativeBackend {
                 return Ok(channel);
             }
         }
-        background_action(action)?;
+        background_action(self.flavor, action)?;
         let role = node["role"].as_str().unwrap_or_default();
         let known = match self.flavor {
             Flavor::Windows => {
@@ -697,6 +703,22 @@ impl Backend for NativeBackend {
                         .as_str()
                         .is_some_and(|version| version.starts_with("3."));
                 match action {
+                    Action::Select { .. } => {
+                        gtk3 && role == "combo_box"
+                            && node["states"]["expanded"] == false
+                            && node["states"]["editable"] == false
+                            && node["options"].is_array()
+                    }
+                    Action::Check { .. } => {
+                        let qt5 = toolkit == Some("Qt")
+                            && node["provenance"]["toolkit_version"]
+                                .as_str()
+                                .is_some_and(|version| version.starts_with("5."));
+                        (gtk3 || qt5)
+                            && role == "check_box"
+                            && node["states"]["checked"].is_boolean()
+                            && node["states"]["expandable"] == false
+                    }
                     Action::Fill { .. } if gtk3 || toolkit == Some("Qt") => true,
                     // A combo box is a button too, and its open list takes the
                     // keys the person types elsewhere.
@@ -1067,6 +1089,8 @@ impl Backend for NativeBackend {
             }
         };
         match action {
+            Action::Select { option } => set("option", json!(option)),
+            Action::Check { checked } => set("checked", json!(checked)),
             Action::Fill { value } => set(
                 if matches!(self.flavor, Flavor::Linux) {
                     "text"
@@ -1190,7 +1214,9 @@ impl Backend for NativeBackend {
             _ => {}
         }
         let mut result = self.invoke_controlled(native, args, context)?;
-        if action.has_input_timing() {
+        if action.has_input_timing()
+            || matches!(action, Action::Check { .. } | Action::Select { .. })
+        {
             return Ok(result["backend_result"].take());
         }
         Ok(result)

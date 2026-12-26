@@ -8,6 +8,11 @@ param(
 # Run alone on an authorized interactive X11 desktop. This fixture independently
 # measures delivered events. Only synthetic status and timing leave its process.
 $ErrorActionPreference = 'Stop'
+# Match the XTest helper's session check before waiting for any Qt events.
+# DISPLAY alone can also refer to XWayland.
+if (-not $BuildOnly -and ($env:XDG_SESSION_TYPE -cne 'x11' -or [string]::IsNullOrEmpty($env:DISPLAY))) {
+    throw 'Qt cancellation verification requires a native X11 session with XDG_SESSION_TYPE=x11 and a nonempty DISPLAY.'
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 if (-not $BuildDirectory) {
     $BuildDirectory = Join-Path ([IO.Path]::GetTempPath()) ('aad-qt-cancel-' + [guid]::NewGuid().ToString('N'))

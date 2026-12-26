@@ -9,6 +9,20 @@ static void RequireWindow(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+// Interrupt a caller that clears the key itself, before it can tell its guard.
+// A stale guard would later clear the next user's identical mapping.
+static KeyCode watch_key = 0;
+static int KillAfterClear(Display *display) {
+    XSetAfterFunction(display, nullptr);
+    int width = 0;
+    KeySym *row = XGetKeyboardMapping(display, watch_key, 1, &width);
+    if (!row || width == 0) _exit(2);
+    if (row[0] == NoSymbol) kill(getpid(), SIGKILL);
+    XFree(row);
+    XSetAfterFunction(display, KillAfterClear);
+    return 0;
+}
+
 int main() {
     try {
         setenv("XDG_SESSION_TYPE", "x11", 1);
@@ -138,6 +152,46 @@ int main() {
             return result;
         };
         const auto before = keyboard_map();
+        // Two requests can plan the very same spare before either installs it.
+        // A rejected request must not return the first request's key, even
+        // when the symbol it wanted was identical.
+        {
+            PhysicalMap map(display);
+            XkbStateRec state{};
+            RequireWindow(map.value && XkbGetState(display, XkbUseCoreKbd, &state) == Success,
+                          "keyboard state unavailable");
+            const auto plan = BuildKeyPlan(display, {U'汉'}, map.value, state, ShiftKey(map.value, state));
+            RequireWindow(plan && plan->lent.size() == 1, "no spare for the fixture");
+            const auto worker = fork();
+            RequireWindow(worker >= 0, "fork failed");
+            if (worker == 0) {
+                close(ConnectionNumber(display));
+                Display *caller = XOpenDisplay(nullptr);
+                if (!caller) _exit(2);
+                LentKeys keys(caller, plan->lent);
+                if (!keys.Install()) _exit(3);
+                watch_key = plan->lent[0].keycode;
+                XSetAfterFunction(caller, KillAfterClear);
+                if (!keys.Restore()) _exit(4);
+                // With cleanup delegated, the caller makes no X requests.
+                kill(getpid(), SIGKILL);
+                _exit(5);
+            }
+            int status = 0;
+            RequireWindow(waitpid(worker, &status, 0) == worker && WIFSIGNALED(status) &&
+                          WTERMSIG(status) == SIGKILL && keyboard_map() == before,
+                          "caller did not die just after cleanup");
+            LentKeys first(display, plan->lent), stale(display, plan->lent);
+            RequireWindow(first.Install(), "first request could not borrow a key");
+            const auto borrowed = keyboard_map();
+            usleep(400'000); // longer than the guard's last-stroke grace period
+            RequireWindow(borrowed == keyboard_map(), "old guard cleared a later request's key");
+            const bool installed = stale.Install();
+            stale.Restore();
+            const bool intact = borrowed != before && borrowed == keyboard_map();
+            RequireWindow(first.Restore() && before == keyboard_map(), "first request did not restore its key");
+            RequireWindow(!installed && intact, "stale plan claimed another request's key");
+        }
         const std::string nonce = "0123456789abcdef0123456789abcdef";
         const std::string ack = "ack " + nonce + " 0\n";
         for (bool physical : {false, true}) {
@@ -175,6 +229,45 @@ int main() {
                       "typing dispatched without a client event processing protocol");
         Atom ping = XInternAtom(display, "_NET_WM_PING", False);
         RequireWindow(XSetWMProtocols(display, target, &ping, 1), "could not advertise ping protocol");
+        // Timed typing suppresses repeat while a key is held. Toggling the
+        // core repeat control also marks the key as explicitly configured.
+        auto repeat_settings = [&] {
+            auto map = XkbGetMap(display, XkbAllMapComponentsMask, XkbUseCoreKbd);
+            XKeyboardState keyboard{};
+            RequireWindow(map && map->server && map->server->c_explicit &&
+                          XGetKeyboardControl(display, &keyboard), "cannot read repeat settings");
+            const auto *flags = map->server->c_explicit;
+            std::vector<unsigned char> result(flags + map->min_key_code, flags + map->max_key_code + 1);
+            XkbFreeKeyboard(map, XkbAllComponentsMask, True);
+            result.insert(result.end(), std::begin(keyboard.auto_repeats), std::end(keyboard.auto_repeats));
+            return result;
+        };
+        // A symbol-free key may have repeat disabled without an explicit flag.
+        // This client's setting must survive the borrow and return.
+        PhysicalMap controls(display);
+        XkbStateRec state{};
+        RequireWindow(controls.value && XkbGetState(display, XkbUseCoreKbd, &state) == Success &&
+                      XkbGetControls(display, XkbPerKeyRepeatMask, controls.value) == Success,
+                      "could not read repeat controls");
+        const auto spares = BuildKeyPlan(display, {U'汉', U'文'}, controls.value, state, ShiftKey(controls.value, state));
+        RequireWindow(spares && spares->lent.size() == 2, "expected two spare keys");
+        const KeyCode reserved = spares->lent.front().keycode;
+        controls.value->ctrls->per_key_repeat[reserved / 8] &= ~(1 << (reserved % 8));
+        RequireWindow(XkbSetControls(display, XkbPerKeyRepeatMask, controls.value), "could not disable repeat");
+        const auto original_repeat = repeat_settings();
+        const std::string plan = "2 1 1 0 60 0 27721";
+        const auto timed = invoke({"timed-type", "--mode", "unicode", "--anchor-token", nonce,
+                                   "--text-event-barrier", "required", "--text-confirmation-ack", "required"},
+                                  false, [&](const XEvent &event) {
+            if (event.type != ClientMessage || event.xclient.window != target) return;
+            XEvent reply = event;
+            reply.xclient.window = root;
+            XSendEvent(display, root, False, SubstructureNotifyMask, &reply);
+            XFlush(display);
+        }, "text 3\n汉plan " + std::to_string(plan.size()) + "\n" + plan + "ack " + nonce + " 0 250\n");
+        RequireWindow(timed.code == 0 && timed.presses == 1 && timed.releases == 1 &&
+                      keyboard_map() == before && repeat_settings() == original_repeat,
+                      "timed Unicode typing changed the keymap or repeat settings");
         const auto wrong_reply = invoke(barrier_args, false, [&](const XEvent &event) {
             if (event.type != ClientMessage || event.xclient.window != target) return;
             XEvent reply = event;

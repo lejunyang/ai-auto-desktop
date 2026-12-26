@@ -23,6 +23,7 @@ use zbus::blocking::{connection, Connection, Proxy};
 
 mod actions;
 mod anchored_helper;
+mod combo;
 mod coordinates;
 mod drag_between;
 mod drag_path;
@@ -239,7 +240,7 @@ fn capture_issue(reasons: &mut Vec<Value>, issue: Value) {
     }
 }
 
-fn pointer_state_allows_input(states: Option<atspi::StateSet>) -> bool {
+fn visible_and_enabled(states: Option<atspi::StateSet>) -> bool {
     states.is_some_and(|states| {
         [
             State::Enabled,
@@ -250,6 +251,28 @@ fn pointer_state_allows_input(states: Option<atspi::StateSet>) -> bool {
         .into_iter()
         .all(|state| states.contains(state))
     })
+}
+
+/// Embedded processes share the tree but not the root's toolkit or PID.
+/// Qt 5 reports empty attributes on a QCheckBox. A failed read is different.
+fn checkbox_verb(
+    application: &Map<String, Value>,
+    bus: &str,
+    attributes: Option<&std::collections::HashMap<String, String>>,
+) -> Option<&'static str> {
+    let attributes = attributes?;
+    if application.get("bus_name")? != bus || table::protected_attributes(attributes) {
+        return None;
+    }
+    let version = application.get("toolkit_version")?.as_str()?;
+    match (
+        application.get("toolkit_name")?.as_str()?,
+        attributes.get("toolkit").map(String::as_str),
+    ) {
+        ("gtk", Some("gtk")) if version.starts_with("3.") => Some("click"),
+        ("Qt", None | Some("Qt")) if version.starts_with("5.") => Some("Toggle"),
+        _ => None,
+    }
 }
 
 /// The name libatspi (and ATK) gives a numeric role, which is what
@@ -1067,7 +1090,6 @@ impl LinuxBackend {
         let description = (!redact_grid && purpose == CapturePurpose::Observation)
             .then(|| zbus::block_on(accessible.description()).ok())
             .flatten();
-        let attributes = attributes.unwrap_or_default();
         let bounds = if interfaces.contains(Interface::Component) {
             self.component_proxy(&target)
                 .and_then(|proxy| {
@@ -1165,7 +1187,7 @@ impl LinuxBackend {
             .get("process_id")
             .and_then(Value::as_u64)
             .filter(|value| *value > 0 && *value <= u32::MAX as u64);
-        let pointer_interactive = pointer_state_allows_input(states);
+        let pointer_interactive = visible_and_enabled(states);
         let fully_interactive =
             pointer_interactive && states.is_some_and(|states| states.contains(State::Focusable));
         // Qt Quick can report hidden states for its actual focused text input.
@@ -1241,6 +1263,24 @@ impl LinuxBackend {
             }
         }
         let gtk3 = toolkit == Some("gtk") && toolkit_version.starts_with("3.");
+        let check_verb = if native_role == atspi::Role::CheckBox
+            && role == "check_box"
+            && !protected
+            && process_id.is_some()
+            && states.and_then(actions::checkbox_state).is_some()
+            && !crate::wayland_portal::is_wayland_session()
+            && std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+        {
+            checkbox_verb(application, &target.bus_name, attributes.as_ref().ok()).filter(|verb| {
+                actions::checkbox_action(&action_metadata)
+                    .is_some_and(|action| action.name == *verb)
+            })
+        } else {
+            None
+        };
+        if check_verb.is_some() {
+            actions.push("check".into());
+        }
         if gtk3
             && matches!(role.as_str(), "check_box" | "toggle_button")
             && states.is_some()
@@ -1263,7 +1303,7 @@ impl LinuxBackend {
             actions.extend(["expand".into(), "collapse".into()]);
         }
         let state_value = |state| states.map(|set| set.contains(state));
-        let states = BTreeMap::from_iter([
+        let mut states_map = BTreeMap::from_iter([
             ("enabled".into(), state_value(State::Enabled)),
             ("visible".into(), state_value(State::Visible)),
             ("showing".into(), state_value(State::Showing)),
@@ -1272,18 +1312,41 @@ impl LinuxBackend {
             ("editable".into(), state_value(State::Editable)),
             ("sensitive".into(), state_value(State::Sensitive)),
             ("protected".into(), Some(protected)),
-            ("checked".into(), state_value(State::Checked)),
+            (
+                "checked".into(),
+                states
+                    .filter(|set| {
+                        native_role != atspi::Role::CheckBox || !set.contains(State::Indeterminate)
+                    })
+                    .map(|set| set.contains(State::Checked)),
+            ),
             ("expandable".into(), state_value(State::Expandable)),
             ("expanded".into(), state_value(State::Expanded)),
             ("selectable".into(), state_value(State::Selectable)),
             ("selected".into(), state_value(State::Selected)),
         ]);
+        // Internal only. STATE_NAMES deliberately omits this predicate.
+        if gtk3
+            && matches!(
+                native_role,
+                atspi::Role::ComboBox | atspi::Role::Menu | atspi::Role::MenuItem
+            )
+        {
+            let safe = states.is_some_and(|s| combo::qualifies(native_role, s, child_count))
+                && attributes.as_ref().is_ok_and(combo::gtk_attributes)
+                && (native_role != atspi::Role::ComboBox
+                    || (interfaces.contains(Interface::Selection)
+                        && !interfaces.contains(Interface::EditableText)));
+            states_map.insert("combo_member".into(), Some(safe));
+        }
         let native_actions = action_metadata
             .iter()
             .enumerate()
             .map(|(index, action)| json!({"index": index, "name": action.name, "localized_name": action.localized_name, "description": action.description, "key_binding": action.keybinding}))
             .collect::<Vec<_>>();
-        let native_action_name = if actions.contains(&"toggle".to_string()) {
+        let native_action_name = if check_verb.is_some() {
+            check_verb
+        } else if actions.contains(&"toggle".to_string()) {
             Some("click")
         } else if actions.contains(&"expand".to_string())
             || actions.contains(&"collapse".to_string())
@@ -1301,8 +1364,8 @@ impl LinuxBackend {
                 name,
                 description,
                 value,
-                attributes: attributes.into_iter().collect(),
-                states,
+                attributes: attributes.unwrap_or_default().into_iter().collect(),
+                states: states_map,
                 bounds,
                 actions,
                 provenance: Map::from_iter([
@@ -1621,6 +1684,34 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<Value, AutomationError> {
         self.invoke_canonical(target, name, deadline)
+    }
+
+    fn observed_combos(
+        &self,
+        snapshot: &BackendSnapshot,
+        deadline: Instant,
+    ) -> Result<BTreeMap<usize, super::Combo>, AutomationError> {
+        self.gtk_combos(snapshot, deadline)
+    }
+
+    fn select_option(
+        &self,
+        combo: &super::Combo,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<Value, AutomationError> {
+        self.select_gtk_option(combo, index, deadline)
+    }
+
+    fn set_checked(
+        &self,
+        target: &NativeRef,
+        verb: &str,
+        observed: bool,
+        checked: bool,
+        deadline: Instant,
+    ) -> Result<Value, AutomationError> {
+        self.set_checkbox_state(target, verb, observed, checked, deadline)
     }
 
     fn set_text(
@@ -4837,6 +4928,30 @@ mod capture_tests {
     }
 
     #[test]
+    fn checkbox_requires_the_verified_application_and_its_own_bus() {
+        let app = |toolkit: &str, version: &str| {
+            Map::from_iter([
+                ("bus_name".into(), json!(":1.3")),
+                ("toolkit_name".into(), json!(toolkit)),
+                ("toolkit_version".into(), json!(version)),
+            ])
+        };
+        let empty = std::collections::HashMap::new();
+        let gtk = std::collections::HashMap::from([("toolkit".into(), "gtk".into())]);
+        let qt5 = app("Qt", "5.15");
+        assert_eq!(checkbox_verb(&qt5, ":1.3", Some(&empty)), Some("Toggle"));
+        assert_eq!(checkbox_verb(&qt5, ":1.4", Some(&empty)), None);
+        assert_eq!(checkbox_verb(&qt5, ":1.3", None), None);
+        assert_eq!(checkbox_verb(&qt5, ":1.3", Some(&gtk)), None);
+        assert_eq!(checkbox_verb(&app("Qt", "6.1"), ":1.3", Some(&empty)), None);
+        assert_eq!(
+            checkbox_verb(&app("gtk", "3.24"), ":1.3", Some(&gtk)),
+            Some("click")
+        );
+        assert_eq!(checkbox_verb(&app("gtk", "4.8"), ":1.3", Some(&gtk)), None);
+    }
+
+    #[test]
     fn pointer_state_requires_visibility_but_not_keyboard_focusability() {
         let states = [
             State::Enabled,
@@ -4847,9 +4962,9 @@ mod capture_tests {
         .into_iter()
         .collect::<atspi::StateSet>();
         assert!(!states.contains(State::Focusable));
-        assert!(pointer_state_allows_input(Some(states)));
-        assert!(!pointer_state_allows_input(None));
-        assert!(!pointer_state_allows_input(Some(
+        assert!(visible_and_enabled(Some(states)));
+        assert!(!visible_and_enabled(None));
+        assert!(!visible_and_enabled(Some(
             [
                 State::Enabled,
                 State::Showing,

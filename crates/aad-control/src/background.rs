@@ -153,6 +153,10 @@ pub fn resolve(
 pub fn alternatives(offered: impl Fn(&Action) -> bool) -> Vec<&'static str> {
     [
         Action::Invoke {},
+        Action::Check { checked: true },
+        Action::Select {
+            option: String::new(),
+        },
         Action::Click {
             button: None,
             count: None,

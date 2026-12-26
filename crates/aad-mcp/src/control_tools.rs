@@ -205,13 +205,15 @@ fn action_schema() -> Value {
                 }, "required":["target","fraction"], "additionalProperties":false}
             }
         }), &["to"]),
-        variant("select", "Choose one option of a list box (a browser <select>), by its \
-    label as the observation lists it in `options`, or by its value.", json!({
+        variant("select", "Choose one option from the observed `options`. On Linux X11, use the exact unique \
+    enabled label on a closed GTK 3 combo offering select. A matching selection is left alone. \
+    Browser <select> controls also accept the option value.", json!({
             "option": {"type": "string", "minLength": 1, "maxLength": 1024}
         }), &["option"]),
-        variant("check", "Set a checkbox, switch or radio button to checked or unchecked. \
-    Nothing is clicked when it is already in that state; a radio button is cleared by checking \
-    another one.", json!({
+        variant("check", "Set an explicit checked state. A matching state is left alone. \
+    On Linux X11 use an observed GTK 3 or Qt 5 checkbox offering check. A mixed or changed \
+    state requires a new observation. Browsers also support switches and radio buttons. \
+    Clear a radio button by checking another one.", json!({
             "checked": {"type": "boolean"}
         }), &["checked"]),
         variant("navigate", "Load an http(s) address or an operator-granted file/internal URL in the observed browser page. \
@@ -750,6 +752,9 @@ pub fn prepare(name: &str, arguments: &Value, endpoint: &dyn Endpoint) -> Result
 
 /// The recovery that actually works for a failure, by error code.
 fn hint(code: &str, details: &Value) -> Option<&'static str> {
+    if details["layer"] == "option" {
+        return Some("Observe the combo again. Use the exact label of a unique enabled option in `options`. Repeated labels cannot be selected by index.");
+    }
     Some(match code {
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {
             "The interface changed since it was observed, or a newer observation or an \
@@ -1094,6 +1099,41 @@ mod tests {
             }
             serde_json::from_value::<aad_control::Action>(sample)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn select_requires_a_bounded_label_in_live_and_saved_actions() {
+        let saved = saved_action_schema();
+        let saved_select = saved["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["properties"]["type"]["const"] == "select")
+            .unwrap();
+        for schema in [&variant("select"), saved_select] {
+            assert_eq!(schema["required"], json!(["type", "option"]));
+            assert_eq!(
+                schema["properties"]["option"],
+                json!({"type":"string","minLength":1,"maxLength":1024})
+            );
+            assert_eq!(schema["additionalProperties"], false);
+        }
+    }
+
+    #[test]
+    fn check_requires_a_boolean_in_live_and_saved_actions() {
+        let saved = saved_action_schema();
+        let saved_check = saved["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["properties"]["type"]["const"] == "check")
+            .unwrap();
+        for schema in [&variant("check"), saved_check] {
+            assert_eq!(schema["required"], json!(["type", "checked"]));
+            assert_eq!(schema["properties"]["checked"]["type"], "boolean");
+            assert_eq!(schema["additionalProperties"], false);
         }
     }
 
