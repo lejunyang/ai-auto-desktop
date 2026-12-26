@@ -627,40 +627,6 @@ struct DynamicMapping {
     KeySym keysym = NoSymbol;
 };
 
-std::vector<KeyCode> FindUnusedKeycodes(Display *display, int minimum, int maximum,
-                                        int symbols_per_code, KeySym *mapping) {
-    XModifierKeymap *modifiers = XGetModifierMapping(display);
-    if (modifiers == nullptr) {
-        return {};
-    }
-    std::vector<bool> is_modifier(static_cast<std::size_t>(maximum + 1), false);
-    const int modifier_slots = 8 * modifiers->max_keypermod;
-    for (int index = 0; index < modifier_slots; ++index) {
-        const KeyCode code = modifiers->modifiermap[index];
-        if (code <= maximum) {
-            is_modifier[code] = true;
-        }
-    }
-    XFreeModifiermap(modifiers);
-    std::vector<KeyCode> result;
-    for (int code = maximum; code >= minimum; --code) {
-        if (is_modifier[static_cast<std::size_t>(code)]) {
-            continue;
-        }
-        bool unused = true;
-        for (int level = 0; level < symbols_per_code; ++level) {
-            if (mapping[(code - minimum) * symbols_per_code + level] != NoSymbol) {
-                unused = false;
-                break;
-            }
-        }
-        if (unused) {
-            result.push_back(static_cast<KeyCode>(code));
-        }
-    }
-    return result;
-}
-
 struct PhysicalStroke {
     KeyCode code = 0;
     bool shift = false;
@@ -669,8 +635,8 @@ struct PhysicalStroke {
 
 struct PhysicalMap {
     XkbDescPtr value;
-    explicit PhysicalMap(Display *display)
-        : value(XkbGetMap(display, XkbAllClientInfoMask, XkbUseCoreKbd)) {}
+    explicit PhysicalMap(Display *display, unsigned parts = XkbAllClientInfoMask)
+        : value(XkbGetMap(display, parts, XkbUseCoreKbd)) {}
     ~PhysicalMap() { if (value) XkbFreeKeyboard(value, XkbAllComponentsMask, True); }
     PhysicalMap(const PhysicalMap &) = delete;
     PhysicalMap &operator=(const PhysicalMap &) = delete;
@@ -779,53 +745,180 @@ std::string_view PlannedKeyProblem(Display *display, const XkbStateRec &planned,
 class LentKeys {
     Display *display_;
     std::vector<DynamicMapping> lent_;
+    bool timed_;
     int guard_ = -1;
 
-    // Leaves alone a key that someone else has remapped since.
-    static bool Return(Display *display, const std::vector<DynamicMapping> &lent) {
-        g_x_error = false;
-        XGrabServer(display);
-        for (const auto &entry : lent) {
-            int width = 0;
-            KeySym *row = XGetKeyboardMapping(display, entry.keycode, 1, &width);
-            if (row && std::find(row, row + width, entry.keysym) != row + width) {
-                std::vector<KeySym> unused(static_cast<std::size_t>(width), NoSymbol);
-                XChangeKeyboardMapping(display, entry.keycode, width, unused.data(), 1);
-            }
-            if (row) XFree(row);
-        }
-        XUngrabServer(display);
-        XSync(display, False);
-        return !g_x_error;
+    // One group with the requested symbol and, for some letters, a second
+    // level supplied by the server. The core map repeats these across groups.
+    struct Installed {
+        KeySym shifted;
+        unsigned short device;
+        unsigned char width;
+        unsigned char type;
+        bool repeats;
+    };
+    std::vector<Installed> installed_;
+
+    static bool PlainKey(XkbDescPtr map, KeyCode code) {
+        return PhysicalKeyInMap(map, code) && map->map->key_sym_map && !ModifierBits(map, code) &&
+               map->server && map->server->vmodmap && !map->server->vmodmap[code] &&
+               map->server->c_explicit && !map->server->c_explicit[code] &&
+               map->server->key_acts && !XkbKeyHasActions(map, code) &&
+               map->server->behaviors && !map->server->behaviors[code].type;
     }
 
-    [[noreturn]] void Guard(int peer) const {
-        setsid();
+    static bool Repeats(XkbDescPtr map, KeyCode code) {
+        return (map->ctrls->per_key_repeat[code / 8] & (1 << (code % 8))) != 0;
+    }
+
+    // Clearing a symbol recomputes repeat. A client can disable it with
+    // XkbSetControls even when the key has no explicit XKB components.
+    static bool Spare(XkbDescPtr map, KeyCode code) {
+        return PlainKey(map, code) && XkbKeyGroupInfo(map, code) == 0 && Repeats(map, code);
+    }
+
+    static std::optional<Installed> Read(XkbDescPtr map, const DynamicMapping &entry) {
+        const KeyCode code = entry.keycode;
+        if (!PlainKey(map, code) || XkbKeyGroupInfo(map, code) != 1) return std::nullopt;
+        const auto width = XkbKeyGroupsWidth(map, code);
+        if ((width != 1 && width != 2) || XkbKeySym(map, code, 0) != entry.keysym) return std::nullopt;
+        return Installed{width == 2 ? XkbKeySym(map, code, 1) : NoSymbol,
+                         map->device_spec, width, XkbKeyKeyTypeIndex(map, code, 0), Repeats(map, code)};
+    }
+
+    static void Clear(Display *display, KeyCode code) {
+        KeySym empty = NoSymbol;
+        XChangeKeyboardMapping(display, code, 1, &empty, 1);
+    }
+
+    // Do the install in the guard. Even if the caller dies between the write
+    // and the readback, the guard has the exact rows to compare at cleanup.
+    bool Borrow(Display *display, int peer) {
+        installed_.reserve(lent_.size());
+        return AtomicBurst(display, [&]() -> std::string_view {
+            PhysicalMap before(display, XkbAllMapComponentsMask);
+            char down[32]{};
+            if (!before.value || XkbGetControls(display, XkbPerKeyRepeatMask, before.value) != Success ||
+                !XQueryKeymap(display, down)) return "keyboard_map_unavailable";
+            for (const auto &entry : lent_) {
+                if (!Spare(before.value, entry.keycode)) return "keyboard_mapping_changed";
+                if (KeyIsDown(down, entry.keycode)) return "input_already_held";
+            }
+            // The requester may have gone away while the server was busy.
+            pollfd request{peer, POLLIN, 0};
+            if (poll(&request, 1, 0) != 0) return "request_closed";
+            return {};
+        }, [&] {
+            for (auto &entry : lent_) {
+                XChangeKeyboardMapping(display, entry.keycode, 1, &entry.keysym, 1);
+            }
+            PhysicalMap after(display, XkbAllMapComponentsMask);
+            if (!after.value || XkbGetControls(display, XkbPerKeyRepeatMask, after.value) != Success) return false;
+            // Timed strokes hold keys down. The core repeat toggle leaves
+            // XkbExplicitAutoRepeatMask set even after turning repeat back on.
+            // Use the current XKB controls under this grab instead, so giving
+            // back the key also restores its computed repeat behavior.
+            if (timed_) {
+                for (const auto &entry : lent_) {
+                    const auto code = entry.keycode;
+                    after.value->ctrls->per_key_repeat[code / 8] &= ~(1 << (code % 8));
+                }
+                if (!XkbSetControls(display, XkbPerKeyRepeatMask, after.value)) return false;
+            }
+            for (const auto &entry : lent_) {
+                const auto row = Read(after.value, entry);
+                if (!row) return false;
+                installed_.push_back(*row);
+            }
+            return true;
+        }, [&] {
+            // Still under the same server grab: nobody else could edit them.
+            for (const auto &entry : lent_) Clear(display, entry.keycode);
+        }).empty();
+    }
+
+    bool Return(Display *display) const {
+        return AtomicBurst(display, []() -> std::string_view { return {}; }, [&] {
+            PhysicalMap current(display, XkbAllMapComponentsMask);
+            if (!current.value || XkbGetControls(display, XkbPerKeyRepeatMask, current.value) != Success ||
+                g_x_error) return false;
+            for (std::size_t i = 0; i < lent_.size(); ++i) {
+                const auto row = Read(current.value, lent_[i]);
+                const auto &was = installed_[i];
+                if (row && row->device == was.device && row->width == was.width &&
+                    row->type == was.type && row->shifted == was.shifted && row->repeats == was.repeats) {
+                    Clear(display, lent_[i].keycode);
+                }
+            }
+            return true;
+        }, [] {}).empty();
+    }
+
+    static bool Signal(int peer, char mark) {
+        ssize_t n = 0;
+        do { n = send(peer, &mark, 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+        return n == 1;
+    }
+
+    // EOF before acceptance lets the caller take over. A timeout does not:
+    // the guard may just be waiting for the X server.
+    static int Reply(int peer) {
+        pollfd ready{peer, POLLIN, 0};
+        if (poll(&ready, 1, 2000) != 1) return -1;
+        char mark = 0;
+        const auto count = recv(peer, &mark, 1, MSG_DONTWAIT);
+        if (count == 1) return mark;
+        return count == 0 || errno == ECONNRESET ? 0 : -1;
+    }
+
+    [[noreturn]] void Guard(int peer) {
+        if (setsid() < 0) _exit(1);
         // The caller reads our output to its end, and Xlib's connection is the
         // parent's to use.
         const int null = open("/dev/null", O_RDWR);
         for (int stream = 0; null >= 0 && stream < 3; ++stream) dup2(null, stream);
-        close(ConnectionNumber(display_));
-        Display *own = XOpenDisplay(nullptr);
-        if (null < 0 || !own || write(peer, "r", 1) != 1) _exit(1);
-        char done = 0;
+        Display *own = XOpenDisplay(DisplayString(display_));
+        // Do not install on a restarted server if the original connection
+        // disappeared before this one opened. Never read the parent's socket.
+        pollfd original{ConnectionNumber(display_), POLLRDHUP, 0};
+        if (null < 0 || !own || poll(&original, 1, 0) != 0) _exit(1);
+        close(original.fd);
+        if (!Borrow(own, peer)) _exit(1);
+        const auto bytes = installed_.size() * sizeof(Installed);
+        char request = 0;
         ssize_t count = 0;
-        while ((count = read(peer, &done, 1)) < 0 && errno == EINTR) {}
-        if (count != 1) {
+        if (send(peer, installed_.data(), bytes, MSG_NOSIGNAL) == static_cast<ssize_t>(bytes)) {
+            while ((count = read(peer, &request, 1)) < 0 && errno == EINTR) {}
+        }
+        if (count == 1 && request == 'r') {
+            Signal(peer, 'a');
+            Signal(peer, Return(own) ? 'd' : 'f');
+        } else {
             // The last key's client may still have to look it up.
             usleep(200'000);
-            Return(own, lent_);
+            Return(own);
         }
         XCloseDisplay(own);
         _exit(0);
     }
 
 public:
-    LentKeys(Display *display, std::vector<DynamicMapping> lent)
-        : display_(display), lent_(std::move(lent)) {}
+    LentKeys(Display *display, std::vector<DynamicMapping> lent, bool timed = false)
+        : display_(display), lent_(std::move(lent)), timed_(timed) {}
     ~LentKeys() { if (guard_ >= 0) close(guard_); }
     LentKeys(const LentKeys &) = delete;
     LentKeys &operator=(const LentKeys &) = delete;
+
+    static std::vector<KeyCode> Available(Display *display) {
+        PhysicalMap map(display, XkbAllMapComponentsMask);
+        std::vector<KeyCode> result;
+        if (!map.value || XkbGetControls(display, XkbPerKeyRepeatMask, map.value) != Success) return result;
+        for (int i = map.value->max_key_code; i >= map.value->min_key_code; --i) {
+            const auto code = static_cast<KeyCode>(i);
+            if (Spare(map.value, code)) result.push_back(code);
+        }
+        return result;
+    }
 
     bool Has(KeyCode code) const {
         return std::any_of(lent_.begin(), lent_.end(),
@@ -835,24 +928,24 @@ public:
     bool Install() {
         if (lent_.empty()) return true;
         int ends[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) != 0) return false;
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends) != 0) return false;
         const pid_t child = fork();
         if (child == 0) {
             close(ends[0]);
             Guard(ends[1]);
         }
         close(ends[1]);
-        guard_ = ends[0];
-        pollfd ready{guard_, POLLIN, 0};
-        char mark = 0;
-        if (child < 0 || poll(&ready, 1, 2000) != 1 || read(guard_, &mark, 1) != 1) return false;
-        g_x_error = false;
-        for (const auto &entry : lent_) {
-            KeySym symbol = entry.keysym;
-            XChangeKeyboardMapping(display_, entry.keycode, 1, &symbol, 1);
+        pollfd ready{ends[0], POLLIN, 0};
+        // The helper also needs the exact rows so it can still clean up if
+        // the guard dies after the handoff. Receive them as a single packet.
+        installed_.resize(lent_.size());
+        const auto bytes = installed_.size() * sizeof(Installed);
+        if (child < 0 || poll(&ready, 1, 2000) != 1 ||
+            read(ends[0], installed_.data(), bytes) != static_cast<ssize_t>(bytes)) {
+            close(ends[0]);
+            return false;
         }
-        XSync(display_, False);
-        if (g_x_error) return false;
+        guard_ = ends[0];
         // Let GTK/Qt consume the MappingNotify events before the first key.
         usleep(50'000);
         return true;
@@ -860,9 +953,13 @@ public:
 
     bool Restore() {
         if (guard_ < 0) return true;
-        const bool returned = Return(display_, lent_);
-        // Without this word the guard tries once more by itself.
-        if (returned && write(guard_, "d", 1) != 1) { /* the guard is gone */ }
+        // Only one process may return a key: immediately after it is freed a
+        // second action can borrow the very same key for the very same symbol.
+        // Never replay a cleanup the guard accepted, even if its reply is lost.
+        const int accepted = Signal(guard_, 'r') ? Reply(guard_) :
+            (errno == EPIPE || errno == ECONNRESET ? 0 : -1);
+        const bool returned = accepted == 0 ? Return(display_) :
+                              accepted == 'a' && Reply(guard_) == 'd';
         close(guard_);
         guard_ = -1;
         return returned;
@@ -889,16 +986,7 @@ struct KeyPlan {
 
 std::optional<KeyPlan> BuildKeyPlan(Display *display, const std::vector<std::uint32_t> &codepoints,
                                     XkbDescPtr map, const XkbStateRec &state, KeyCode shift) {
-    int minimum = 0, maximum = 0, per_code = 0;
-    XDisplayKeycodes(display, &minimum, &maximum);
-    KeySym *symbols = XGetKeyboardMapping(display, static_cast<KeyCode>(minimum),
-                                          maximum - minimum + 1, &per_code);
-    if (!symbols || per_code < 1) {
-        if (symbols) XFree(symbols);
-        return std::nullopt;
-    }
-    const auto spares = FindUnusedKeycodes(display, minimum, maximum, per_code, symbols);
-    XFree(symbols);
+    const auto spares = LentKeys::Available(display);
     const auto lower_case = [](KeySym symbol) {
         KeySym lower = NoSymbol, upper = NoSymbol;
         XConvertCase(symbol, &lower, &upper);

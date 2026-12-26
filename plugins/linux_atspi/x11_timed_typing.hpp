@@ -119,7 +119,7 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
         for (const auto &stroke : plan.strokes) chars.push_back(stroke.cp);
         auto keys = BuildKeyPlan(display, chars, initial_map.value, initial, shift);
         if (!keys) return finish("unsupported_keyboard_mapping");
-        lent.emplace(display, keys->lent);
+        lent.emplace(display, keys->lent, true);
         if (!lent->Install()) return finish("keyboard_map_failed");
         if (!keys->Settle(display, initial, shift)) return finish("unsupported_keyboard_mapping");
         mapped = std::move(keys->strokes);
@@ -174,13 +174,20 @@ int RunTimedTyping(Display *display, unsigned long pid, Atom pid_atom,
                                                  correction ? &decision : nullptr); !problem.empty())
             return finish(problem);
         if (decision == 'x') return finish("caret_proof_failed");
-        const auto problem = AtomicBurst(display, [&] { return live(stroke, false); }, [&] {
+        XKeyboardState keyboard{};
+        const auto problem = AtomicBurst(display, [&]() -> std::string_view {
+            if (const auto problem = live(stroke, false); !problem.empty()) return problem;
+            if (!XGetKeyboardControl(display, &keyboard)) return "keyboard_map_unavailable";
+            // The guard disabled repeat on lent keys. Leave an external change
+            // alone and stop before claiming any key as held.
+            if (lent && lent->Has(stroke.code) && KeyIsDown(keyboard.auto_repeats, stroke.code))
+                return "keyboard_mapping_changed";
+            return {};
+        }, [&] {
             held = stroke.code;
             held_shift = stroke.shift ? shift : 0;
             // A long hold must still deliver one character or one BackSpace.
             // Disable only the owned key's repeat, preserving its original bit.
-            XKeyboardState keyboard{};
-            if (!XGetKeyboardControl(display, &keyboard)) return false;
             if (KeyIsDown(keyboard.auto_repeats, held)) {
                 repeat_disabled = held;
                 XKeyboardControl controls{};
