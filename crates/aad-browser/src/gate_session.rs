@@ -61,33 +61,19 @@ pub struct GateFailure {
 }
 
 impl GateFailure {
-    const MAX_CAUSE: usize = 512;
-
     fn new(stage: GateStage, reason: &str, port: u16, cause: impl std::fmt::Display) -> Self {
-        let mut cause = cause.to_string();
-        let end = (0..=Self::MAX_CAUSE.min(cause.len()))
-            .rev()
-            .find(|at| cause.is_char_boundary(*at))
-            .unwrap_or(0);
-        cause.truncate(end);
         Self {
             stage,
             reason: reason.into(),
             port,
-            cause: Some(cause),
+            cause: Some(crate::cdp::bounded_cause(cause)),
         }
     }
     fn configure(port: u16, cause: impl std::fmt::Display) -> Self {
         Self::new(GateStage::GateConfigure, "not_installed", port, cause)
     }
     fn attach(port: u16, error: &CdpError) -> Self {
-        let reason = match error {
-            // A refused port is one or the other, depending on the system.
-            CdpError::Connect(_) | CdpError::Io(_) => "endpoint_unreachable",
-            CdpError::CommandTimeout | CdpError::TransportTimeout(_) => "timeout",
-            CdpError::Protocol(_) | CdpError::BadUrl | CdpError::Interrupted(_) => "protocol_error",
-        };
-        Self::new(GateStage::CdpAttach, reason, port, error)
+        Self::new(GateStage::CdpAttach, error.attach_reason(), port, error)
     }
     /// The failure without its cause, for a report that carries that apart.
     pub fn summary(&self) -> String {

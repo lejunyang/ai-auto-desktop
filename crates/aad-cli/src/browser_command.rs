@@ -94,13 +94,14 @@ pub fn record(command: &browser_record::Command) -> (Value, u8) {
                     EXIT_FAILED,
                 );
             }
-            let extra = error
-                .downcast_ref::<aad_browser::launch::ProfileConflict>()
-                .map(|conflict| serde_json::json!({"hint": conflict.cli_hint()}));
-            (
-                failure("BROWSER.RECORDING_FAILED", &error.to_string(), extra),
-                EXIT_FAILED,
-            )
+            let mut payload = failure("BROWSER.RECORDING_FAILED", &error.to_string(), None);
+            if let Some(conflict) = error.downcast_ref::<aad_browser::launch::ProfileConflict>() {
+                payload["error"]["hint"] = conflict.cli_hint().into();
+            } else if let Some(attach) = error.downcast_ref::<aad_browser::cdp::AttachFailure>() {
+                attach.add_diagnostics(&mut payload["error"],
+                    "Check the browser's CDP port and retry `aad browser record targets --cdp-port <port>`. To inspect existing windows without CDP, use `aad apps` then `aad describe <resource_id>`.");
+            }
+            (payload, EXIT_FAILED)
         }
     }
 }

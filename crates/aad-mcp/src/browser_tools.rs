@@ -529,7 +529,9 @@ impl Browsers {
                     refused(
                         "BROWSER.NOT_CONNECTED",
                         "no browser is attached",
-                        Some("Start one with browser_open, or start the server with --cdp-port."),
+                        Some(
+                            "Start one with browser_open, or start the server with --browser-port.",
+                        ),
                     )
                 })?;
                 let page = match arguments["page_id"].as_str() {
@@ -874,7 +876,7 @@ impl Browsers {
                 let graceful_thread = graceful.clone();
                 let reason = Arc::new(Mutex::new(None));
                 let worker_reason = reason.clone();
-                let (ready, started) = mpsc::channel();
+                let (ready, started) = mpsc::channel::<aad_browser::recording::Result<()>>();
                 let stop = cancel.clone();
                 let thread = std::thread::spawn(move || {
                     #[cfg(feature = "lifecycle-test-hooks")]
@@ -886,7 +888,7 @@ impl Browsers {
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
                         if stop.load(Ordering::SeqCst) {
-                            let _ = ready.send(Err("recording startup cancelled".to_string()));
+                            let _ = ready.send(Err("recording startup cancelled".into()));
                             return Err("recording startup cancelled".to_string());
                         }
                     }
@@ -899,7 +901,7 @@ impl Browsers {
                             recorder
                         }
                         Err(e) => {
-                            let _ = ready.send(Err(e.to_string()));
+                            let _ = ready.send(Err(e));
                             return Err("did not start".to_string());
                         }
                     };
@@ -938,9 +940,14 @@ impl Browsers {
         };
         match startup {
             Ok(Ok(())) => {}
-            Ok(Err(message)) => {
+            Ok(Err(error)) => {
                 let _ = self.stop_recording();
-                return Err(failed(message));
+                let mut payload = failed(&error);
+                if let Some(failure) = error.downcast_ref::<aad_browser::cdp::AttachFailure>() {
+                    failure.add_diagnostics(&mut payload,
+                        "Recording needs a working CDP port. For an external browser, check the server's --browser-port. To inspect existing desktop windows, use control_targets then control_observe.");
+                }
+                return Err(payload);
             }
             Err(_) => {
                 let _ = self.stop_recording();

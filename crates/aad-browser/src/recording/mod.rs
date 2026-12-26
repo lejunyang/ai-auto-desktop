@@ -814,12 +814,25 @@ impl Recorder {
         #[cfg(feature = "lifecycle-test-hooks")]
         let _test_scope = crate::tcp::RecorderStart::enter();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let attach_failure =
+            |error: crate::cdp::CdpError| -> Box<dyn std::error::Error + Send + Sync> {
+                if cancellation
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+                {
+                    error.into()
+                } else {
+                    crate::cdp::AttachFailure::new(options.port, error).into()
+                }
+            };
         let target =
-            Client::list_targets_cancellable(options.port, deadline, cancellation.as_deref())?
+            Client::list_targets_cancellable(options.port, deadline, cancellation.as_deref())
+                .map_err(attach_failure)?
                 .into_iter()
                 .find(|t| t.id == options.page)
                 .ok_or("explicit page target not found")?;
-        let mut client = Client::attach_cancellable(&target, deadline, cancellation.clone())?;
+        let mut client = Client::attach_cancellable(&target, deadline, cancellation.clone())
+            .map_err(attach_failure)?;
         if let Some(cancel) = &cancellation {
             client.set_cancellation(cancel.clone());
         }

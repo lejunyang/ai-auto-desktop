@@ -53,6 +53,22 @@ test('background browser_open refuses close_running before profile selection, ev
   assert.match(refused.hint,/close_running/);
 });
 
+test('browser_record_start preserves diagnostics when the configured CDP port goes away', {timeout:15000}, async t=>{
+  const root=await mkdtemp(join(tmpdir(),'aad-attach-test-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const server=createServer();
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const port=server.address().port;
+  await new Promise(resolve=>server.close(resolve));
+  const error=await browserTool('browser_record_start',{page_id:'old-target'},
+    ['--allow-input','--browser-port',String(port)],{AAD_RECORDINGS_DIR:root});
+  assert.equal(error.code,'BROWSER.FAILED');
+  assert.equal(error.effect,'unknown');
+  assert.deepEqual(error.details,{failed_stage:'cdp_attach',reason:'endpoint_unreachable',browser_port:port});
+  assert.equal(error.cause.message,error.message);
+  assert.match(error.hint,/--browser-port.*control_targets.*control_observe/);
+});
+
 test('launch records initial traffic, reuses profiles and cleans only owned browser state', {skip:!process.env.AAD_TEST_CHROME,timeout:90000},async()=>{
   const root=await mkdtemp(join(tmpdir(),'aad-launch-test-'));
   const requests=[];

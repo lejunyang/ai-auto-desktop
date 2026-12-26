@@ -67,6 +67,10 @@ aad browser pages --cdp-port 9222
 aad browser record start --cdp-port 9222 --page '<page-id>' --out ./login-recording
 ```
 
+`aad browser record targets`（也可用 `aad browser pages`）或开始录制时连不上 CDP，CLI 仍退出 1，返回 `BROWSER.RECORDING_FAILED`。MCP 的 `browser_record_start` 返回 `BROWSER.FAILED`。两者的 `details.failed_stage` 为 `cdp_attach`，`details.browser_port` 是使用的端口，`cause.message` 保留底层原因，最多 512 字节。
+
+`details.reason` 区分端点不可达（`endpoint_unreachable`）、超时（`timeout`）和协议错误（`protocol_error`）。先核对目标浏览器的调试端口。连接失败不能判定哪个浏览器开启了调试，录制器不会扫描其他端口或重启浏览器。若端口能访问但原页面已关闭，重新列出标签，选择新的页面 ID。
+
 开始后正常操作网站。可以在另一个终端标记关键结果或停止：
 
 ```powershell

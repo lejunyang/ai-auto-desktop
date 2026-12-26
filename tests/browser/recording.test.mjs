@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {createServer} from 'node:http';
 import {mkdtemp,readFile,readdir,rm,stat} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -20,6 +21,72 @@ async function until(fn,description) {
 }
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const jsonl=async path=>(await readFile(path,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+
+test('recording reports only initial CDP failures with the selected port and a bounded cause',
+  {timeout:20000},async t=>{
+    const root=await mkdtemp(join(tmpdir(),'aad-recording-attach-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    let mode='protocol_error';
+    const server=createServer((_req,res)=>{
+      if(mode==='timeout') return;
+      if(mode==='http_error') {
+        res.writeHead(404,'x'.repeat(800));
+        res.end();
+        return;
+      }
+      if(mode==='websocket_error') {
+        const page={type:'page',title:'Fixture',url:'about:blank',id:'old-target',
+          webSocketDebuggerUrl:`ws://127.0.0.1:${port}/devtools/page/old-target`};
+        const body=JSON.stringify([page]);
+        res.writeHead(200,{'Content-Length':Buffer.byteLength(body)});
+        res.end(body);
+        return;
+      }
+      const body=mode==='missing'?'[]':'not CDP';
+      res.writeHead(200,{'Content-Length':Buffer.byteLength(body)});
+      res.end(body);
+    });
+    t.after(()=>{server.closeAllConnections();server.close();});
+    server.on('upgrade',(_request,socket)=>socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'));
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const port=server.address().port;
+    const args=['--cdp-port',String(port)];
+    const start=['browser-record','start','--page','old-target','--out',join(root,'recording')];
+    async function failure(prefix) {
+      const result=await command([...prefix,...args]).done;
+      assert.equal(result.code,1,result.stdout+result.stderr);
+      const error=JSON.parse(result.stdout).error;
+      assert.equal(error.code,'BROWSER.RECORDING_FAILED');
+      return error;
+    }
+    async function check(prefix,reason) {
+      const error=await failure(prefix);
+      assert.equal(error.details?.failed_stage,'cdp_attach');
+      assert.equal(error.details.reason,reason);
+      assert.equal(error.details.browser_port,port);
+      assert.equal(error.cause.message,error.message);
+      assert.ok(Buffer.byteLength(error.message)<=512);
+      assert.match(error.hint,/CDP.*aad apps.*aad describe/);
+      assert.doesNotMatch(error.hint,/--kill-browser/);
+    }
+    mode='websocket_error';
+    await check(start,'protocol_error');
+    mode='protocol_error';
+    await check(['browser','pages'],mode);
+    mode='http_error';
+    await check(['browser','record','targets'],'protocol_error');
+    mode='missing';
+    const missing=await failure(start);
+    assert.match(missing.message,/page target not found/);
+    assert.equal(missing.details,undefined);
+    mode='timeout';
+    await check(['browser','record','targets'],mode);
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+    await check(['browser','record','targets'],'endpoint_unreachable');
+    await check(start,'endpoint_unreachable');
+    assert.deepEqual(await readdir(root),[]);
+  });
 
 const html=`<!doctype html><meta charset="utf-8"><title>Recording fixture</title>
 <label for="account">Account</label><input id="account"><input id="other"><input id="password" type="password">
@@ -56,7 +123,7 @@ async function runCase(redacted) {
   try {
     const listing=await command(['browser-record','targets','--cdp-port',String(f.port)]).done;
     assert.equal(listing.code,0,listing.stderr);
-    assert.ok(JSON.parse(listing.stdout).pages.some(p=>p.id===f.target.id));
+    assert.ok(JSON.parse(listing.stdout).pages.some(p=>p.id===f.target.id && p.title==='Recording fixture'));
     recorder=command(['browser-record','start','--cdp-port',String(f.port),'--page',f.target.id,'--out',out,'--seconds','25',...(redacted?['--redact-network']:[])]);
     await until(async()=> (await json(join(out,'manifest.json'))).status==='recording','recorder ready');
     await until(async()=> (await readdir(join(out,'images'))).length>0,'baseline screenshot');

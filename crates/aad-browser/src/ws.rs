@@ -160,7 +160,7 @@ impl WebSocket {
         }
         let head = String::from_utf8_lossy(&response);
         if !head.starts_with("HTTP/1.1 101") {
-            return Err(CdpError::connect(format!(
+            return Err(CdpError::protocol(format!(
                 "bad handshake: {}",
                 head.lines().next().unwrap_or("")
             )));

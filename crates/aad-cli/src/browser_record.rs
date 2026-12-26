@@ -165,9 +165,13 @@ pub fn run(command: &Command) -> recording::Result<Value> {
                 json!({"browser":browser,"profile_source":root,"profiles":aad_browser::launch::list_profiles(&root)?}),
             )
         }
-        Command::Targets { cdp_port } => Ok(
-            json!({"pages":aad_browser::cdp::Client::list_targets(*cdp_port)?.iter().map(|p|json!({"id":p.id,"title":p.title,"url":p.url})).collect::<Vec<_>>()}),
-        ),
+        Command::Targets { cdp_port } => {
+            let targets = aad_browser::cdp::Client::list_targets(*cdp_port)
+                .map_err(|error| aad_browser::cdp::AttachFailure::new(*cdp_port, error))?;
+            Ok(
+                json!({"pages":targets.iter().map(|p|json!({"id":p.id,"title":p.title,"url":p.url})).collect::<Vec<_>>() }),
+            )
+        }
         Command::Start(args) => {
             if args.out.exists() {
                 return Err("recording output must be a new directory".into());
