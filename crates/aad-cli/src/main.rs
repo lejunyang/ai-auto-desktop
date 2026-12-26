@@ -353,7 +353,8 @@ struct FileArgs {
 
 #[derive(Args)]
 struct WorkflowsArgs {
-    /// A workflow to describe. Without one, every saved workflow is listed.
+    /// A workflow to describe, including foreground input risks for recorded
+    /// actions. Without a name, list every saved workflow.
     name: Option<String>,
 }
 
@@ -378,7 +379,8 @@ struct RunArgs {
     /// Allow recorded Save As steps to select new files under DIR. Repeatable.
     #[arg(long = "allow-save-dir", value_name = "DIR")]
     save_dirs: Vec<PathBuf>,
-    /// Report what would run without executing anything.
+    /// Preview the plan and recorded actions' foreground input risks without
+    /// running anything. Background availability still depends on the target.
     #[arg(long)]
     dry_run: bool,
     /// Allow `script` steps to execute arbitrary code.
@@ -1329,11 +1331,19 @@ fn logical_actions(steps: &[Value]) -> Vec<Value> {
     let mut actions = Vec::new();
     for step in steps {
         let id = step.get("id").and_then(Value::as_str).unwrap_or_default();
+        let uses = step.get("uses").and_then(Value::as_str).unwrap_or_default();
+        if let Some(preview) = aad_control::steps::action_preview(uses, &step["with"]) {
+            let mut entry = preview.fields;
+            entry.insert("id".into(), json!(id));
+            entry.insert("action".into(), json!("act"));
+            entry.insert("parameters".into(), preview.parameters);
+            actions.push(Value::Object(entry));
+            continue;
+        }
         if id.ends_with("_window") || id.ends_with("_element") || id.ends_with("_destination") {
             continue;
         }
         let with = step.get("with").cloned().unwrap_or(Value::Null);
-        let uses = step.get("uses").and_then(Value::as_str).unwrap_or_default();
         let action = uses
             .rsplit_once('.')
             .map(|(_, tail)| tail.split('@').next().unwrap_or(tail))
@@ -1595,12 +1605,21 @@ fn run_workflow(args: &RunArgs) -> (Value, u8) {
             json!({
                 "status": "planned",
                 "workflow": workflow.name,
-                "steps": workflow.steps.iter().map(|step| json!({
-                    "id": step.id,
-                    "type": step.step_type.as_str(),
-                    "uses": step.params.get("uses"),
-                    "depends_on": step.depends_on,
-                })).collect::<Vec<_>>(),
+                "steps": workflow.steps.iter().map(|step| {
+                    let mut entry = json!({
+                        "id": step.id,
+                        "type": step.step_type.as_str(),
+                        "uses": step.params.get("uses"),
+                        "depends_on": step.depends_on,
+                    });
+                    if let Some(preview) = aad_control::steps::action_preview(
+                        step.get_str("uses").unwrap_or_default(),
+                        step.get("with").unwrap_or(&Value::Null),
+                    ) {
+                        entry.as_object_mut().unwrap().extend(preview.fields);
+                    }
+                    entry
+                }).collect::<Vec<_>>(),
                 "plan_digest": aad_runtime::plan_digest(&workflow),
             }),
             EXIT_OK,

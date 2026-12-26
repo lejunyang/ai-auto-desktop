@@ -276,10 +276,9 @@ save_workflow, with `aad record --save`, or in the desktop app.",
         Tool {
             name: "describe_workflow",
             description: "Report what a saved workflow would do, without running \
-it: each action, the element it finds, the window it acts in, and the text it \
-writes. Any input it needs is named rather than its value shown, so a workflow \
-carrying a credential says what to supply without revealing it. Read this before \
-run_workflow when it matters what gets touched.",
+it. Shows actions, targets and named inputs. Recorded actions include static \
+foreground input risks. Unknown requirements do not guarantee background support. \
+Read this before run_workflow when it matters what gets touched.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -731,7 +730,14 @@ fn what_it_does(raw: &Value) -> Vec<Value> {
         let id = step.get("id").and_then(Value::as_str).unwrap_or_default();
         let uses = step.get("uses").and_then(Value::as_str).unwrap_or_default();
         if uses.starts_with(&format!("{}.", aad_control::steps::PROVIDER)) {
-            actions.push(saved_step(id, &step["with"]));
+            let with = &step["with"];
+            if let Some(preview) = aad_control::steps::action_preview(uses, with) {
+                let mut entry = saved_step(id, &preview.parameters);
+                entry.as_object_mut().unwrap().extend(preview.fields);
+                actions.push(entry);
+            } else {
+                actions.push(saved_step(id, with));
+            }
             continue;
         }
         // The suffixes `assemble` emits. A step carrying neither is the action.
@@ -812,7 +818,12 @@ fn saved_step(id: &str, with: &Value) -> Value {
     }
     if let Some(input) = step["input"]["name"].as_str() {
         // Named, never its value: a credential stays with whoever runs it.
-        entry["needsInput"] = json!(format!("${{{{ inputs.{input} }}}}"));
+        entry["needsInput"] = match with["inputs"].get(input) {
+            Some(binding) if inputs::bound_member(&with["inputs"], input).is_some() => {
+                binding.clone()
+            }
+            _ => json!(format!("${{{{ inputs.{input} }}}}")),
+        };
     }
     for key in ["value", "text"] {
         if let Some(text) = action.remove(key) {

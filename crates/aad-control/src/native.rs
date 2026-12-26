@@ -147,13 +147,20 @@ impl NativeBackend {
             context.cancellation(),
         )
     }
+}
+
+impl Flavor {
+    pub(crate) fn x11(self) -> bool {
+        matches!(self, Flavor::Linux) && !wayland()
+    }
+
     /// The native operation behind a typed capability name.
-    fn native_name(&self, capability: &str) -> &'static str {
+    pub(crate) fn native_name(self, capability: &str) -> &'static str {
         match capability {
             "focus" => "focus",
             "invoke" => "invoke",
             "click" => "pointer_click",
-            "fill" if matches!(self.flavor, Flavor::Linux) => "set_text",
+            "fill" if matches!(self, Flavor::Linux) => "set_text",
             "fill" => "set_value",
             "type_text" => "type_text",
             "secret_input" => "secret_input",
@@ -169,11 +176,14 @@ impl NativeBackend {
             _ => "",
         }
     }
+}
+
+impl NativeBackend {
     /// A click with a button, a count or a position is a gesture natively.
     fn native_action(&self, action: &Action) -> &'static str {
         match action {
             Action::Click { .. } if !action.plain_click() => "pointer_gesture",
-            other => self.native_name(other.name()),
+            other => self.flavor.native_name(other.name()),
         }
     }
 }
@@ -213,37 +223,67 @@ fn lineage<'a>(snapshot: &'a Value, node: &'a Value) -> impl Iterator<Item = &'a
     .take(64)
 }
 
-/// Typing, a single key and scrolling, where Windows can send them to one
-/// control. `None`: the action is none of these.
-fn windows_background_input(
-    snapshot: &Value,
-    node: &Value,
-    action: &Action,
-) -> std::result::Result<Option<Channel>, Reason> {
-    // A WPF list box calls itself ListBox too, and has no window to ask.
-    let class = match framework(snapshot, node) {
-        Some("Win32" | "WinForm") => node["class_name"].as_str().unwrap_or_default(),
-        _ => "",
-    };
+/// The Windows routes whose availability depends on the observed control.
+pub(crate) fn windows_candidate(action: &Action) -> Option<Channel> {
     match action {
         // Typing by keys means the person's keyboard layout, hence keyboard.
         Action::TypeText {
             mode: None | Some(crate::model::TypeMode::Unicode),
             input_timing: None,
             ..
-        } if takes_text(class) => Ok(Some(Channel::ControlMessages)),
+        } => Some(Channel::ControlMessages),
         Action::Key {
             keys,
             hold_ms: None,
-        } if takes_keys(class) && single_key(keys).is_some() => Ok(Some(Channel::ControlMessages)),
+        } if single_key(keys).is_some() => Some(Channel::ControlMessages),
         // Where the wheel would be does not matter: the element scrolls itself.
         Action::Scroll {
             input_timing: None, ..
-        } => match windows_framework(snapshot, node) {
-            true => Ok(Some(Channel::Accessibility)),
+        } => Some(Channel::Accessibility),
+        _ => None,
+    }
+}
+
+fn windows_background_input(
+    snapshot: &Value,
+    node: &Value,
+    action: &Action,
+) -> std::result::Result<Option<Channel>, Reason> {
+    let Some(channel) = windows_candidate(action) else {
+        return Ok(None);
+    };
+    // A WPF list box calls itself ListBox too, and has no window to ask.
+    let class = match framework(snapshot, node) {
+        Some("Win32" | "WinForm") => node["class_name"].as_str().unwrap_or_default(),
+        _ => "",
+    };
+    match action {
+        Action::TypeText { .. } if takes_text(class) => Ok(Some(channel)),
+        Action::Key { .. } if takes_keys(class) => Ok(Some(channel)),
+        Action::Scroll { .. } => match windows_framework(snapshot, node) {
+            true => Ok(Some(channel)),
             false => Err(Reason::UnverifiedApplication),
         },
         _ => Ok(None),
+    }
+}
+
+/// Background rule once Windows' control-specific input has been considered.
+/// Passing this still requires an observed application and control.
+pub(crate) fn background_action(action: &Action) -> std::result::Result<(), Reason> {
+    match action {
+        Action::Fill { .. } | Action::Invoke {} => Ok(()),
+        Action::Focus {} | Action::Activate {} | Action::Restore {} => {
+            Err(Reason::RequiresForeground)
+        }
+        Action::Click { .. }
+        | Action::TypeText { .. }
+        | Action::Key { .. }
+        | Action::Scroll { .. }
+        | Action::Hover { .. }
+        | Action::Drag { .. } => Err(Reason::SharedInput),
+        Action::Paste { .. } => Err(Reason::SharedClipboard),
+        _ => Err(Reason::UnverifiedAction),
     }
 }
 
@@ -472,15 +512,14 @@ impl Backend for NativeBackend {
                 }
                 node["actions"]
                     .as_array()
-                    .is_some_and(|native| native.iter().any(|v| v == self.native_name(name)))
+                    .is_some_and(|native| native.iter().any(|v| v == self.flavor.native_name(name)))
             })
             .map(|name| name.to_string())
             .collect()
     }
     fn check_input_timing(&self, timing: crate::InputTiming) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if matches!(self.flavor, Flavor::Linux) && !aad_linux::wayland_portal::is_wayland_session()
-        {
+        if self.flavor.x11() {
             return Ok(());
         }
         Err(crate::input_timing_unsupported(timing))
@@ -488,8 +527,7 @@ impl Backend for NativeBackend {
 
     fn check_drag_timing(&self, _snapshot: &Value, _action: &Action) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if matches!(self.flavor, Flavor::Linux) && !aad_linux::wayland_portal::is_wayland_session()
-        {
+        if self.flavor.x11() {
             return Ok(());
         }
         Err(crate::drag_timing_unsupported())
@@ -628,20 +666,7 @@ impl Backend for NativeBackend {
                 return Ok(channel);
             }
         }
-        match action {
-            Action::Fill { .. } | Action::Invoke {} => {}
-            Action::Focus {} | Action::Activate {} | Action::Restore {} => {
-                return Err(Reason::RequiresForeground)
-            }
-            Action::Click { .. }
-            | Action::TypeText { .. }
-            | Action::Key { .. }
-            | Action::Scroll { .. }
-            | Action::Hover { .. }
-            | Action::Drag { .. } => return Err(Reason::SharedInput),
-            Action::Paste { .. } => return Err(Reason::SharedClipboard),
-            _ => return Err(Reason::UnverifiedAction),
-        }
+        background_action(action)?;
         let role = node["role"].as_str().unwrap_or_default();
         let known = match self.flavor {
             Flavor::Windows => {
@@ -714,7 +739,7 @@ impl Backend for NativeBackend {
                 self.provider
                     .manifest()
                     .actions
-                    .contains_key(self.native_name(name))
+                    .contains_key(self.flavor.native_name(name))
             })
             .map(|name| name.to_string())
             .collect()

@@ -246,7 +246,7 @@ fn bound_input(value: &Value) -> Option<String> {
 }
 
 /// Find the workflow input supplied unchanged as a member of an argument object.
-fn bound_member(object: &Value, key: &str) -> Option<String> {
+pub fn bound_member(object: &Value, key: &str) -> Option<String> {
     if let Some(member) = object.get(key) {
         return bound_input(member);
     }

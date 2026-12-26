@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod preview;
+pub use preview::{action_preview, ActionPreview};
 mod read;
 mod save_as;
 mod timings;
