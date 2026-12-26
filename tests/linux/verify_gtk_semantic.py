@@ -494,11 +494,8 @@ def inside(version):
 # GTK 4.8 single-line entries stay rejected: a masked GtkEntry reports the same
 # Text role, states and interfaces as a plain one.
 EXPECT={
-    # GTK 3 accepts SetTextContents on a read-only GtkTextView without
-    # applying it (known false success on the unchanged GTK 3 path): only the
-    # unchanged value is judged there.
     '3':dict(button='ok',entry='ok',multiline='ok',disabled_button='reject',
-             readonly_multiline='unchanged',masked='reject',password='reject'),
+             readonly_multiline='reject',masked='reject',password='reject'),
     '4':dict(button='ok',entry='reject',multiline='ok',disabled_button='reject',
              readonly_multiline='reject',masked='reject',password='reject'),
 }
@@ -512,8 +509,14 @@ def verdict(version,cell):
     expected=EXPECT[version][cell['key']]
     observed='ok' if cell['exit']==0 and cell['effect_matches'] else (
         'reject' if cell['exit']!=0 and cell['unchanged'] else 'mismatch')
-    if expected=='unchanged' and cell['unchanged']:
-        observed='unchanged'
+    if version=='3' and cell['key']=='readonly_multiline':
+        # A GtkTextView may acknowledge SetTextContents without editing its buffer.
+        # Require rejection at the capability check on both public paths.
+        error=(cell['response'] or {}).get('error')
+        if (set(cell['observed_actions']) & {'set_text','fill'} or not isinstance(error,dict)
+                or error.get('code')!='CONTROL.ACTION_UNSUPPORTED'
+                or error.get('effect')!='not_applied' or error.get('retryable') is not False):
+            observed='mismatch'
     if version=='4' and cell['key'] in SINGLE_LINE_CODES and observed=='reject' and (
             'set_text' in cell['observed_actions'] or code_of(cell)!=SINGLE_LINE_CODES[cell['key']]):
         observed='mismatch'

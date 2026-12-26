@@ -304,6 +304,16 @@ fn gtk4_semantic_states(
         && states.is_some_and(|s| s.contains(State::Visible) && s.contains(State::Sensitive))
 }
 
+/// Read-only GTK 3 text views still offer EditableText and can acknowledge
+/// SetTextContents without changing the buffer. Other controls keep their rules.
+fn gtk3_readonly_multiline(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
+    native_role == atspi::Role::Text
+        && states.is_some_and(|s| {
+            s.contains(State::MultiLine)
+                && (s.contains(State::ReadOnly) || !s.contains(State::Editable))
+        })
+}
+
 /// GTK 4.8 gives a masked single-line GtkEntry the same Text role, states and
 /// interfaces as a plain one; only MultiLine proves an ordinary text editor.
 fn gtk4_multiline_editor(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
@@ -1182,8 +1192,12 @@ impl LinuxBackend {
             .as_ref()
             .is_some_and(|(text, count)| complete_text(toolkit, *count, text));
         let value = value.map(|(text, _)| text);
+        let gtk3 = toolkit == Some("gtk") && toolkit_version.starts_with("3.");
         let gtk4_editor = gtk4_semantic && gtk4_multiline_editor(native_role, states);
-        if (actionable || gtk4_editor) && interfaces.contains(Interface::EditableText) && !protected
+        if (actionable || gtk4_editor)
+            && interfaces.contains(Interface::EditableText)
+            && !protected
+            && !(gtk3 && gtk3_readonly_multiline(native_role, states))
         {
             actions.push("set_text".into());
         }
@@ -1276,7 +1290,6 @@ impl LinuxBackend {
                 actions.push("key_chord".into());
             }
         }
-        let gtk3 = toolkit == Some("gtk") && toolkit_version.starts_with("3.");
         let check_verb = if native_role == atspi::Role::CheckBox
             && role == "check_box"
             && !protected
@@ -5182,6 +5195,31 @@ mod capture_tests {
             assert!(!gtk4_semantic_states(Some("gtk"), "4.8.3", wayland, gtk48));
             assert!(!gtk4_semantic_states(Some("Qt"), "4.8.3", wayland, gtk48));
         }
+    }
+
+    #[test]
+    fn gtk3_readonly_filter_only_matches_confirmed_multiline_text() {
+        let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
+        let readonly = set(&[State::MultiLine, State::Enabled, State::Sensitive]);
+        assert!(gtk3_readonly_multiline(atspi::Role::Text, readonly));
+        assert!(gtk3_readonly_multiline(
+            atspi::Role::Text,
+            set(&[State::Editable, State::MultiLine, State::ReadOnly])
+        ));
+        assert!(!gtk3_readonly_multiline(
+            atspi::Role::Text,
+            set(&[State::Editable, State::MultiLine])
+        ));
+        assert!(!gtk3_readonly_multiline(
+            atspi::Role::Text,
+            set(&[State::SingleLine])
+        ));
+        assert!(!gtk3_readonly_multiline(atspi::Role::Text, None));
+        assert!(!gtk3_readonly_multiline(atspi::Role::Entry, readonly));
+        assert!(!gtk3_readonly_multiline(
+            atspi::Role::PasswordText,
+            readonly
+        ));
     }
 
     #[test]
