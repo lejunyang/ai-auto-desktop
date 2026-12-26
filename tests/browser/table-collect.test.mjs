@@ -103,6 +103,7 @@ test('one CLI invocation traverses Chromium, exports CSV and compares exact amou
       const {error:failure}=JSON.parse(error.stdout);
       assert.equal(failure.code,'CLI.TABLE_ERROR');
       assert.equal(failure.cause.code,'CONTROL.TIMEOUT');
+      assert.equal(failure.cause.details,undefined);
       assert.equal(failure.effect,'unknown');
       const progress=failure.details.collection;
       assert.equal(progress.complete,false);

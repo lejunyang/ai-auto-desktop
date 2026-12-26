@@ -541,17 +541,40 @@ pub fn outcome(result: Result<Value, impl Into<Value>>) -> (Value, u8) {
         }
         Ok(value) => (value, EXIT_OK),
         Err(error) => {
-            let error = error.into();
+            let mut error = error.into();
+            // Keep the original code and metadata under cause. Surface its
+            // details once, at the same path as control and MCP.
+            let details = error
+                .as_object_mut()
+                .and_then(|fields| fields.remove("details"));
             let message = error
                 .as_str()
                 .or_else(|| error["message"].as_str())
                 .unwrap_or("table request failed");
-            let details = error.is_object().then(|| {
+            let extra = error.is_object().then(|| {
                 json!({
-                    "cause":error, "effect":error["effect"], "details":error["details"]
+                    "cause":error, "effect":error["effect"], "details":details
                 })
             });
-            (failure("CLI.TABLE_ERROR", message, details), EXIT_FAILED)
+            (failure("CLI.TABLE_ERROR", message, extra), EXIT_FAILED)
         }
     }
+}
+
+#[test]
+fn control_details_are_structured_and_only_emitted_once() {
+    let inner = aad_control::error("CONTROL.AMBIGUOUS", "two grids matched")
+        .with_detail(
+            "candidates",
+            json!([{"name":"Ledger A"},{"name":"Ledger B"}]),
+        )
+        .to_json();
+    let (report, code) = outcome(Err(inner));
+    assert_eq!(code, crate::EXIT_FAILED);
+    assert_eq!(report["error"]["cause"]["code"], "CONTROL.AMBIGUOUS");
+    assert_eq!(
+        report["error"]["details"]["candidates"][0]["name"],
+        "Ledger A"
+    );
+    assert_eq!(report.to_string().matches("Ledger A").count(), 1);
 }
