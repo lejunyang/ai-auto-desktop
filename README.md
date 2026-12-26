@@ -133,6 +133,8 @@ Linux（KDE/X11）上 key、scroll、hover、drag 和带选项的 click 经 XTes
 ```powershell
 aad record 99e160f2 --seconds 20 --save 报销填写   # 在这段时间里操作那个窗口
 aad record 99e160f2 --until-stdin-closes --save 报销填写   # 由宿主决定何时停：关掉标准输入就停（最长 1 小时）
+aad workflows 报销填写                             # 先看每步要操作的控件和前台输入风险
+aad run 报销填写 --dry-run                         # 也可以传工作流文件
 aad run <输出里的 workflow_path> --permission desktop.input --permission desktop.observe
 ```
 
@@ -140,6 +142,10 @@ aad run <输出里的 workflow_path> --permission desktop.input --permission des
 连续输入合并成一次“填写”，点进输入框或点勾选框的那一下并入它引起的修改；普通打字记成最终文本，
 密码框的内容不保存，改成运行时输入。无法识别元素的动作不会被猜成步骤，而是列在 `skipped` 里。
 macOS 记点击和按键需要“输入监控”权限；没有时只记录文本和勾选的变化。
+
+预览里，`execution_requirement.requires_foreground` 为 `required` 的步骤要用前台。
+`unknown` 表示还无法确定。需要保留鼠标和键盘给自己用时，运行时加 `--execution background`。
+[如何看每步的提示](docs/control-sessions.md#回放前检查输入) · [后台执行](docs/background-execution.md)
 
 ## 运行工作流
 

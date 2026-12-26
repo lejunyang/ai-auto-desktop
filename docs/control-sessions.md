@@ -822,6 +822,31 @@ MCP 的 `describe_workflow` 按键返回原输入声明。两端都提供 `input
 MCP 的上传目录由服务方启动 `aad mcp --allow-input --allow-upload-dir <DIR>` 时授予，
 调用方可以用 `control_capabilities` 查询 `upload_dirs`。
 
+### 回放前检查输入
+
+`aad workflows <名称>` 和 MCP `describe_workflow` 的 `actions`、`aad run <名称或文件> --dry-run` 的
+`steps` 都会展开顶层的 `control.session.act@1`。看 `recorded_action` 能分清点击、填值和勾选。
+`locator` 摘出控件的名称、角色等标识，拖拽终点在 `destination_locator`。预览不会激活窗口或试做动作。
+
+`execution_requirement` 按已保存的动作和原生驱动规则判断（`basis: static_contract`）。例如，Linux X11 上
+`click` 要用鼠标，可能把键盘焦点也带走。`fill` 走无障碍接口，仍要观察应用才能判断能否后台执行。
+`check` 勾选动作没有原生实现时会标为 `unsupported`，与只等待元素出现或消失的 `control.session.check@1` 不同。
+
+| 字段 | 怎么读 |
+| --- | --- |
+| `requires_foreground` | `required` 表示当前实现要求前台执行。`unknown` 不能当成可以后台执行。 |
+| `foreground_channel` | 默认前台路径。共享鼠标或键盘用 `global_input`，发给指定进程的事件用 `process_input`，无障碍接口用 `accessibility`，粘贴用 `shared_clipboard`。 |
+| `pointer`、`keyboard_focus`、`clipboard` | `may_change` 表示前台执行可能影响这一项。`unknown` 表示没有足够信息。 |
+| `support` | `unsupported` 表示驱动缺少这个动作或不支持所选模式。还要看实际控件或环境时为 `unknown`。 |
+| `background_refusal`、`background_candidate` | 已知的后台拒绝原因，或 Windows 后台可能使用的通道。能否使用还取决于控件。 |
+
+浏览器页面、未指定的驱动、第三方驱动等没有原生判断依据时保留 `unknown`。即使预览时给了
+`--execution background`，`foreground_channel` 仍显示普通回放的路径，后台执行不会退回这条路径。
+运行时会重新检查目标，实际影响见[后台执行回执](background-execution.md#回执)。
+
+新增的提示不带输入值。`--dry-run` 不展开动作参数。详细说明仍显示普通录制文字和选择项，
+绑定输入只显示引用，分享说明前请检查控件名称和普通文字中是否有隐私。
+
 ## 录制
 
 能录制的 provider 提供 `watch` / `collect` / `release`，`aad_control::recording::Recording` 统一驱动，
