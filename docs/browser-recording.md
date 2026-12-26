@@ -57,7 +57,11 @@ aad browser record start --browser edge --existing-profile 'Profile 1' --kill-br
 
 Linux 上没有任何进程持有资料目录、只剩上次留下的 `SingletonLock` 时，按 Chromium 自己的规则判断它是不是残留，是就删掉 `SingletonLock`、`SingletonSocket`、`SingletonCookie` 再启动，不需要 `--kill-browser`（不结束任何进程）。判为残留要同时满足：aad 在初始 PID 命名空间里（看得到所有进程）；锁里的主机名是本机；锁里的 PID 已经不存在、是内核线程，或是可执行文件不属于 Chrome / Edge / Brave 的进程（沙箱里的浏览器随沙箱结束后，锁里记的是沙箱内部的 PID，在宿主上可能正好是别的进程）；`SingletonSocket` 不存在、指向已经不存在的文件，或者文件还在但连不上（浏览器被强杀后 socket 文件会留在 `/tmp`）。socket 有进程在听、PID 是正在运行的浏览器、读不到 PID 的信息、锁属于别的主机时照旧拒绝，错误信息的括号里写明是哪一条。Windows 的 `lockfile` 只在浏览器仍持有时拒绝，残留文件本来就不挡启动。
 
-正在使用的 CDP profile 也可以直接用下面的附加模式。异常强杀录制器可能留下进程、临时目录或 `.aad-recording.lock`；确认对应进程已退出后再清理，正常 Ctrl+C/stop 会自动收尾。
+Linux 上，`TMPDIR` 过长可能使 Chromium 无法创建 `SingletonSocket`。AAD 按 Chromium 的常见路径长度检查，必要时在 `/tmp` 下建立指向原目录的私有短链接。只有受管浏览器子进程（包括 `--browser-executable` 指定的程序）看到的 `TMPDIR` 会变短。临时文件、工作资料和下载文件仍留在原位置。
+
+不同发行版的套接字前缀可能更长，`aad-browser --detached` 和 `aad watch --browser` 也不会建立短链接。若遇到路径长度限制，请在启动前将 `TMPDIR` 设为较短、私有且可写的目录。
+
+正在使用的 CDP profile 也可以直接用下面的附加模式。强制结束 AAD 父进程可能留下浏览器进程、临时目录、短链接或 `.aad-recording.lock`。确认对应进程已退出后再清理，正常 Ctrl+C/stop 会自动收尾。
 
 已有 profile 通过登录资料副本参与录制：复制公共 `Local State` 和**选中的** profile 的 Cookies、Preferences、Login Data、Web Data 等，不混入其他 profile 的登录文件，也不包含 localStorage/IndexedDB。副本统一放入工作目录的 `Default`，后续直接用 `--profile-dir` 即可复用。结合 `--profile-dir <new-working-dir>` 可保留副本，目标目录必须尚不存在、父目录已存在。现代浏览器加密、站点存储和企业策略可能令登录不能迁移；不能保证复制 Cookie 就必然登录。需要完整保留站点状态时，使用同一个工作 profile 登录一次、后续直接复用。
 

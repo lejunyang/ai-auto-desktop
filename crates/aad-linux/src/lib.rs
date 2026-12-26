@@ -6,6 +6,7 @@
 
 pub mod atspi;
 pub mod browser_picker;
+pub mod chromium_temp;
 mod desktop;
 pub mod interference;
 pub mod probe;

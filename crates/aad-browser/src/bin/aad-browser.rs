@@ -94,6 +94,13 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let exe = browser_exe_for(&args.browser, source.as_deref())
         .ok_or("selected browser executable not found")?;
+    let mut command = Command::new(exe);
+    #[cfg(target_os = "linux")]
+    let _temp_alias = if args.detached {
+        None // No owner to keep the alias alive after this helper exits.
+    } else {
+        aad_linux::chromium_temp::configure(&mut command)?
+    };
     let work = args.profile_dir.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("aad-cdp-profile-{}", uuid::Uuid::new_v4()))
     });
@@ -110,7 +117,6 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         std::fs::create_dir_all(&work)?;
     }
     ensure_available(&work, &args.browser, args.kill_browser)?;
-    let mut command = Command::new(exe);
     command
         .args([
             format!("--remote-debugging-port={}", args.port),

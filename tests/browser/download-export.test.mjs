@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:http';
-import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,realpath,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {basename,dirname,join,resolve} from 'node:path';
 import {promisify} from 'node:util';
@@ -160,7 +160,7 @@ test('download-export rejects the other task when its same-frame download comple
     requests.length=0;
     targetRequested=new Promise(resolve=>{markTargetRequested=resolve});
     const {ok,report}=await invokeExport(work,url,{...spec,expected:file},7000);
-    assert.deepEqual(requests,['/file/JOB-A','/file/JOB-B']);
+    assert.deepEqual(requests,['/file/JOB-A','/file/JOB-B'],report.error?.code??report.code);
     assert.equal(ok,false,JSON.stringify(report));
     assert.equal(report.error?.code,code,JSON.stringify(report));
     assert.equal(report.completed_actions,1);
@@ -207,7 +207,9 @@ test('download-export requires an independent digest when two tasks share a link
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>server.close(resolve)));
-  const temp=await mkdtemp(join(tmpdir(),'e-shared-'));
+  // Exercise a Linux TMPDIR longer in bytes than Chromium's Unix socket limit.
+  const prefix=process.platform==='linux'?'临时 目录'.repeat(9):'';
+  const temp=await mkdtemp(join(tmpdir(),prefix+'e-shared-'));
   t.after(()=>rm(temp,{recursive:true,force:true}));
   const url=`http://127.0.0.1:${server.address().port}/`;
   const digest=createHash('sha256').update(body).digest('hex');
@@ -229,7 +231,7 @@ test('download-export requires an independent digest when two tasks share a link
         requests.length=0;
         clicks.length=0;
         const {ok,report}=await invokeExport(work,url+layout,{...spec,expected:{filename:'bill.csv',sha256}},7000);
-        assert.deepEqual(requests,['/file/shared']);
+        assert.deepEqual(requests,['/file/shared'],report.error?.code??report.code);
         assert.deepEqual(clicks,['/clicked/JOB-A']);
         assert.equal(report.completed_actions,1);
         const copies=(await readdir(work,{recursive:true})).filter(path=>basename(path).startsWith('verified-'));
@@ -250,6 +252,9 @@ test('download-export requires an independent digest when two tasks share a link
           assert.equal(report.result.file.sha256,digest);
           assert.equal(await readFile(report.result.file.path,'utf8'),body);
           assert.equal(copies.length,1);
+          if(process.platform==='linux'){
+            assert.equal(await realpath(dirname(report.result.file.path)),await realpath(join(work,copies[0])));
+          }
         }
       }
     });
