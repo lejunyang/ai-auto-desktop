@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
 import {mkdtemp,readFile,rm,stat,lstat,writeFile,mkdir} from 'node:fs/promises';
 import {join,resolve,dirname,basename} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -24,6 +25,33 @@ async function until(fn) {
 }
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const exists=async path=>stat(path).then(()=>true,()=>false);
+
+async function browserTool(name, args, flags=[], env={}) {
+  const child=spawn(aad,['mcp',...flags],{stdio:['pipe','pipe','inherit'],env:{...process.env,...env}});
+  try {
+    const lines=createInterface({input:child.stdout});
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})+'\n');
+    for await(const line of lines) {
+      const reply=JSON.parse(line);
+      if(reply.id===1) {
+        assert.ok(reply.result,line);
+        return JSON.parse(reply.result.content[0].text);
+      }
+    }
+    assert.fail('MCP exited before sending a response');
+  } finally {
+    child.stdin.end();
+  }
+}
+
+test('background browser_open refuses close_running before profile selection, even headless', {timeout:10000},async()=>{
+  const refused=await browserTool('browser_open',{browser:family,headless:true,close_running:true,copy_profile:'Missing'},
+    ['--allow-input','--execution','background']);
+  assert.equal(refused.code,'CONTROL.BACKGROUND_UNAVAILABLE');
+  assert.equal(refused.effect,'not_applied');
+  assert.equal(refused.details.dispatched,false);
+  assert.match(refused.hint,/close_running/);
+});
 
 test('launch records initial traffic, reuses profiles and cleans only owned browser state', {skip:!process.env.AAD_TEST_CHROME,timeout:90000},async()=>{
   const root=await mkdtemp(join(tmpdir(),'aad-launch-test-'));
@@ -206,10 +234,23 @@ test('occupied non-CDP profiles require opt-in termination and unrelated browser
     const selection=['--existing-profile','--profile-source',profile];
     const refused=await command([...base,'--out',join(root,'blocked'),...selection]).done;
     assert.notEqual(refused.code,0);assert.match(refused.stdout+refused.stderr,/--kill-browser/);
+    const error=JSON.parse(refused.stdout).error;
+    assert.equal(error.code,'BROWSER.RECORDING_FAILED');
+    assert.match(error.message,/occupied by browser PID/);
+    assert.match(error.hint,/aad apps.*aad describe/);
+    assert.match(error.hint,/unsaved/);
     await assertAlive();assert.equal(await exists(join(root,'blocked')),false);
     const helper=join(dirname(aad),process.platform==='win32'?'aad-browser.exe':'aad-browser');
     const helperRefused=await command(['--browser',family,'--existing-profile','--profile-source',profile,'--port','19333'],helper).done;
     assert.notEqual(helperRefused.code,0);assert.match(helperRefused.stderr,/--kill-browser/);
+    assert.match(helperRefused.stderr,/aad apps.*aad describe.*--kill-browser/);
+    const mcp=await browserTool('browser_open',{browser:family,profile_dir:profile,headless:true},['--allow-input']);
+    assert.equal(mcp.code,'BROWSER.START_FAILED');
+    assert.equal(mcp.effect,'not_applied');
+    assert.match(mcp.message,/occupied by browser PID/);
+    assert.doesNotMatch(mcp.message,/--kill-browser/);
+    assert.match(mcp.hint,/control_targets.*control_observe/);
+    assert.match(mcp.hint,/headless/);
     await assertAlive();
     const invalid=await command([...base,'--out',join(root,'invalid'),'--existing-profile','Missing','--profile-source',profile,'--kill-browser']).done;
     assert.notEqual(invalid.code,0);await assertAlive();

@@ -120,7 +120,7 @@ pub struct Start {
     /// Source user-data directory; defaults to the selected browser's daily data.
     #[arg(long, requires = "existing_profile")]
     profile_source: Option<PathBuf>,
-    /// If occupied, close the browser using this user-data directory before starting.
+    /// Close all browser windows sharing the directory. Unsaved work may be lost.
     #[arg(long, requires = "browser")]
     kill_browser: bool,
     /// Override executable discovery (use the matching --browser family).

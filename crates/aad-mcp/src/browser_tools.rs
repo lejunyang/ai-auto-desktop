@@ -116,7 +116,7 @@ requests are kept.",
                         "type": "boolean",
                         "description": "If a browser is using the profile to copy or the \
             working directory, close that browser first. Only when the person agreed: it \
-            closes their windows."
+            closes all windows sharing the directory and can lose unsaved work. Unavailable in background sessions."
                     },
                     "headless": {"type": "boolean", "description": "No visible window."},
                     "record": record_schema()
@@ -623,6 +623,14 @@ impl Browsers {
             }
         }
         let headless = arguments["headless"].as_bool().unwrap_or(false);
+        // A headless replacement can still close a person's visible windows.
+        if session.policy().execution == Some(Execution::Background)
+            && arguments["close_running"] == true
+        {
+            let mut error = background::unavailable(Reason::SessionIsBackground).to_json();
+            error["hint"] = json!("Omit close_running. For a separate empty browser use headless: true without profile_dir or copy_profile.");
+            return Err(error);
+        }
         if session.policy().execution == Some(Execution::Background)
             && !headless
             && !background::on_own_desktop()
@@ -713,11 +721,10 @@ impl Browsers {
         }, &Guard(session, context))
         .map_err(|e| {
             if let Err(cancelled) = context.remaining() { return cancelled.to_json(); }
-            refused(
-                "BROWSER.START_FAILED",
-                e.to_string(),
-                Some("If the profile is in use, close that browser or pass close_running with the person's agreement."),
-            )
+            let hint = e.is::<launch::ProfileConflict>().then_some(
+                "Inspect existing windows with control_targets then control_observe. For a separate empty browser, use headless: true without copy_profile, profile_dir or close_running."
+            );
+            refused("BROWSER.START_FAILED", e.to_string(), hint)
         })?;
         // Install the policy on the blank candidate before its first navigation.
         // Publication acquires the same owner while this reference is alive.

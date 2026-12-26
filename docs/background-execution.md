@@ -16,7 +16,8 @@
 - 几处同时给出时取更严的一个；`AAD_EXECUTION` 写错会直接报错退出，不会按前台执行。
 - 不写 `execution` 时行为和以前一样，回答里也不多任何字段。写 `foreground` 只多出下面的回执。
 - 工作流允许运行的脚本和插件是你自己的代码，不在管辖范围内。直接调用驱动动作的步骤只放行“只看不动”的。
-- 后台会话里 `browser_open` 要带 `headless: true`；`desktop_launch` 和全局快捷键一律拒绝。
+- 后台会话里 `browser_open` 要带 `headless: true`（独立桌面除外）。即使新浏览器没有窗口，也不能用 `close_running: true` 关闭现有浏览器。要保留原窗口，可用[只读观察或独立实例](browser-recording.md#开始录制)。
+- 后台会话拒绝全局快捷键，`desktop_launch` 只在独立桌面上可用。
 
 ## 哪些动作可以
 

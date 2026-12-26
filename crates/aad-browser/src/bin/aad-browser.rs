@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 #[derive(Parser)]
-#[command(about = "Launch a Chromium browser with CDP; occupied profiles require --kill-browser")]
+#[command(about = "Launch a Chromium browser with CDP; occupied profiles are preserved by default")]
 struct Args {
     #[arg(long, default_value = "edge", value_parser = ["edge", "chrome", "brave"])]
     browser: String,
@@ -27,7 +27,7 @@ struct Args {
     /// List available profile IDs and names without starting a browser.
     #[arg(long)]
     profiles: bool,
-    /// Explicitly close the browser occupying the selected user-data directory.
+    /// Close all browser windows sharing the directory. Unsaved work may be lost.
     #[arg(long)]
     kill_browser: bool,
     #[arg(long)]
@@ -128,7 +128,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !ready {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("debug endpoint did not start; browser may already use this profile; retry with --kill-browser or choose another profile".into());
+        return Err("debug endpoint did not start; check the port and profile. Inspect existing windows with `aad apps` then `aad describe <resource_id>`.".into());
     }
     if args.detached {
         drop(child);
@@ -143,6 +143,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 fn main() {
     if let Err(error) = run(Args::parse()) {
         eprintln!("{error}");
+        if let Some(conflict) = error.downcast_ref::<aad_browser::launch::ProfileConflict>() {
+            eprintln!("{}", conflict.cli_hint());
+        }
         std::process::exit(1);
     }
 }

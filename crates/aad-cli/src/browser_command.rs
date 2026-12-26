@@ -94,8 +94,11 @@ pub fn record(command: &browser_record::Command) -> (Value, u8) {
                     EXIT_FAILED,
                 );
             }
+            let extra = error
+                .downcast_ref::<aad_browser::launch::ProfileConflict>()
+                .map(|conflict| serde_json::json!({"hint": conflict.cli_hint()}));
             (
-                failure("BROWSER.RECORDING_FAILED", &error.to_string(), None),
+                failure("BROWSER.RECORDING_FAILED", &error.to_string(), extra),
                 EXIT_FAILED,
             )
         }

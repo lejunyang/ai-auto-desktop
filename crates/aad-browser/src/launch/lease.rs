@@ -37,14 +37,15 @@ fn guard(path: &Path) -> super::Result<Guard> {
         .create(true)
         .truncate(false)
         .open(path.join(GUARD))?;
-    file.try_lock_exclusive().map_err(|e| {
+    if let Err(e) = file.try_lock_exclusive() {
         if e.kind() == ErrorKind::WouldBlock {
-            "profile is owned by an active AAD browser session; close that session first"
-                .to_string()
-        } else {
-            format!("cannot check AAD profile ownership: {e}")
+            return Err(super::ProfileConflict::unverified(
+                "profile is owned by an active AAD browser session",
+            )
+            .into());
         }
-    })?;
+        return Err(format!("cannot check AAD profile ownership: {e}").into());
+    }
     Ok(Guard(file))
 }
 
@@ -109,7 +110,10 @@ fn reclaim_with(path: &Path, owner_alive: impl FnOnce(&Path) -> bool) -> super::
         Err(e) => return Err(e.into()),
     };
     if bytes != MARKER.as_bytes() && owner_alive(&sentinel) {
-        return Err("profile has a legacy AAD lease with a possible live owner; close other AAD browser sessions and retry so it can be recovered automatically".into());
+        return Err(super::ProfileConflict::unverified(
+            "profile has a legacy AAD lease with a possible live owner",
+        )
+        .into());
     }
     match fs::remove_file(sentinel) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),

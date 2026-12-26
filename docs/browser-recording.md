@@ -24,7 +24,7 @@ aad browser record profiles --browser edge
 aad browser record start --browser edge --existing-profile 'Profile 1' `
   --url 'https://example.com' --out ./work-recording
 
-# 被占用时默认报错。确认需要关闭占用浏览器并重新启动，再显式加此参数。
+# 被占用时默认保留原窗口。保存所有窗口里的工作、确认同意关闭后才能加此参数。
 aad browser record start --browser edge --existing-profile 'Profile 1' --kill-browser `
   --url 'https://example.com' --out ./restart-recording
 ```
@@ -35,7 +35,11 @@ aad browser record start --browser edge --existing-profile 'Profile 1' --kill-br
 
 停止时关闭本次启动的浏览器。默认新 profile 与临时登录副本随后清理；显式指定的 `--profile-dir` 保留。附加模式不关闭用户已有浏览器。当前不提供录制结束后保持新启动窗口的参数。
 
-`--profile-dir` 是完整的工作 **user-data-dir**（包含 `Local State`、`Default` 等），不是其中的 `Default` 子目录，也不应直接指向日常默认数据目录。源目录或工作目录被占用时，提示占用进程和 `--kill-browser`，默认不会关闭任何已有浏览器。显式加 `--kill-browser` 后，按当前用户、浏览器可执行文件、资料目录及进程身份确认归属后结束该浏览器进程树；其他资料目录的浏览器保持运行。**同一 user-data-dir 中多个 profile 可能共用浏览器进程，这些窗口会一起关闭**。无法验证归属时，即使指定该参数也要求手动处理，不按进程名称批量结束。
+`--profile-dir` 是完整的工作 **user-data-dir**（包含 `Local State`、`Default` 等），不是其中的 `Default` 子目录，也不应直接指向日常默认数据目录。源目录或工作目录被占用时，默认保留已有窗口。要继续工作，可以根据任务选一条路。
+
+- 只看现有窗口时，先用 `aad apps` 找到 `resource_id`，再用 `aad describe <resource_id>` 读取桌面无障碍接口提供的内容。MCP 用 `control_targets` 和 `control_observe`。这条路不能录制网页网络请求。
+- 现有浏览器已经开启 CDP 且知道端口时，用下文的附加模式。可以从空白环境重新开始时，MCP 用 `browser_open({"browser":"chrome","headless":true})`。它启动独立实例，不带原窗口的登录状态。只换资料目录但仍打开可见窗口，可能抢走焦点。
+- **同一 user-data-dir 中多个 profile 可能共用浏览器进程，关闭时会丢失未保存的输入。** 先征得使用者同意，再用 `--kill-browser` 或 MCP 的 `close_running: true`。启动器按当前用户、浏览器可执行文件、资料目录及进程身份确认归属后结束该浏览器进程树。无法核实归属时拒绝关闭，不按进程名称批量结束。
 
 Linux 上没有任何进程持有资料目录、只剩上次留下的 `SingletonLock` 时，按 Chromium 自己的规则判断它是不是残留，是就删掉 `SingletonLock`、`SingletonSocket`、`SingletonCookie` 再启动，不需要 `--kill-browser`（不结束任何进程）。判为残留要同时满足：aad 在初始 PID 命名空间里（看得到所有进程）；锁里的主机名是本机；锁里的 PID 已经不存在、是内核线程，或是可执行文件不属于 Chrome / Edge / Brave 的进程（沙箱里的浏览器随沙箱结束后，锁里记的是沙箱内部的 PID，在宿主上可能正好是别的进程）；`SingletonSocket` 不存在、指向已经不存在的文件，或者文件还在但连不上（浏览器被强杀后 socket 文件会留在 `/tmp`）。socket 有进程在听、PID 是正在运行的浏览器、读不到 PID 的信息、锁属于别的主机时照旧拒绝，错误信息的括号里写明是哪一条。Windows 的 `lockfile` 只在浏览器仍持有时拒绝，残留文件本来就不挡启动。
 

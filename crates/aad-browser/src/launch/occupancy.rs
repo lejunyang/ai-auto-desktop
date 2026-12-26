@@ -7,6 +7,38 @@ use sysinfo::{
     Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System, UpdateKind,
 };
 
+/// Keep the evidence independent of the caller's recovery options. Only a
+/// verified browser owner can be closed by a launcher.
+#[derive(Debug)]
+pub struct ProfileConflict {
+    message: String,
+    verified: bool,
+}
+
+impl ProfileConflict {
+    pub(super) fn unverified(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            verified: false,
+        }
+    }
+
+    pub fn cli_hint(&self) -> &'static str {
+        if self.verified {
+            "Inspect existing windows with `aad apps` then `aad describe <resource_id>`. Only with consent: --kill-browser closes all windows sharing this directory and can lose unsaved work."
+        } else {
+            "Inspect existing windows with `aad apps` then `aad describe <resource_id>`. Wait for the profile to become available before retrying."
+        }
+    }
+}
+
+impl std::fmt::Display for ProfileConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ProfileConflict {}
+
 fn refresh(system: &mut System) {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -120,7 +152,10 @@ fn settle(
         match scan()? {
             Scan::Owners(owners) => return Ok(owners),
             Scan::Unverified(pid) if waits >= SETTLE_STEPS => {
-                return Err(format!("cannot verify browser PID {pid}'s profile/owner; close it manually (even --kill-browser cannot select it safely)").into());
+                return Err(ProfileConflict::unverified(format!(
+                    "cannot verify browser PID {pid}'s profile/owner"
+                ))
+                .into());
             }
             Scan::Unverified(_) => {
                 wait(SETTLE_STEP);
@@ -465,7 +500,19 @@ pub(super) fn ensure_available_guarded(
     let mut system = System::new();
     let owners = roots(&mut system, &path)?;
     if !owners.is_empty() && !kill {
-        return Err(format!("profile source/working directory {} is occupied by browser PID(s) {}; close it or add --kill-browser to close all browser windows sharing this user-data directory and start again", path.display(), owners.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")).into());
+        return Err(ProfileConflict {
+            message: format!(
+                "profile source/working directory {} is occupied by browser PID(s) {}",
+                path.display(),
+                owners
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            verified: true,
+        }
+        .into());
     }
     if !owners.is_empty() {
         eprintln!("--kill-browser: closing browser PID(s) {} using {}; all profiles sharing this directory may close.", owners.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "), path.display());
@@ -579,7 +626,10 @@ pub(super) fn ensure_available_guarded(
     {
         const ERROR_SHARING_VIOLATION: i32 = 32;
         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-            return Err("profile has a browser lock but its owner cannot be verified; close it manually. --kill-browser never kills an unverified process".into());
+            return Err(ProfileConflict::unverified(
+                "profile has a browser lock but its owner cannot be verified",
+            )
+            .into());
         }
     }
     if let Ok(contents) = std::fs::read_to_string(path.join("DevToolsActivePort")) {
@@ -589,7 +639,10 @@ pub(super) fn ensure_available_guarded(
             .and_then(|s| s.parse().ok())
             .is_some_and(crate::cdp::Client::available)
         {
-            return Err("profile has an active CDP endpoint with no verified owner; attach with --page or close it manually".into());
+            return Err(ProfileConflict::unverified(
+                "profile has an active CDP endpoint with no verified owner",
+            )
+            .into());
         }
     }
     // No browser holds the directory, so a leftover lock is recovered the way
@@ -607,7 +660,10 @@ pub(super) fn ensure_available_guarded(
     let reason = "leftover locks are only recovered on Linux";
     #[cfg(unix)]
     if std::fs::symlink_metadata(path.join("SingletonLock")).is_ok() {
-        return Err(format!("profile has a browser lock but its owner cannot be verified ({reason}); close it manually. --kill-browser never kills an unverified process").into());
+        return Err(ProfileConflict::unverified(format!(
+            "profile has a browser lock but its owner cannot be verified ({reason})"
+        ))
+        .into());
     }
     Ok(())
 }
