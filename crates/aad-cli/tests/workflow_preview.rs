@@ -1,4 +1,4 @@
-//! The three read-only ways to inspect the same recording, without a desktop.
+//! Workflow descriptions and error reports through the real CLI and MCP server.
 use aad_control::steps::{workflow, Step};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -6,9 +6,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn inspect(directory: &Path, args: &[&str], desktop: &str) -> Value {
+    call(directory, args, desktop, "describe_workflow", 0)
+}
+
+fn call(directory: &Path, args: &[&str], desktop: &str, tool: &str, exit: i32) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_aad"))
         .args(args)
         .env("AAD_RECORDINGS_DIR", directory)
+        .env("AAD_CONTROL_LEASE_DIR", directory.join("leases"))
         .env("XDG_SESSION_TYPE", desktop)
         .env_remove("AAD_CDP_PORT")
         .env_remove("DISPLAY")
@@ -21,14 +26,16 @@ fn inspect(directory: &Path, args: &[&str], desktop: &str) -> Value {
     let mcp = args[0] == "mcp";
     if mcp {
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"describe_workflow","arguments":{"name":"example"}}});
+            "params":{"name":tool,"arguments":{"name":"example"}}});
         writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
     }
     let output = child.wait_with_output().unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(output.status.success(), "{value}");
+    assert_eq!(output.status.code(), Some(exit), "{value}");
     if mcp {
-        assert_eq!(value["result"]["isError"], false, "{value}");
+        if tool == "describe_workflow" {
+            assert_eq!(value["result"]["isError"], false, "{value}");
+        }
         return serde_json::from_str(value["result"]["content"][0]["text"].as_str().unwrap())
             .unwrap();
     }
@@ -196,4 +203,43 @@ fn sensitive_input_declarations_reveal_only_shape_on_both_surfaces() {
         assert_eq!(input["schema"], mcp["inputs"][name]["schema"]);
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), document.to_string());
+}
+
+#[test]
+fn computed_keys_do_not_reach_cli_mcp_or_journal_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let journal = path.join("run.ndjson");
+    let workflow = json!({
+        "apiVersion":"ai-auto-desktop.dev/v1alpha1","kind":"Workflow","metadata":{"name":"example"},
+        "budgets":{"max_duration":"10s","max_executed_steps":5},
+        "inputs":{
+            "choices":{"schema":{"type":"object"},"default":{}},
+            "pin":{"schema":{"type":"string"},"sensitive":true,"default":"hidden_default"}
+        },
+        "steps":[{"id":"lookup","type":"return","value":"${{ inputs.choices[inputs.pin] }}"}]
+    });
+    std::fs::write(path.join("example.workflow.json"), workflow.to_string()).unwrap();
+    let cli = call(
+        path,
+        &[
+            "run",
+            "example",
+            "--inputs",
+            r#"{"pin":"hidden_supplied"}"#,
+            "--journal",
+            journal.to_str().unwrap(),
+        ],
+        "x11",
+        "",
+        1,
+    );
+    let mcp = call(path, &["mcp", "--allow-input"], "x11", "run_workflow", 0);
+    let log = std::fs::read_to_string(journal).unwrap();
+    for report in [cli.to_string(), mcp.to_string(), log] {
+        assert!(report.contains("EXPRESSION.EVALUATION_FAILED"));
+        assert!(report.contains("lookup"));
+        assert!(report.contains("line 1, column"));
+        assert!(!report.contains("hidden_"));
+    }
 }

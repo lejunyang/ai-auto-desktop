@@ -354,13 +354,14 @@ impl Compiler {
 
     /// Any value that may contain interpolated templates at any depth.
     fn values(&mut self, value: &Value, path: &str) {
-        self.visit_value_expressions(value, path, &mut |_| {});
+        self.visit_value_expressions(value, path, false, &mut |_| {});
     }
 
     fn visit_value_expressions(
         &mut self,
         value: &Value,
         path: &str,
+        sensitive_default: bool,
         visit: &mut impl FnMut(&CompiledExpression),
     ) {
         match value {
@@ -372,18 +373,36 @@ impl Compiler {
                 for (_, _, inner) in spans {
                     match compile_expression(inner.trim()) {
                         Ok(expression) => visit(&expression),
-                        Err(error) => self.issue(path, error.to_string(), "expression"),
+                        Err(mut error) => {
+                            if sensitive_default {
+                                // Keep the line and column, never a token from the default.
+                                error.message =
+                                    "invalid expression in sensitive input default".into();
+                            }
+                            self.issue(path, error.to_string(), "expression");
+                        }
                     }
                 }
             }
             Value::Object(map) => {
                 for (key, item) in map {
-                    self.visit_value_expressions(item, &format!("{path}.{key}"), visit);
+                    // Keys inside a sensitive default are input data too.
+                    let child = if sensitive_default {
+                        path
+                    } else {
+                        &format!("{path}.{key}")
+                    };
+                    self.visit_value_expressions(item, child, sensitive_default, visit);
                 }
             }
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
-                    self.visit_value_expressions(item, &format!("{path}[{index}]"), visit);
+                    let child = if sensitive_default {
+                        path
+                    } else {
+                        &format!("{path}[{index}]")
+                    };
+                    self.visit_value_expressions(item, child, sensitive_default, visit);
                 }
             }
             _ => {}
@@ -1175,7 +1194,7 @@ impl Compiler {
             }
 
             let mut references = BTreeSet::new();
-            self.visit_value_expressions(assigned, &assign_path, &mut |expression| {
+            self.visit_value_expressions(assigned, &assign_path, false, &mut |expression| {
                 if check_references {
                     references.extend(expression.required_variable_references());
                 }
@@ -1431,7 +1450,15 @@ impl Compiler {
             }
             for key in ["default", "initial", "value"] {
                 if let Some(found) = item.get(key) {
-                    self.values(found, &format!("{item_path}.{key}"));
+                    let sensitive_default = kind == "inputs"
+                        && key == "default"
+                        && item.get("sensitive") == Some(&Value::Bool(true));
+                    self.visit_value_expressions(
+                        found,
+                        &format!("{item_path}.{key}"),
+                        sensitive_default,
+                        &mut |_| {},
+                    );
                 }
             }
             result.insert(
@@ -2330,6 +2357,23 @@ mod tests {
             .issues
             .iter()
             .all(|issue| issue.code == "unknown_variable_reference"));
+    }
+
+    #[test]
+    fn invalid_sensitive_defaults_keep_the_input_path_without_their_contents() {
+        let mut value = minimal(json!([{"id":"done","type":"return"}]));
+        let broken = json!([{"private_key":"${{", "private_other":"${{ @ }}"}]);
+        value["inputs"] = json!({
+            "pin":{"schema":true,"sensitive":true,"default":broken},
+            "ordinary":{"schema":true,"default":[{"field":"${{"}]}
+        });
+        let error = compile(value).unwrap_err();
+        assert_eq!(error.issues.len(), 3);
+        assert_eq!(error.issues[0].path, "$.inputs.pin.default");
+        assert_eq!(error.issues[1].path, "$.inputs.pin.default");
+        assert_eq!(error.issues[2].path, "$.inputs.ordinary.default[0].field");
+        assert!(!error.to_json().to_string().contains("private_"));
+        assert!(!error.to_json().to_string().contains('@'));
     }
 
     #[test]
