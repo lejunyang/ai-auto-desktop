@@ -78,6 +78,10 @@ aad browser collect-table --url 'http://localhost:8080/bills' --browser-port 922
 - `actions` 是已确认的动作数。`unconfirmed_actions: 1` 表示最后一次操作可能已经派发。先重新观察页面，检查滚动位置或分页状态，避免重复操作。
 - `last_observation` 只取自已有观察，首次观察失败时为 `null`。页面可见性（`visibility_state`）和最近一次可读的滚动位置（`viewport.offset`）各带自己的 `elapsed_ms`。页面报告 `hidden` 时，无法据此判断窗口是否被遮住或最小化。
 
+页面可能先显示下一页，再等服务器确认。若请求守卫拦截了采集期间的请求，`aad browser collect-table` 会以 1 退出，`error.cause.code` 为 `BROWSER.REQUEST_BLOCKED`，拦截记录在 `error.details.blocked_requests`。即使已读到预期行数，也不会导出 CSV 或对账。
+
+若采集时限耗尽时审批仍未结束，检查 `error.details.request_gate_decided` 是否为 `false`。请求可能稍后获准发出。先核对页面和请求结果，避免重复点击。
+
 远端请求开始写入后，若传输中断或客户端等不到回复，就无法取得现场进度。此时 `effect` 为 `unknown`，不要自动重试。
 
 ## CSV 文件与差异

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {readFile, writeFile} from 'node:fs/promises';
-import {join, resolve} from 'node:path';
+import {createServer} from 'node:http';
+import {join} from 'node:path';
 import {test} from 'node:test';
 import {promisify} from 'node:util';
-import {fixture} from './fixture.mjs';
+import {cli, fixture} from './fixture.mjs';
 
 test('one CLI invocation traverses Chromium, exports CSV and compares exact amounts',
   {skip: !process.env.AAD_TEST_CHROME, timeout: 60000}, async t => {
@@ -20,7 +21,6 @@ test('one CLI invocation traverses Chromium, exports CSV and compares exact amou
     t.after(() => page.close());
     const spec={table:{role:'table',name:'Bills'},columns:['ID','Amount','Note'],row_key:'ID',
       expected_rows:2,traversal:{mode:'pagination',next:{role:'button',name:'Next'}}};
-    const cli=process.env.AAD_TEST_CLI || resolve('target/debug/aad');
     const args=['browser','collect-table','--url',page.url,'--spec','spec.json','--browser-port',String(page.port)];
     const invoke=(...options)=>promisify(execFile)(cli,[...args,...options],{
       cwd:page.root,env:{...process.env,AAD_CONTROL_LEASE_DIR:join(page.root,'leases')}
@@ -117,4 +117,89 @@ test('one CLI invocation traverses Chromium, exports CSV and compares exact amou
     });
     assert.equal(await page.cdp.eval('wheels'),1);
     await assert.rejects(readFile(join(page.root,'timeout.csv')), {code:'ENOENT'});
+  });
+
+test('collect-table checks the request gate even when Next updates the table locally',
+  {skip: !process.env.AAD_TEST_CHROME, timeout: 30000}, async t => {
+    const asked=[], received=[];
+    const page=await fixture((req,res)=>{
+      if(req.method==='POST') {
+        received.push(req.url.split('?')[0]);
+        res.end('ok');
+        return;
+      }
+      res.setHeader('Content-Type','text/html');
+      res.end(`<table aria-label="Items"><tr><th>ID</th></tr><tr><td>private-first</td></tr></table>
+        <button>Next</button><script>
+        const next=document.querySelector('button'), cell=document.querySelector('td');
+        window.clicks=[];
+        next.onclick=e=>{
+          clicks.push(e.isTrusted);
+          window.sent=fetch('/second?token=private-query',{method:'POST',body:'private-body'}).then(()=>true,()=>false);
+          cell.textContent='private-second';
+          next.disabled=true;
+        };
+        </script>`);
+    });
+    t.after(()=>page.close());
+    let decision='deny';
+    const policy=createServer(async (req,res)=>{
+      if(req.method==='POST') {
+        let body='';
+        for await(const chunk of req) body+=chunk;
+        asked.push(new URL(JSON.parse(body).url).pathname);
+        if(decision==='wait') return;
+        res.end(JSON.stringify({decision,message:'policy private-token'}));
+      } else {
+        res.end(JSON.stringify({revision:'1',watch:[{host:'127.0.0.1',methods:['POST']}]}));
+      }
+    });
+    await new Promise(resolve=>policy.listen(0,'127.0.0.1',resolve));
+    t.after(()=>{policy.close();policy.closeAllConnections()});
+    const env={...process.env,HOME:page.root,LOCALAPPDATA:page.root,AAD_CONTROL_LEASE_DIR:join(page.root,'leases'),
+      AAD_REQUEST_GATE_URL:'http://127.0.0.1:'+policy.address().port+'/policy',AAD_REQUEST_GATE_TOKEN:'private-token'};
+    delete env.OMEM_URL;
+    delete env.OMEM_TOKEN;
+    await writeFile(join(page.root,'spec.json'),JSON.stringify({
+      table:{role:'table',name:'Items'},columns:['ID'],row_key:'ID',expected_rows:2,
+      traversal:{mode:'pagination',next:{role:'button',name:'Next'}}
+    }));
+    const csv='ID\r\nprivate-first\r\nprivate-second\r\n';
+    await writeFile(join(page.root,'expected.csv'),csv);
+    for(const mode of ['deny','allow','wait']) {
+      decision=mode;
+      const output=mode+'.csv';
+      await page.cdp.eval("cell.textContent='private-first'; next.disabled=false; clicks=[]");
+      const {stdout,code=0}=await promisify(execFile)(cli,['browser','collect-table','--url',page.url,
+        '--spec','spec.json','--browser-port',String(page.port),'--allow-input','--compare-csv','expected.csv',
+        '--output',output,'--timeout-ms','2500'],{cwd:page.root,env}).catch(error=>error);
+      const report=JSON.parse(stdout);
+      // Pagination uses ordinary DOM activation. It must happen exactly once.
+      assert.deepEqual(await page.cdp.eval('[clicks,cell.textContent,next.disabled]'),[[false],'private-second',true]);
+      assert.deepEqual(asked.splice(0),['/second']);
+      if(mode!=='wait') assert.equal(await page.cdp.eval('sent'),mode==='allow');
+      assert.deepEqual(received.splice(0),mode==='allow'?['/second']:[]);
+      if(mode==='allow') {
+        assert.equal(code,0);
+        assert.equal(report.complete,true);
+        assert.equal(report.matches,true);
+        assert.equal(await readFile(join(page.root,output),'utf8'),csv);
+        continue;
+      }
+      assert.equal(code,1);
+      assert.doesNotMatch(stdout,/private-/);
+      assert.equal(report.comparison,undefined);
+      assert.equal(report.error.code,'CLI.TABLE_ERROR');
+      assert.equal(report.error.cause.code,mode==='deny'?'BROWSER.REQUEST_BLOCKED':'CONTROL.TIMEOUT');
+      assert.equal(report.error.effect,'unknown');
+      const {collection,blocked_requests,request_gate_decided}=report.error.details;
+      assert.equal(request_gate_decided,mode==='deny');
+      if(mode==='deny') assert.deepEqual(blocked_requests.map(r=>r.decision),['deny']);
+      assert.equal(collection.complete,false);
+      assert.equal(collection.failed_stage,'request_gate');
+      assert.equal(collection.stop_reason,mode==='deny'?'provider_error':'timeout');
+      assert.equal(collection.actions,1);
+      assert.equal(collection.row_count,2);
+      await assert.rejects(readFile(join(page.root,output)),{code:'ENOENT'});
+    }
   });
