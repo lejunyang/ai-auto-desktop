@@ -316,7 +316,7 @@ fn gtk3_readonly_multiline(native_role: atspi::Role, states: Option<atspi::State
 
 /// GTK 4.8 gives a masked single-line GtkEntry the same Text role, states and
 /// interfaces as a plain one; only MultiLine proves an ordinary text editor.
-fn gtk4_multiline_editor(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
+fn editable_multiline_text(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
     native_role == atspi::Role::Text
         && states.is_some_and(|s| {
             s.contains(State::Editable)
@@ -1193,7 +1193,7 @@ impl LinuxBackend {
             .is_some_and(|(text, count)| complete_text(toolkit, *count, text));
         let value = value.map(|(text, _)| text);
         let gtk3 = toolkit == Some("gtk") && toolkit_version.starts_with("3.");
-        let gtk4_editor = gtk4_semantic && gtk4_multiline_editor(native_role, states);
+        let gtk4_editor = gtk4_semantic && editable_multiline_text(native_role, states);
         if (actionable || gtk4_editor)
             && interfaces.contains(Interface::EditableText)
             && !protected
@@ -1352,7 +1352,14 @@ impl LinuxBackend {
             ("selectable".into(), state_value(State::Selectable)),
             ("selected".into(), state_value(State::Selected)),
         ]);
-        // Internal only. STATE_NAMES deliberately omits this predicate.
+        // Internal only. STATE_NAMES deliberately omits these predicates.
+        if gtk3
+            && !protected
+            && native_role == atspi::Role::Text
+            && states.is_some_and(|s| s.contains(State::MultiLine))
+        {
+            states_map.insert("gtk3_multiline".into(), Some(true));
+        }
         if gtk3
             && matches!(
                 native_role,
@@ -1751,6 +1758,21 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<Value, AutomationError> {
         self.set_checkbox_state(target, verb, observed, checked, deadline)
+    }
+
+    fn gtk3_multiline_writable(&self, target: &NativeRef) -> bool {
+        let Ok(accessible) = self.accessible(target) else {
+            return false;
+        };
+        let Ok(role) = zbus::block_on(accessible.get_role()) else {
+            return false;
+        };
+        let Ok(states) = zbus::block_on(accessible.get_state()) else {
+            return false;
+        };
+        states.contains(State::Enabled)
+            && states.contains(State::Sensitive)
+            && editable_multiline_text(role, Some(states))
     }
 
     fn verify_fill(
@@ -5226,18 +5248,18 @@ mod capture_tests {
     fn gtk4_editor_requires_an_editable_multiline_text_role() {
         let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
         let editor = set(&[State::Editable, State::MultiLine, State::Sensitive]);
-        assert!(gtk4_multiline_editor(atspi::Role::Text, editor));
+        assert!(editable_multiline_text(atspi::Role::Text, editor));
         // A masked GtkEntry is a single-line Text node indistinguishable from
         // a plain one; GtkPasswordEntry has its own protected role.
         let single = set(&[State::Editable, State::Sensitive, State::Visible]);
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, single));
-        assert!(!gtk4_multiline_editor(atspi::Role::PasswordText, editor));
-        assert!(!gtk4_multiline_editor(atspi::Role::Entry, editor));
+        assert!(!editable_multiline_text(atspi::Role::Text, single));
+        assert!(!editable_multiline_text(atspi::Role::PasswordText, editor));
+        assert!(!editable_multiline_text(atspi::Role::Entry, editor));
         let read_only = set(&[State::Editable, State::MultiLine, State::ReadOnly]);
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, read_only));
+        assert!(!editable_multiline_text(atspi::Role::Text, read_only));
         let not_editable = set(&[State::MultiLine, State::Sensitive]);
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, not_editable));
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, None));
+        assert!(!editable_multiline_text(atspi::Role::Text, not_editable));
+        assert!(!editable_multiline_text(atspi::Role::Text, None));
     }
 
     #[test]
@@ -5278,7 +5300,7 @@ mod capture_tests {
                 Some(entry)
             ));
             for role in [atspi::Role::Text, atspi::Role::PasswordText] {
-                assert!(!gtk4_multiline_editor(role, Some(entry)));
+                assert!(!editable_multiline_text(role, Some(entry)));
             }
         }
         assert_eq!(

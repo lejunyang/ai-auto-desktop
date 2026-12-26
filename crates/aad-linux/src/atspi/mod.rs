@@ -393,6 +393,10 @@ pub trait AtspiBackend: Send + Sync {
         text: &str,
         deadline: Instant,
     ) -> Result<Value, AutomationError>;
+    /// Only the current role and states of the same GTK 3 text view, no text.
+    fn gtk3_multiline_writable(&self, _target: &NativeRef) -> bool {
+        false
+    }
     /// The rest of a large tree may have taken time to scan since this
     /// editor was read. Recheck just that accessible before a guarded write.
     fn verify_fill(
@@ -753,6 +757,7 @@ struct Record {
     fingerprints: BTreeMap<String, String>,
     // Only ids. The bounded text itself stays in the existing observation.
     complete_text: BTreeSet<String>,
+    gtk3_multiline: BTreeSet<String>,
     members: BTreeSet<String>,
     application_selector: Map<String, Value>,
     max_depth: u32,
@@ -1234,6 +1239,7 @@ impl AtspiProvider {
         let mut x11_windows = BTreeMap::new();
         let mut fingerprints = BTreeMap::new();
         let mut complete_text = BTreeSet::new();
+        let mut gtk3_multiline = BTreeSet::new();
         let mut members = BTreeSet::new();
         let mut structural_members = BTreeSet::new();
         for (index, item) in raw.nodes.into_iter().enumerate() {
@@ -1296,6 +1302,9 @@ impl AtspiProvider {
             let combo = eligible
                 .remove(&index)
                 .filter(|combo| member && !protected && combo.target == item.native);
+            if member && !protected && item.states.get("gtk3_multiline") == Some(&Some(true)) {
+                gtk3_multiline.insert(node_id.clone());
+            }
             if provenance.remove("complete_text") == Some(Value::Bool(true))
                 && !protected
                 && member
@@ -1393,6 +1402,7 @@ impl AtspiProvider {
             x11_windows,
             fingerprints,
             complete_text,
+            gtk3_multiline,
             members,
             application_selector: selector.clone(),
             max_depth,
@@ -1633,6 +1643,14 @@ impl AtspiProvider {
             {
                 return Err(fill_conflict());
             }
+        } else if action == "set_text"
+            && args["target"]["node_id"]
+                .as_str()
+                .is_some_and(|id| record.gtk3_multiline.contains(id))
+            && !fresh.gtk3_multiline.contains(&fresh_id)
+        {
+            // Losing the state set must not drop a known editor's dispatch guard.
+            return Err(multiline_unavailable());
         }
         // A change even *to* the requested state makes the observation stale.
         // Only the original, still-current state can authorize a no-op or write.
@@ -2080,6 +2098,14 @@ impl AtspiProvider {
                     .ok_or_else(fill_conflict)?,
                 deadline,
             )?;
+            remaining(deadline, false)?;
+        } else if action == "set_text" && fresh.gtk3_multiline.contains(&fresh_id) {
+            // The editor may have become read-only while scanning later nodes.
+            // Background fills already perform the stronger verification above.
+            remaining(deadline, false)?;
+            if !self.backend.gtk3_multiline_writable(&native) {
+                return Err(multiline_unavailable());
+            }
             remaining(deadline, false)?;
         }
         let mut dispatched = false;
@@ -4048,6 +4074,14 @@ fn invalid(message: impl Into<String>) -> AutomationError {
     driver_error("DRIVER.INVALID_REQUEST", message)
 }
 
+fn multiline_unavailable() -> AutomationError {
+    driver_error(
+        "DRIVER.ACTION_UNSUPPORTED",
+        "could not verify that the multiline editor is still writable",
+    )
+    .with_detail("dispatched", json!(false))
+}
+
 fn fill_conflict() -> AutomationError {
     driver_error(
         "DRIVER.FILL_CONFLICT",
@@ -4599,6 +4633,7 @@ mod tests {
         combo: Option<&'static str>,
         draft: Option<[(Option<&'static str>, bool); 2]>,
         late_edit: bool,
+        gtk3_multiline: [bool; 2],
         hit_chain: u8,
         path_supported: bool,
         scroll_supported: bool,
@@ -4724,6 +4759,10 @@ mod tests {
                     let (value, complete) = drafts[usize::from(fresh)];
                     node.role = "text".into();
                     node.states.insert("editable".into(), Some(true));
+                    node.states.insert(
+                        "gtk3_multiline".into(),
+                        Some(self.gtk3_multiline[usize::from(fresh)]),
+                    );
                     node.value = value.map(String::from);
                     node.provenance
                         .insert("complete_text".into(), json!(complete));
@@ -7153,6 +7192,36 @@ mod tests {
                 assert_eq!(err.effect, "not_applied");
                 assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
             }
+        }
+    }
+
+    #[test]
+    fn gtk3_multiline_needs_a_last_state_check_even_without_a_draft_guard() {
+        for gtk3_multiline in [[true, true], [true, false]] {
+            let backend = Arc::new(FakeBackend {
+                gtk3_multiline,
+                draft: Some([(Some("old"), true); 2]),
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            assert!(!snapshot.to_string().contains("gtk3_multiline"));
+            let args = json!({
+                "target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n0"},
+                "locator":{"name":"Save"}, "text":"replacement"
+            });
+            let failure = provider
+                .invoke(
+                    "desktop.linux_atspi.set_text@1",
+                    args,
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap_err();
+            assert_eq!(failure.code, "DRIVER.ACTION_UNSUPPORTED");
+            assert_eq!(failure.effect, "not_applied");
+            assert_eq!(failure.details["dispatched"], false);
+            assert!(!failure.retryable);
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
         }
     }
 

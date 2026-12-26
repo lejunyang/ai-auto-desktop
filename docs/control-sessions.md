@@ -29,7 +29,7 @@ Linux 下，若本次读取 AT-SPI 应用属性超时，`aad apps`、`targets` �
 应用恢复应答后，新列表不再带超时标记。
 
 GTK 3 的只读多行文本框不提供 `fill`。对观察时就只读的控件请求填值，返回 `CONTROL.ACTION_UNSUPPORTED`。
-如果观察后才改为只读，重新检查时会拒绝写入。默认和前台模式返回 `DRIVER.ACTION_UNSUPPORTED`，
+刷新整棵树后，写入前还会单独检查该控件的角色和状态。观察后改为只读时，默认和前台模式返回 `DRIVER.ACTION_UNSUPPORTED`，
 [后台模式](background-execution.md#后台填值和草稿)返回 `DRIVER.FILL_CONFLICT`。先核对当前编辑状态，不要自动重试。
 
 在 Linux X11 上，先用 `aad find <资源> --role combo_box --name "字号"` 查看 GTK 3 组合框。
