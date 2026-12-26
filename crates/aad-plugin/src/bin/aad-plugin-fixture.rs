@@ -45,7 +45,10 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(300));
             }
             "exits" => std::process::exit(3),
-            "noisy" => {
+            "noisy" | "noisy-tail" => {
+                if mode == "noisy-tail" {
+                    eprint!("{}", "x".repeat(128 * 1024));
+                }
                 eprintln!("diagnostic detail from the plugin");
                 std::process::exit(1);
             }

@@ -167,6 +167,19 @@ fn stderr_is_captured_and_attached_to_host_errors() {
 }
 
 #[test]
+fn eof_reports_the_bounded_stderr_tail_including_the_final_write() {
+    let mut plugin = start("noisy-tail");
+    let error = plugin
+        .invoke("fixture.noisy@1", json!({}), Some(Duration::from_secs(5)))
+        .expect_err("fixture exits");
+    assert_eq!(error.code, "PLUGIN.HOST_EOF");
+    assert!(error.dispatched());
+    let stderr = error.details["stderr"].as_str().expect("stderr");
+    assert_eq!(stderr.len(), 64 * 1024);
+    assert!(stderr.ends_with("diagnostic detail from the plugin\n"));
+}
+
+#[test]
 fn close_is_idempotent_and_terminates_the_process() {
     let mut plugin = start("responsive");
     plugin.close();

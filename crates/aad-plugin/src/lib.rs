@@ -19,7 +19,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod artifact;
@@ -35,6 +34,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const STDOUT_QUEUE_SIZE: usize = 128;
 const MAX_STDOUT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// A descendant outside the process group may still hold a pipe open.
+const STDERR_DRAIN_LIMIT: Duration = Duration::from_millis(100);
 /// Reserve most of a short startup budget for the request-based handshake.
 const MANIFEST_PROBE: Duration = Duration::from_millis(100);
 #[cfg(unix)]
@@ -181,7 +182,7 @@ pub struct ProcessPlugin {
     stdin: Option<ChildStdin>,
     events: Option<Receiver<StreamEvent>>,
     event_sender: Option<SyncSender<StreamEvent>>,
-    readers: Vec<JoinHandle<()>>,
+    stderr_done: Receiver<()>,
     shared: Arc<Shared>,
     /// Response ids that are paired but must be ignored, so a late proactive
     /// manifest cannot poison the first real invocation.
@@ -297,19 +298,20 @@ impl ProcessPlugin {
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
 
-        let mut readers = Vec::new();
+        let (stderr_finished, stderr_done) = mpsc::channel();
         {
             let sender = sender.clone();
             let shared = Arc::clone(&shared);
-            readers.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 read_stdout(stdout, sender, shared);
-            }));
+            });
         }
         {
             let shared = Arc::clone(&shared);
-            readers.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 read_stderr(stderr, shared);
-            }));
+                let _ = stderr_finished.send(());
+            });
         }
 
         let mut plugin = Self {
@@ -320,7 +322,7 @@ impl ProcessPlugin {
             stdin,
             events: Some(receiver),
             event_sender: Some(sender),
-            readers,
+            stderr_done,
             shared,
             discard_ids: HashSet::new(),
             #[cfg(windows)]
@@ -749,6 +751,9 @@ impl ProcessPlugin {
                     .as_mut()
                     .and_then(|child| child.try_wait().ok().flatten())
                     .and_then(|status| status.code());
+                // stdout EOF can race the final stderr reads. Reclaim the tree
+                // before draining, then snapshot the tail for the error.
+                self.close_with_stderr_deadline(deadline);
                 return Err(self
                     .host_error(
                         "PLUGIN.HOST_EOF",
@@ -802,6 +807,10 @@ impl ProcessPlugin {
 
     /// Terminate the plugin process tree.  Idempotent.
     pub fn close(&mut self) {
+        self.close_with_stderr_deadline(Instant::now());
+    }
+
+    fn close_with_stderr_deadline(&mut self, deadline: Instant) {
         if self.shared.closed.swap(true, Ordering::SeqCst) && self.child.is_none() {
             return;
         }
@@ -816,12 +825,17 @@ impl ProcessPlugin {
         if let Some(mut child) = self.child.take() {
             self.terminate(&mut child);
         }
-        self.shared.reader_stop.store(true, Ordering::SeqCst);
         self.events = None;
         self.event_sender = None;
-        for reader in std::mem::take(&mut self.readers) {
-            let _ = reader.join();
+        // A blocking read cannot be interrupted by reader_stop. Never join
+        // on inherited pipes or spend extra time draining on cancellation.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            let _ = self
+                .stderr_done
+                .recv_timeout(remaining.min(STDERR_DRAIN_LIMIT));
         }
+        self.shared.reader_stop.store(true, Ordering::SeqCst);
     }
 
     fn terminate(&mut self, child: &mut Child) {
@@ -943,6 +957,10 @@ fn read_stderr(mut stderr: std::process::ChildStderr, shared: Arc<Shared>) {
             Ok(count) => {
                 let text = String::from_utf8_lossy(&chunk[..count]);
                 if let Ok(mut buffer) = shared.stderr.lock() {
+                    // An inherited writer may have unblocked us after close.
+                    if shared.reader_stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     buffer.push_str(&text);
                     // Keep only the bounded tail.
                     if buffer.len() > MAX_STDERR_BYTES {
