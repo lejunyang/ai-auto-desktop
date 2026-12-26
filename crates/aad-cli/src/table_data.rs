@@ -406,11 +406,7 @@ pub(crate) fn compare_download(collection: &Path, csv: &Path, decimal: &[String]
 }
 
 pub fn collect(args: &CollectArgs) -> Result<Value, Value> {
-    use aad_control::{
-        browser::{BrowserBackend, PROVIDER},
-        table::Collection,
-        Operation, Policy, Request, Session,
-    };
+    use aad_control::{browser::PROVIDER, table::Collection, Operation, Policy, Request, Session};
     if !args.allow_input {
         return Err("table collection requires --allow-input".into());
     }
@@ -428,13 +424,14 @@ pub fn collect(args: &CollectArgs) -> Result<Value, Value> {
             Err(e) => return Err(e.to_string().into()),
         }
     }
-    let session = Session::new(
-        vec![std::sync::Arc::new(BrowserBackend::new(args.browser_port))],
+    let session = Session::browser_only(
         Policy {
             allow_input: true,
+            providers: [PROVIDER.into()].into(),
             execution: crate::execution::floor(None),
             ..Default::default()
         },
+        args.browser_port,
     );
     let request = |operation| {
         let mut req = Request::new(Some(session.id().into()), operation);

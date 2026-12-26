@@ -393,6 +393,10 @@ pub trait AtspiBackend: Send + Sync {
         text: &str,
         deadline: Instant,
     ) -> Result<Value, AutomationError>;
+    /// Only the current role and states of the same GTK 3 text view, no text.
+    fn gtk3_multiline_writable(&self, _target: &NativeRef) -> bool {
+        false
+    }
     /// The rest of a large tree may have taken time to scan since this
     /// editor was read. Recheck just that accessible before a guarded write.
     fn verify_fill(
@@ -753,6 +757,7 @@ struct Record {
     fingerprints: BTreeMap<String, String>,
     // Only ids. The bounded text itself stays in the existing observation.
     complete_text: BTreeSet<String>,
+    gtk3_multiline: BTreeSet<String>,
     members: BTreeSet<String>,
     application_selector: Map<String, Value>,
     max_depth: u32,
@@ -865,11 +870,19 @@ impl AtspiProvider {
                             state.invalidate_all();
                         }
                     }
-                    return Err(token.check().unwrap_err().with_effect(if written {
+                    let cancelled = token.check().unwrap_err().with_effect(if written {
                         "unknown"
                     } else {
                         "not_applied"
-                    }));
+                    });
+                    return Err(with_typing_cleanup(
+                        cancelled,
+                        short,
+                        match &result {
+                            Ok(reply) => reply["backend_result"]["input"].as_object(),
+                            Err(error) => Some(&error.details),
+                        },
+                    ));
                 }
             }
         }
@@ -1226,6 +1239,7 @@ impl AtspiProvider {
         let mut x11_windows = BTreeMap::new();
         let mut fingerprints = BTreeMap::new();
         let mut complete_text = BTreeSet::new();
+        let mut gtk3_multiline = BTreeSet::new();
         let mut members = BTreeSet::new();
         let mut structural_members = BTreeSet::new();
         for (index, item) in raw.nodes.into_iter().enumerate() {
@@ -1288,6 +1302,9 @@ impl AtspiProvider {
             let combo = eligible
                 .remove(&index)
                 .filter(|combo| member && !protected && combo.target == item.native);
+            if member && !protected && item.states.get("gtk3_multiline") == Some(&Some(true)) {
+                gtk3_multiline.insert(node_id.clone());
+            }
             if provenance.remove("complete_text") == Some(Value::Bool(true))
                 && !protected
                 && member
@@ -1385,6 +1402,7 @@ impl AtspiProvider {
             x11_windows,
             fingerprints,
             complete_text,
+            gtk3_multiline,
             members,
             application_selector: selector.clone(),
             max_depth,
@@ -1625,6 +1643,14 @@ impl AtspiProvider {
             {
                 return Err(fill_conflict());
             }
+        } else if action == "set_text"
+            && args["target"]["node_id"]
+                .as_str()
+                .is_some_and(|id| record.gtk3_multiline.contains(id))
+            && !fresh.gtk3_multiline.contains(&fresh_id)
+        {
+            // Losing the state set must not drop a known editor's dispatch guard.
+            return Err(multiline_unavailable());
         }
         // A change even *to* the requested state makes the observation stale.
         // Only the original, still-current state can authorize a no-op or write.
@@ -2073,6 +2099,14 @@ impl AtspiProvider {
                 deadline,
             )?;
             remaining(deadline, false)?;
+        } else if action == "set_text" && fresh.gtk3_multiline.contains(&fresh_id) {
+            // The editor may have become read-only while scanning later nodes.
+            // Background fills already perform the stronger verification above.
+            remaining(deadline, false)?;
+            if !self.backend.gtk3_multiline_writable(&native) {
+                return Err(multiline_unavailable());
+            }
+            remaining(deadline, false)?;
         }
         let mut dispatched = false;
         let gtk_pointer = node["provenance"]["coordinate_space"] == "gtk_window_logical";
@@ -2373,7 +2407,9 @@ impl AtspiProvider {
                         record.valid = false;
                     }
                 }
-                remaining(deadline, true)?;
+                remaining(deadline, true).map_err(|error| {
+                    with_typing_cleanup(error, Some(action), backend_result["input"].as_object())
+                })?;
                 Ok(
                     json!({"ok": true, "action": action, "resolved": target(&fresh, &fresh_id), "backend_result": backend_result}),
                 )
@@ -3988,6 +4024,25 @@ fn parse_bounds(value: Option<&Value>) -> Result<Bounds, AutomationError> {
     })
 }
 
+// Publication may time out or be cancelled after the helper returned. Keep
+// only the sanitized typing receipts, never the full backend reply.
+fn with_typing_cleanup(
+    mut error: AutomationError,
+    action: Option<&str>,
+    input: Option<&Map<String, Value>>,
+) -> AutomationError {
+    if let Some(input) =
+        input.filter(|i| action == Some("type_text") && i.contains_key("keyboard_mapping"))
+    {
+        for key in ["keyboard_mapping", "input_progress"] {
+            if let Some(value) = input.get(key) {
+                error.details.insert(key.into(), value.clone());
+            }
+        }
+    }
+    error
+}
+
 fn remaining(deadline: Instant, post_dispatch: bool) -> Result<Duration, AutomationError> {
     let value = deadline.saturating_duration_since(Instant::now());
     if value.is_zero() {
@@ -4017,6 +4072,14 @@ fn timeout_error(post_dispatch: bool) -> AutomationError {
 
 fn invalid(message: impl Into<String>) -> AutomationError {
     driver_error("DRIVER.INVALID_REQUEST", message)
+}
+
+fn multiline_unavailable() -> AutomationError {
+    driver_error(
+        "DRIVER.ACTION_UNSUPPORTED",
+        "could not verify that the multiline editor is still writable",
+    )
+    .with_detail("dispatched", json!(false))
 }
 
 fn fill_conflict() -> AutomationError {
@@ -4570,6 +4633,7 @@ mod tests {
         combo: Option<&'static str>,
         draft: Option<[(Option<&'static str>, bool); 2]>,
         late_edit: bool,
+        gtk3_multiline: [bool; 2],
         hit_chain: u8,
         path_supported: bool,
         scroll_supported: bool,
@@ -4695,6 +4759,10 @@ mod tests {
                     let (value, complete) = drafts[usize::from(fresh)];
                     node.role = "text".into();
                     node.states.insert("editable".into(), Some(true));
+                    node.states.insert(
+                        "gtk3_multiline".into(),
+                        Some(self.gtk3_multiline[usize::from(fresh)]),
+                    );
                     node.value = value.map(String::from);
                     node.provenance
                         .insert("complete_text".into(), json!(complete));
@@ -5238,10 +5306,21 @@ mod tests {
             _window: Option<&WindowAnchor>,
             _text: &str,
             _process_id: u32,
-            _deadline: Instant,
+            deadline: Instant,
             interval: Option<Duration>,
         ) -> Result<Value, AutomationError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
+            if self.late_write_success || self.cancel_in_write {
+                if self.late_write_success {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                } else {
+                    self.cancellation.as_ref().unwrap().cancel();
+                }
+                return Ok(json!({"input":{
+                    "keyboard_mapping":{"modified":true,"scope":"x11_core_keyboard","restore":"restored"},
+                    "input_progress":{"unit":"codepoint","released":true},"text":"private"
+                }}));
+            }
             Ok(json!({"mode": "unicode", "interval_ms":interval.map(|value| value.as_millis())}))
         }
         fn type_text_keys(
@@ -6865,6 +6944,37 @@ mod tests {
     }
 
     #[test]
+    fn typing_cleanup_survives_cancellation_or_deadline_after_helper_reply() {
+        for late in [false, true] {
+            let provider = AtspiProvider::new(Arc::new(FakeBackend {
+                late_write_success: late,
+                cancel_in_write: !late,
+                ..Default::default()
+            }))
+            .unwrap();
+            let observed = take_snapshot(&provider);
+            let error = provider.invoke_cancellable(
+                "desktop.linux_atspi.type_text@1",
+                json!({"target":{"snapshot_id":observed["snapshot_id"],"revision":observed["revision"],"node_id":"n0"},"locator":locator(),"text":"private"}),
+                Some(Duration::from_millis(100)),
+                &CancellationToken::new(),
+            ).unwrap_err();
+            assert_eq!(
+                error.code,
+                if late {
+                    "DRIVER.TIMEOUT"
+                } else {
+                    "DRIVER.CANCELLED"
+                }
+            );
+            assert_eq!(error.effect, "unknown");
+            assert_eq!(error.details["keyboard_mapping"]["restore"], "restored");
+            assert_eq!(error.details["input_progress"]["released"], true);
+            assert!(!error.to_json().to_string().contains("private"));
+        }
+    }
+
+    #[test]
     fn late_success_and_unknown_failure_invalidate_even_the_fresh_record() {
         for late in [true, false] {
             let backend = Arc::new(FakeBackend {
@@ -7082,6 +7192,36 @@ mod tests {
                 assert_eq!(err.effect, "not_applied");
                 assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
             }
+        }
+    }
+
+    #[test]
+    fn gtk3_multiline_needs_a_last_state_check_even_without_a_draft_guard() {
+        for gtk3_multiline in [[true, true], [true, false]] {
+            let backend = Arc::new(FakeBackend {
+                gtk3_multiline,
+                draft: Some([(Some("old"), true); 2]),
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            assert!(!snapshot.to_string().contains("gtk3_multiline"));
+            let args = json!({
+                "target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n0"},
+                "locator":{"name":"Save"}, "text":"replacement"
+            });
+            let failure = provider
+                .invoke(
+                    "desktop.linux_atspi.set_text@1",
+                    args,
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap_err();
+            assert_eq!(failure.code, "DRIVER.ACTION_UNSUPPORTED");
+            assert_eq!(failure.effect, "not_applied");
+            assert_eq!(failure.details["dispatched"], false);
+            assert!(!failure.retryable);
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
         }
     }
 

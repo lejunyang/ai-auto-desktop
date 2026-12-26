@@ -10,6 +10,8 @@ import {promisify} from 'node:util';
 import {test} from 'node:test';
 import {fixture} from './fixture.mjs';
 
+const windowAssociation = {method:'page_time_window', causality:'unknown'};
+
 test('request gate covers browser traffic and reports policy decisions', {
   skip: !process.env.AAD_TEST_CHROME, timeout: 195000
 }, async t => {
@@ -115,7 +117,10 @@ test('request gate covers browser traffic and reports policy decisions', {
   const listed=await call('control_targets',{});
   const resource=listed.data.resources.find(r=>r.metadata?.page_id===page.target.id);
   const diagnostics=await call('browser_network',{resource_id:resource.resource_id});
-  assert.ok(diagnostics.requests.some(r=>r.request_gate?.decision==='pending'));
+  const matched=diagnostics.requests.find(r=>r.request_gate?.decision==='pending')?.request_gate;
+  assert.equal(matched?.match,'page_and_request_id');
+  assert.equal(matched.association,undefined);
+  assert.deepEqual(block.association,windowAssociation);
   assert.equal(block.askId,'fixture-ask');
   assert.equal(block.decision,'pending');
   assert.match(block.hint,/approval/);
@@ -278,6 +283,7 @@ test('cached scope survives a refused connection', {
     assert.ok(details.blocked_requests,err.stdout);
     const [record] = details.blocked_requests;
     assert.equal(record.decision,'unavailable');
+    assert.deepEqual(record.association,windowAssociation);
     assert.equal(record.url,page.url+'protected');
     return true;
   });
@@ -334,6 +340,7 @@ test('an unconfigured MCP session retains policy from a short-lived CLI', {
   assert.equal(error?.code, 'BROWSER.REQUEST_BLOCKED', JSON.stringify({refused, writes, decisions}));
   const [record] = error.details.blocked_requests;
   assert.equal(record.decision, 'deny');
+  assert.deepEqual(record.association,windowAssociation);
   assert.equal(record.message, 'Saving is restricted');
   assert.match(record.hint, /Do not try another route/);
   assert.equal(decisions, 2);
@@ -466,6 +473,7 @@ test('actions report policy decisions on later redirect hops', {
       assert.equal(report.error?.code, 'BROWSER.REQUEST_BLOCKED', JSON.stringify(report));
       const [block] = report.error.details.blocked_requests;
       assert.equal(block.url, page.url+'destination');
+      assert.deepEqual(block.association,windowAssociation);
       assert.equal(block.decision, verdict);
       assert.equal(block.message, 'Redirect policy');
       if (verdict === 'pending') assert.equal(block.askId, 'redirect-approval');
@@ -517,6 +525,7 @@ test('a form opening a new page reports its decision to the submitting action', 
   const childTarget = page.cdp.events.find(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === pending.page_id);
   assert.equal(childTarget?.params.targetInfo.openerId, page.target.id);
   assert.equal(pending.decision, 'pending');
+  assert.deepEqual(pending.association,windowAssociation);
   assert.equal(pending.askId, 'form-approval');
   assert.equal(pending.message, 'Form policy');
   assert.match(pending.hint, /approval/);
@@ -543,6 +552,7 @@ test('a form opening a new page reports its decision to the submitting action', 
   const [block] = error.details.blocked_requests;
   assert.equal(block.method,'POST');
   assert.equal(block.url,page.url+'submit');
+  assert.deepEqual(block.association,windowAssociation);
   assert.equal(block.decision,'deny');
   assert.equal(block.message,'Form policy');
   assert.match(block.hint,/Do not try another route/);

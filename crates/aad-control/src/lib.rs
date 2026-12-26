@@ -851,17 +851,26 @@ impl Session {
         let providers = natives.iter().map(|b| b.provider()).collect();
         let backends = natives.into_iter().map(|b| b as Arc<dyn Backend>).collect();
         let mut session = Self::new(backends, policy).with_providers(providers);
+        session.failures = failures;
+        session.with_browser(browser_port.unwrap_or(0))
+    }
+
+    /// Attach only Chromium CDP, without initializing native providers.
+    pub fn browser_only(policy: Policy, browser_port: u16) -> Self {
+        Self::new(Vec::new(), policy).with_browser(browser_port)
+    }
+
+    fn with_browser(mut self, port: u16) -> Self {
         // Always present, so a browser started later can be attached.
         let browser = Arc::new(browser::BrowserBackend::with_access(
-            browser_port.unwrap_or(0),
-            session.policy.browser_access.clone(),
+            port,
+            self.policy.browser_access.clone(),
         ));
-        session
-            .backends
+        self.backends
             .insert(browser::PROVIDER.into(), browser.clone());
-        session.browser = Some(browser);
-        session.failures = failures;
-        session
+        // Track request-gate decisions on the backend that dispatches input.
+        self.browser = Some(browser);
+        self
     }
 
     /// Explicit Firefox BiDi attachment is separate from Chromium's CDP port.
@@ -1500,14 +1509,14 @@ impl Session {
             let cancelled = || context.cancellation().is_cancelled();
             let (decided, records) = tracker.finish(&page, end, context.deadline, cancelled);
             let failure = if !records.is_empty() {
-                Some(error("BROWSER.REQUEST_BLOCKED","The request gate blocked a browser request. See blocked_requests for the decision and next step."))
+                Some(error("BROWSER.REQUEST_BLOCKED","The gate blocked requests in the action's page and time window. They may include unrelated traffic. Check the outcome before retrying."))
             } else if !decided {
                 let (code, what) = if cancelled() {
                     ("CONTROL.CANCELLED", "The call was cancelled")
                 } else {
                     ("CONTROL.TIMEOUT", "The call's time ran out")
                 };
-                Some(error(code, format!("{what} while the request gate was still deciding on a request the action made. The request goes out if it is approved later, so read the result (observe, or browser_network) before trying again.")))
+                Some(error(code, format!("{what} while the gate was deciding on a request in the page's time window. It may be unrelated and can still go out if approved. Check the outcome with observe or browser_network before retrying.")))
             } else {
                 None
             };
@@ -3479,6 +3488,16 @@ mod admission_tests {
             assert!(Instant::now() < deadline, "{what} did not finish");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn browser_only_registers_one_shared_cdp_backend_without_native_providers() {
+        let session = Session::browser_only(Policy::default(), 0);
+        assert!(session.providers().is_empty());
+        assert_eq!(session.backends.len(), 1);
+        let browser: Arc<dyn Backend> = session.browser.as_ref().unwrap().clone();
+        assert!(Arc::ptr_eq(&session.backends[browser::PROVIDER], &browser));
+        assert!(!session.policy().allow_input);
     }
 
     #[test]

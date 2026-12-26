@@ -810,7 +810,7 @@ impl Browsers {
                 if !records.is_empty() {
                     let _ = self.stop_recording();
                     return Err(
-                        json!({"code":"BROWSER.REQUEST_BLOCKED","message":"Request gate blocked startup navigation","effect":"unknown","details":{"blocked_requests":records}}),
+                        json!({"code":"BROWSER.REQUEST_BLOCKED","message":"The gate blocked requests during page startup. They may include unrelated traffic. Check the outcome before retrying.","effect":"unknown","details":{"blocked_requests":records}}),
                     );
                 }
             }

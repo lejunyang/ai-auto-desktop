@@ -100,7 +100,8 @@ selection 协议访问（见下文）。观察前通过无输入的 `describe` �
 
 Unicode 和 keys 模式按字符抓取 X 服务器，在同一段内复核焦点并提交按下和释放。
 组合键及指针修饰键每次按下都在抓取内复核和提交。Ctrl+V 在同一段内提交，剪贴板服务在段外进行。
-持键等待、字符间隔和临时键表恢复都在抓取外。失焦时停在下一次按下前，仍会释放本动作已按下的键。
+持键等待、字符间隔都在抓取外。临时键码的安装和归还各自短暂抓取 X 服务器，归还时在同一次抓取内回读键表。
+失焦时停在下一次按下前，仍会释放本动作已按下的键。
 
 `key_chord` 按当前 XKB 组和锁定修饰选键，不按 US 键位。修饰键要求键表中对应的真实修饰位
 （Ctrl 为 Control、Shift 为 Shift，Alt/Super 为 Mod1–Mod5 之一）。主键按“当前组 + 锁定修饰 +
@@ -119,6 +120,12 @@ XTest 回执的 `input_progress` 包含 `unit`、`delivered`、`total`、`proven
 `proven_window` 是派发时已复核的 X11 窗口 ID，无窗口证明时为 `0`。`released` 由 X11 回读，表示本动作按下的键钮已松开。
 部分派发失败仍返回 `effect=unknown`，进度放在错误 `details` 中。进程完成清理并输出进度时，取消和超时回包也携带该记录。
 保密字段的错误只返回脱敏结果。
+
+新版 Rust 为 Unicode 输入开启借码通知。helper 确认借码后，在首次请求焦点证明前发出
+`keyboard_mapping` 事件（`state=borrowed`），此时还没有派发按键。
+结束时的 `input_progress` 帧附带归还结果，只有收到有效借码通知时才采信。
+若只收到借码标记，Rust 回报 `restore=unknown`，不等待守护进程，也不根据退出状态推断已恢复。
+公开回执只保留[归还状态和检查范围](../control-sessions.md)，不含字符、键码或键表内容。
 
 `type_text` 的 Unicode 与 keys 模式每笔派发前都向 Rust 请求控件焦点证明。`paste` 和
 `key_chord` 在各自首次按下前请求一次。后端直接对观察到的 AT-SPI 总线名与对象路径调用

@@ -1341,6 +1341,58 @@ pub(crate) fn run_inline(
     execute_compiled(session, descriptor, arguments, options)
 }
 
+// A workflow error can originate outside the desktop driver. Never copy
+// arbitrary fields from it into a typing receipt.
+fn keyboard_mapping_receipt(uses: &str, args: &Value, error: &AutomationError) -> Option<Value> {
+    let action = &args["step"]["action"];
+    let typing = match uses {
+        "control.session.act@1" if action["type"] == "type_text" => action,
+        "desktop.linux_atspi.type_text@1" => args,
+        _ => return None,
+    };
+    // The runtime wraps only cancellations before dispatch this way.
+    let source = if error.code == "WORKFLOW.CANCELLED" && error.effect == "not_applied" {
+        error.cause.as_deref().filter(|cause| {
+            matches!(
+                cause.code.as_str(),
+                "CONTROL.CANCELLED" | "DRIVER.CANCELLED"
+            ) && cause.effect == "not_applied"
+        })?
+    } else {
+        error
+    };
+    let mapping = source.details.get("keyboard_mapping")?;
+    if typing
+        .get("mode")
+        .is_some_and(|mode| !mode.is_null() && mode != "unicode")
+        || mapping["modified"] != true
+        || mapping["scope"] != "x11_core_keyboard"
+        || !matches!(
+            mapping["restore"].as_str(),
+            Some("restored" | "failed" | "conflict" | "unknown")
+        )
+    {
+        return None;
+    }
+    let mut receipt = json!({"keyboard_mapping":{
+        "modified": true, "scope": "x11_core_keyboard", "restore": mapping["restore"]
+    }});
+    if let Some(p) = source.details.get("input_progress") {
+        if let (Some(delivered), Some(total), Some(released)) = (
+            p["delivered"].as_u64(),
+            p["total"].as_u64(),
+            p["released"].as_bool(),
+        ) {
+            if p["unit"] == "codepoint" && delivered <= total {
+                receipt["input_progress"] = json!({
+                    "unit":"codepoint", "delivered":delivered, "total":total, "released":released
+                });
+            }
+        }
+    }
+    Some(receipt)
+}
+
 fn execute_compiled(
     session: &Arc<aad_control::Session>,
     descriptor: aad_core::WorkflowDescriptor,
@@ -1418,6 +1470,16 @@ fn execute_compiled(
                 "input_timing": error.details.get("input_timing"),
                 "input_progress": error.details.get("input_progress")
             });
+        }
+        if let Some(receipt) = error.location.step_id.as_ref().and_then(|id| {
+            let step = descriptor.steps.iter().find(|step| &step.id == id)?;
+            keyboard_mapping_receipt(step.get("uses")?.as_str()?, step.get("with")?, error)
+        }) {
+            let details = &mut payload["error"]["details"];
+            details["keyboard_mapping"] = receipt["keyboard_mapping"].clone();
+            if details["input_progress"].is_null() && receipt["input_progress"].is_object() {
+                details["input_progress"] = receipt["input_progress"].clone();
+            }
         }
         if matches!(error.code.as_str(), "INPUT.MISSING" | "STEP.INVALID") {
             let details: Map<String, Value> = [
@@ -2197,6 +2259,54 @@ pub(crate) mod tests {
             assert!(!error.contains("synthetic-fixture"));
         }
         assert_eq!(std::fs::read_dir(&store.directory).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn keyboard_mapping_receipt_only_exposes_known_unicode_cleanup_fields() {
+        let action = json!({"type":"type_text","text":"private"});
+        let mapping = json!({"modified":true,"restore":"unknown","scope":"x11_core_keyboard",
+                             "keycode":42,"text":"private"});
+        let mut error = AutomationError::new("DRIVER.CANCELLED", "cancelled")
+            .with_effect("not_applied")
+            .with_detail(
+                "input_progress",
+                json!({"unit":"codepoint","delivered":0,"total":4,
+                "released":true,"proven_window":42,"text":"private"}),
+            )
+            .with_detail("keyboard_mapping", mapping);
+        let control = |action: &Value, error: &AutomationError| {
+            keyboard_mapping_receipt(
+                "control.session.act@1",
+                &json!({"step":{"action":action}}),
+                error,
+            )
+        };
+        let wrapped = AutomationError::new("WORKFLOW.CANCELLED", "cancelled")
+            .with_effect("not_applied")
+            .with_cause(error.clone());
+        assert_eq!(
+            control(&action, &error),
+            Some(json!({
+                "keyboard_mapping":{"modified":true,"restore":"unknown","scope":"x11_core_keyboard"},
+                "input_progress":{"unit":"codepoint","delivered":0,"total":4,"released":true}
+            }))
+        );
+        assert_eq!(control(&action, &wrapped), control(&action, &error));
+        assert_eq!(
+            keyboard_mapping_receipt("desktop.linux_atspi.type_text@1", &json!({}), &wrapped),
+            control(&action, &error)
+        );
+        assert!(
+            keyboard_mapping_receipt("desktop.linux_atspi.click@1", &json!({}), &error).is_none()
+        );
+        for other in [
+            json!({"type":"click"}),
+            json!({"type":"type_text","mode":"keys"}),
+        ] {
+            assert!(control(&other, &error).is_none());
+        }
+        error.details.get_mut("keyboard_mapping").unwrap()["restore"] = json!("private");
+        assert!(control(&action, &error).is_none());
     }
 
     #[test]

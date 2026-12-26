@@ -304,9 +304,19 @@ fn gtk4_semantic_states(
         && states.is_some_and(|s| s.contains(State::Visible) && s.contains(State::Sensitive))
 }
 
+/// Read-only GTK 3 text views still offer EditableText and can acknowledge
+/// SetTextContents without changing the buffer. Other controls keep their rules.
+fn gtk3_readonly_multiline(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
+    native_role == atspi::Role::Text
+        && states.is_some_and(|s| {
+            s.contains(State::MultiLine)
+                && (s.contains(State::ReadOnly) || !s.contains(State::Editable))
+        })
+}
+
 /// GTK 4.8 gives a masked single-line GtkEntry the same Text role, states and
 /// interfaces as a plain one; only MultiLine proves an ordinary text editor.
-fn gtk4_multiline_editor(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
+fn editable_multiline_text(native_role: atspi::Role, states: Option<atspi::StateSet>) -> bool {
     native_role == atspi::Role::Text
         && states.is_some_and(|s| {
             s.contains(State::Editable)
@@ -1182,8 +1192,12 @@ impl LinuxBackend {
             .as_ref()
             .is_some_and(|(text, count)| complete_text(toolkit, *count, text));
         let value = value.map(|(text, _)| text);
-        let gtk4_editor = gtk4_semantic && gtk4_multiline_editor(native_role, states);
-        if (actionable || gtk4_editor) && interfaces.contains(Interface::EditableText) && !protected
+        let gtk3 = toolkit == Some("gtk") && toolkit_version.starts_with("3.");
+        let gtk4_editor = gtk4_semantic && editable_multiline_text(native_role, states);
+        if (actionable || gtk4_editor)
+            && interfaces.contains(Interface::EditableText)
+            && !protected
+            && !(gtk3 && gtk3_readonly_multiline(native_role, states))
         {
             actions.push("set_text".into());
         }
@@ -1276,7 +1290,6 @@ impl LinuxBackend {
                 actions.push("key_chord".into());
             }
         }
-        let gtk3 = toolkit == Some("gtk") && toolkit_version.starts_with("3.");
         let check_verb = if native_role == atspi::Role::CheckBox
             && role == "check_box"
             && !protected
@@ -1339,7 +1352,14 @@ impl LinuxBackend {
             ("selectable".into(), state_value(State::Selectable)),
             ("selected".into(), state_value(State::Selected)),
         ]);
-        // Internal only. STATE_NAMES deliberately omits this predicate.
+        // Internal only. STATE_NAMES deliberately omits these predicates.
+        if gtk3
+            && !protected
+            && native_role == atspi::Role::Text
+            && states.is_some_and(|s| s.contains(State::MultiLine))
+        {
+            states_map.insert("gtk3_multiline".into(), Some(true));
+        }
         if gtk3
             && matches!(
                 native_role,
@@ -1738,6 +1758,21 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<Value, AutomationError> {
         self.set_checkbox_state(target, verb, observed, checked, deadline)
+    }
+
+    fn gtk3_multiline_writable(&self, target: &NativeRef) -> bool {
+        let Ok(accessible) = self.accessible(target) else {
+            return false;
+        };
+        let Ok(role) = zbus::block_on(accessible.get_role()) else {
+            return false;
+        };
+        let Ok(states) = zbus::block_on(accessible.get_state()) else {
+            return false;
+        };
+        states.contains(State::Enabled)
+            && states.contains(State::Sensitive)
+            && editable_multiline_text(role, Some(states))
     }
 
     fn verify_fill(
@@ -3340,12 +3375,54 @@ fn helper_dispatched(bytes: &[u8]) -> bool {
         .any(|value| value["event"] == "dispatch_started" || value["dispatch_started"] == true)
 }
 
-fn helper_progress(bytes: &[u8]) -> Option<Value> {
-    let progress = bytes
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find(|value| value["event"] == "input_progress")?;
-    parse_helper_progress(&progress)
+fn mapping_notice(frame: &Value) -> bool {
+    frame["event"] == "keyboard_mapping"
+        && frame["state"] == "borrowed"
+        && frame.as_object().is_some_and(|object| object.len() == 2)
+}
+
+fn helper_input_receipt(bytes: &[u8]) -> Map<String, Value> {
+    let mut receipt = Map::new();
+    let mut mapping = None;
+    let mut duplicate = false;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let complete = line.ends_with(b"\n");
+        if complete && mapping_notice(&frame) {
+            // The guard can outlive a killed helper. Its eventual result is
+            // unknown unless the helper actually reported it before exiting.
+            duplicate |= mapping.replace("unknown").is_some();
+        }
+        if frame["event"] == "input_progress" {
+            if let Some(progress) = parse_helper_progress(&frame) {
+                if complete
+                    && mapping.is_some()
+                    && !duplicate
+                    && progress["unit"] == "codepoint"
+                    && frame.get("ok").is_none()
+                {
+                    mapping = match frame["keyboard_mapping"].as_str() {
+                        Some("restored") => Some("restored"),
+                        Some("conflict") => Some("conflict"),
+                        Some("failed") => Some("failed"),
+                        Some("unknown") => Some("unknown"),
+                        _ => mapping,
+                    };
+                }
+                receipt.insert("input_progress".into(), progress);
+            }
+            break;
+        }
+    }
+    if let Some(restore) = mapping {
+        receipt.insert(
+            "keyboard_mapping".into(),
+            json!({"modified":true, "restore":restore, "scope":"x11_core_keyboard"}),
+        );
+    }
+    receipt
 }
 
 fn parse_helper_progress(progress: &Value) -> Option<Value> {
@@ -3424,9 +3501,7 @@ fn parse_helper_progress(progress: &Value) -> Option<Value> {
 }
 
 fn with_helper_receipt(mut error: AutomationError, stdout: &[u8]) -> AutomationError {
-    if let Some(progress) = helper_progress(stdout) {
-        error = error.with_detail("input_progress", progress);
-    }
+    error.details.extend(helper_input_receipt(stdout));
     for frame in stdout
         .split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
@@ -3530,9 +3605,10 @@ fn parse_input_helper(
             ));
         }
         let mut answer = json!({"native_interface": "XTEST", "synthetic_input": true, "submitted": true, "events": result["events"], "codepoints": result.get("codepoints").cloned().unwrap_or(Value::Null), "expected_process_id": process_id});
-        if let Some(progress) = helper_progress(&output.stdout) {
-            answer["input_progress"] = progress;
-        }
+        answer
+            .as_object_mut()
+            .unwrap()
+            .extend(helper_input_receipt(&output.stdout));
         // Window and paste commands report what they observed afterwards.
         for key in [
             "consumed",
@@ -3624,7 +3700,7 @@ fn parse_input_helper(
         Some(74) => (
             "DRIVER.ACTION_UNSUPPORTED",
             "the current X11 keyboard group and lock state cannot produce the requested \
-             text or keys; nothing was sent and the layout was left unchanged",
+             text or keys; nothing was sent",
             false,
         ),
         Some(75) => (
@@ -4874,6 +4950,78 @@ mod capture_tests {
     }
 
     #[test]
+    fn keyboard_mapping_receipt_requires_evidence_separate_from_released_keys() {
+        let borrowed = json!({"event":"keyboard_mapping", "state":"borrowed"});
+        let dispatch = format!("{}\n{}", borrowed, json!({"event":"dispatch_started"}));
+        let progress = json!({"event":"input_progress","unit":"codepoint","total":2,
+            "delivered":1,"proven_window":42,"released":true,"text":"private","keycode":42});
+        let output = |status, stdout: String| HelperOutput {
+            status: ExitStatus::from_raw(status),
+            stdout: stdout.into_bytes(),
+            stderr: vec![],
+        };
+        let expected = |state| json!({"modified":true,"restore":state,"scope":"x11_core_keyboard"});
+        let before_input = parse_input_helper(
+            output(libc::SIGKILL, format!("{borrowed}\n")),
+            "keyboard_dispatch",
+            2,
+            42,
+        )
+        .unwrap_err();
+        assert_eq!(before_input.details["dispatch_started"], false);
+        assert_eq!(
+            before_input.details["keyboard_mapping"],
+            expected("unknown")
+        );
+        let killed = parse_input_helper(
+            output(libc::SIGKILL, format!("{dispatch}\n")),
+            "keyboard_dispatch",
+            2,
+            42,
+        )
+        .unwrap_err();
+        assert_eq!(killed.code, "DRIVER.UNKNOWN_EFFECT");
+        assert_eq!(killed.details["keyboard_mapping"], expected("unknown"));
+        assert!(!killed.details.contains_key("input_progress"));
+
+        for state in ["restored", "failed", "conflict", "unknown", "private"] {
+            let mut frame = progress.clone();
+            frame["keyboard_mapping"] = json!(state);
+            let error = with_helper_receipt(
+                driver_error("DRIVER.CANCELLED", "cancelled"),
+                format!("{dispatch}\n{frame}\n").as_bytes(),
+            );
+            let safe = if state == "private" { "unknown" } else { state };
+            assert_eq!(error.details["keyboard_mapping"], expected(safe));
+            assert_eq!(error.details["input_progress"]["released"], true);
+            assert!(!error.to_json().to_string().contains("private"));
+            assert!(!error.to_json().to_string().contains("keycode"));
+            assert!(!helper_input_receipt(frame.to_string().as_bytes())
+                .contains_key("keyboard_mapping"));
+            let repeated = format!("{borrowed}\n{borrowed}\n{frame}\n");
+            let incomplete = format!("{borrowed}\n{frame}");
+            assert_eq!(
+                helper_input_receipt(incomplete.as_bytes())["keyboard_mapping"],
+                expected("unknown")
+            );
+            assert_eq!(
+                helper_input_receipt(repeated.as_bytes())["keyboard_mapping"],
+                expected("unknown")
+            );
+        }
+        let legacy = with_helper_receipt(
+            driver_error("DRIVER.TIMEOUT", "timeout"),
+            format!("{progress}\n").as_bytes(),
+        );
+        assert!(!legacy.details.contains_key("keyboard_mapping"));
+        let interrupted = with_helper_receipt(
+            driver_error("DRIVER.TIMEOUT", "timeout"),
+            format!("{dispatch}\n{progress}\n").as_bytes(),
+        );
+        assert_eq!(interrupted.details["keyboard_mapping"], expected("unknown"));
+    }
+
+    #[test]
     fn helper_progress_preserves_partial_effect_and_excludes_payloads() {
         let success = parse_input_helper(HelperOutput {
             status: ExitStatus::from_raw(0),
@@ -5072,21 +5220,46 @@ mod capture_tests {
     }
 
     #[test]
+    fn gtk3_readonly_filter_only_matches_confirmed_multiline_text() {
+        let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
+        let readonly = set(&[State::MultiLine, State::Enabled, State::Sensitive]);
+        assert!(gtk3_readonly_multiline(atspi::Role::Text, readonly));
+        assert!(gtk3_readonly_multiline(
+            atspi::Role::Text,
+            set(&[State::Editable, State::MultiLine, State::ReadOnly])
+        ));
+        assert!(!gtk3_readonly_multiline(
+            atspi::Role::Text,
+            set(&[State::Editable, State::MultiLine])
+        ));
+        assert!(!gtk3_readonly_multiline(
+            atspi::Role::Text,
+            set(&[State::SingleLine])
+        ));
+        assert!(!gtk3_readonly_multiline(atspi::Role::Text, None));
+        assert!(!gtk3_readonly_multiline(atspi::Role::Entry, readonly));
+        assert!(!gtk3_readonly_multiline(
+            atspi::Role::PasswordText,
+            readonly
+        ));
+    }
+
+    #[test]
     fn gtk4_editor_requires_an_editable_multiline_text_role() {
         let set = |states: &[State]| Some(states.iter().copied().collect::<atspi::StateSet>());
         let editor = set(&[State::Editable, State::MultiLine, State::Sensitive]);
-        assert!(gtk4_multiline_editor(atspi::Role::Text, editor));
+        assert!(editable_multiline_text(atspi::Role::Text, editor));
         // A masked GtkEntry is a single-line Text node indistinguishable from
         // a plain one; GtkPasswordEntry has its own protected role.
         let single = set(&[State::Editable, State::Sensitive, State::Visible]);
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, single));
-        assert!(!gtk4_multiline_editor(atspi::Role::PasswordText, editor));
-        assert!(!gtk4_multiline_editor(atspi::Role::Entry, editor));
+        assert!(!editable_multiline_text(atspi::Role::Text, single));
+        assert!(!editable_multiline_text(atspi::Role::PasswordText, editor));
+        assert!(!editable_multiline_text(atspi::Role::Entry, editor));
         let read_only = set(&[State::Editable, State::MultiLine, State::ReadOnly]);
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, read_only));
+        assert!(!editable_multiline_text(atspi::Role::Text, read_only));
         let not_editable = set(&[State::MultiLine, State::Sensitive]);
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, not_editable));
-        assert!(!gtk4_multiline_editor(atspi::Role::Text, None));
+        assert!(!editable_multiline_text(atspi::Role::Text, not_editable));
+        assert!(!editable_multiline_text(atspi::Role::Text, None));
     }
 
     #[test]
@@ -5127,7 +5300,7 @@ mod capture_tests {
                 Some(entry)
             ));
             for role in [atspi::Role::Text, atspi::Role::PasswordText] {
-                assert!(!gtk4_multiline_editor(role, Some(entry)));
+                assert!(!editable_multiline_text(role, Some(entry)));
             }
         }
         assert_eq!(

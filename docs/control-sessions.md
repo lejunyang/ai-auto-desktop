@@ -28,6 +28,10 @@ Linux 下，若本次读取 AT-SPI 应用属性超时，`aad apps`、`targets` �
 再观察同一应用。若观察也超时，检查 `error.details` 里的应用身份和提示。
 应用恢复应答后，新列表不再带超时标记。
 
+GTK 3 的只读多行文本框不提供 `fill`。对观察时就只读的控件请求填值，返回 `CONTROL.ACTION_UNSUPPORTED`。
+刷新整棵树后，写入前还会单独检查该控件的角色和状态。观察后改为只读时，默认和前台模式返回 `DRIVER.ACTION_UNSUPPORTED`，
+[后台模式](background-execution.md#后台填值和草稿)返回 `DRIVER.FILL_CONFLICT`。先核对当前编辑状态，不要自动重试。
+
 在 Linux X11 上，先用 `aad find <资源> --role combo_box --name "字号"` 查看 GTK 3 组合框。
 有 `select` 能力时，`value` 是当前选项，`options` 按原顺序列出全部标签，包括重名和禁用项。
 用 `aad do select <资源> --role combo_box --name "字号" --option "大"` 选择。
@@ -248,6 +252,18 @@ X11 上按当前生效的布局组和锁定状态选键。打字途中布局组�
 
 helper 被强行结束时，守护进程会接手清理映射。若当时按键还没松开，按下状态可能保留。
 守护进程在安装或清理期间被强行结束，或两个进程都被强行结束时，映射可能残留。
+
+确认借过键码时，成功看 `backend_result.input.keyboard_mapping`，失败看 `error.details.keyboard_mapping`。
+`modified: true` 表示这次改过映射，`scope: x11_core_keyboard` 限定检查范围。旧版 helper 或借码证据尚未传回时可能没有该字段。
+
+| `restore` | 含义 |
+| --- | --- |
+| `restored` | 已逐键回读，确认借用的键码都已归还 |
+| `conflict` | 归还时发现映射有变化，保留变化的键位 |
+| `failed` | 清理或回读检查失败 |
+| `unknown` | 未收到清理结果，例如 helper 在派发后被强行结束。守护进程仍可能完成清理 |
+
+映射归还、按键松开（`input_progress.released`）和输入效果分别判断。效果不明时先重新观察，不自动重试。
 用 Xvfb 的独立检查：`python3 tests/linux/verify_x11_type_layout.py`。
 [待真机验收] KDE/GNOME 桌面上实际切换输入法和布局时的表现。
 
