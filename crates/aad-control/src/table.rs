@@ -262,7 +262,7 @@ impl Rows {
 // typed subset of the last observations, never rows, locators or page text.
 #[derive(Default)]
 pub(super) struct Progress {
-    stage: &'static str,
+    pub(super) stage: &'static str,
     row_count: usize,
     expected_rows: Option<usize>,
     pages: usize,
@@ -273,19 +273,20 @@ pub(super) struct Progress {
 
 pub(super) fn interrupted(
     error: AutomationError,
-    context: &Context,
+    elapsed: Duration,
+    timeout: Duration,
     spec: &Collection,
     progress: Option<Progress>,
 ) -> AutomationError {
     match progress {
-        Some(progress) => progress.failure(error, context),
+        Some(progress) => progress.failure(error, elapsed, timeout),
         None if matches!(error.code.as_str(), "CONTROL.TIMEOUT" | "CONTROL.CANCELLED") => {
             Progress {
                 stage: "queue",
                 expected_rows: spec.expected_rows,
                 ..Progress::default()
             }
-            .failure(error, context)
+            .failure(error, elapsed, timeout)
         }
         None => error,
     }
@@ -313,7 +314,12 @@ impl Progress {
         }
     }
 
-    fn failure(self, error: AutomationError, context: &Context) -> AutomationError {
+    fn failure(
+        self,
+        error: AutomationError,
+        elapsed: Duration,
+        timeout: Duration,
+    ) -> AutomationError {
         let reason = match error.code.as_str() {
             "CONTROL.TIMEOUT" => "timeout",
             "CONTROL.CANCELLED" => "cancelled",
@@ -325,8 +331,7 @@ impl Progress {
                 "collection",
                 json!({
                     "complete":false, "stop_reason":reason, "failed_stage":self.stage,
-                    "elapsed_ms":context.started.elapsed().as_millis(),
-                    "timeout_ms":context.deadline.duration_since(context.started).as_millis(),
+                    "elapsed_ms":elapsed.as_millis(), "timeout_ms":timeout.as_millis(),
                     "records_verified":self.pages > 0, "row_count":self.row_count,
                     "expected_rows":self.expected_rows, "pages":self.pages,
                     "actions":self.actions, "unconfirmed_actions":usize::from(self.unconfirmed),
@@ -645,12 +650,13 @@ impl Session {
         };
         progress.stage = "finish";
         context.remaining()?;
-        progress.stage = "request_gate";
-        Ok(json!({
+        let result = json!({
             "scope":if at_top {"virtual_scroll_from_top"} else if scrolling {"virtual_scroll_from_current_position"} else if first_verified {"pagination_from_first_page"} else {"pagination_from_current_page"},
             "columns":spec.columns,"row_key":spec.row_key,"records":rows.records,
             "row_count":rows.records.len(),"expected_rows":expected,"pages":pages,"actions":progress.actions,
             "complete":complete,"stop_reason":reason
-        }))
+        });
+        context.remaining()?;
+        Ok(result)
     }
 }

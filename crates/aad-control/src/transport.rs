@@ -254,8 +254,11 @@ pub fn serve(
 type Pending = Arc<Mutex<BTreeMap<String, mpsc::SyncSender<Response>>>>;
 
 struct Packet {
-    bytes: Vec<u8>,
-    deadline: Instant,
+    request: Request,
+    queued: Instant,
+    // The writer and an expiring caller compete to claim this packet.
+    // Whichever loses can no longer send it or promise it was never sent.
+    claimed: Option<Arc<AtomicBool>>,
 }
 
 fn read_response(input: &mut impl BufRead) -> std::result::Result<Response, HandshakeError> {
@@ -504,14 +507,29 @@ impl RemoteClient {
                 failed.store(true, Ordering::SeqCst);
                 return;
             }
-            while let Ok(packet) = queue.recv() {
+            while let Ok(mut packet) = queue.recv() {
                 if failed.load(Ordering::SeqCst) {
                     break;
                 }
-                if Instant::now() >= packet.deadline {
+                if packet
+                    .request
+                    .after_queue(packet.queued.elapsed(), false)
+                    .is_err()
+                {
                     continue;
                 }
-                if write_frame(&mut output, &packet.bytes).is_err() {
+                // Already validated against MAX_REQUEST_BYTES at admission.
+                // Re-encode only after deducting any wait behind a slow pipe.
+                let mut bytes =
+                    serde_json::to_vec(&packet.request).expect("validated control request");
+                bytes.push(b'\n');
+                if packet
+                    .claimed
+                    .is_some_and(|claimed| claimed.swap(true, Ordering::SeqCst))
+                {
+                    continue;
+                }
+                if write_frame(&mut output, &bytes).is_err() {
                     failed.store(true, Ordering::SeqCst);
                     writing.lock().unwrap().clear();
                     break;
@@ -557,14 +575,13 @@ impl RemoteClient {
                 if closed.load(Ordering::SeqCst) {
                     break;
                 }
-                let request = Request::new(Some(id.clone()), Operation::Capabilities {});
-                if let Ok(mut bytes) = serde_json::to_vec(&request) {
-                    bytes.push(b'\n');
-                    let _ = heartbeat.try_send(Packet {
-                        bytes,
-                        deadline: Instant::now() + Duration::from_secs(5),
-                    });
-                }
+                let mut request = Request::new(Some(id.clone()), Operation::Capabilities {});
+                request.timeout_ms = 5_000;
+                let _ = heartbeat.try_send(Packet {
+                    request,
+                    queued: Instant::now(),
+                    claimed: None,
+                });
             }
         });
         Ok(client)
@@ -589,7 +606,9 @@ impl RemoteClient {
                 false,
             );
         }
-        let mut bytes = match serde_json::to_vec(request) {
+        let queued = Instant::now();
+        let timeout = Duration::from_millis(request.timeout_ms);
+        let bytes = match serde_json::to_vec(request) {
             Ok(bytes) => bytes,
             Err(e) => {
                 return failure(
@@ -647,10 +666,11 @@ impl RemoteClient {
             }
             pending.insert(request.request_id.clone(), tx);
         }
-        bytes.push(b'\n');
+        let claimed = Arc::new(AtomicBool::new(false));
         let written = self.writer.try_send(Packet {
-            bytes,
-            deadline: Instant::now() + Duration::from_millis(request.timeout_ms),
+            request: request.clone(),
+            queued,
+            claimed: Some(claimed.clone()),
         });
         if written.is_err() {
             self.pending.lock().unwrap().remove(&request.request_id);
@@ -662,7 +682,24 @@ impl RemoteClient {
                 false,
             );
         }
-        match rx.recv_timeout(Duration::from_millis(request.timeout_ms) + TRANSPORT_SLACK) {
+        let response = match rx.recv_timeout(timeout.saturating_sub(queued.elapsed())) {
+            Err(mpsc::RecvTimeoutError::Timeout) if !claimed.swap(true, Ordering::SeqCst) => {
+                self.pending.lock().unwrap().remove(&request.request_id);
+                let error = request.queue_failure(queued.elapsed(), false);
+                return Response {
+                    protocol_version: PROTOCOL_VERSION.into(),
+                    request_id: request.request_id.clone(),
+                    session_id: self.id.clone(),
+                    effect: "not_applied".into(),
+                    commit_state: crate::CommitState::NotCommitted,
+                    data: None,
+                    error: Some(error.to_json()),
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => rx.recv_timeout(TRANSPORT_SLACK),
+            result => result,
+        };
+        match response {
             Ok(response) => {
                 if !self.id.is_empty() && response.session_id != self.id {
                     return failure(
@@ -680,19 +717,18 @@ impl RemoteClient {
                 if matches!(reason, mpsc::RecvTimeoutError::Timeout) {
                     // Cancellation is best effort after a client deadline. Its
                     // acknowledgement cannot prove that an input was not applied.
-                    let cancel = Request::new(
+                    let mut cancel = Request::new(
                         Some(self.id.clone()),
                         Operation::Cancel {
                             request_id: request.request_id.clone(),
                         },
                     );
-                    if let Ok(mut encoded) = serde_json::to_vec(&cancel) {
-                        encoded.push(b'\n');
-                        let _ = self.writer.try_send(Packet {
-                            bytes: encoded,
-                            deadline: Instant::now() + Duration::from_secs(1),
-                        });
-                    }
+                    cancel.timeout_ms = 1_000;
+                    let _ = self.writer.try_send(Packet {
+                        request: cancel,
+                        queued: Instant::now(),
+                        claimed: None,
+                    });
                 }
                 failure(
                     request,

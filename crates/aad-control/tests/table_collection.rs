@@ -162,6 +162,43 @@ fn interrupt(stop: Stop, observations: usize, wheels: usize) -> Value {
 }
 
 #[test]
+fn a_queued_collection_returns_without_waiting_for_the_active_operation() {
+    let (grid, session) = fixture(Stop::Observe);
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let session = Arc::new(session.with_gate(gate.clone()));
+    let held = gate.lock().unwrap();
+    for cancelled in [false, true] {
+        let mut request = Request::new(Some(session.id().into()), collect());
+        request.timeout_ms = if cancelled { 120_000 } else { 20 };
+        let token = aad_runtime::CancellationToken::new();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = session.clone();
+        let stop = token.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(worker.execute_cancellable(&request, stop));
+        });
+        if cancelled {
+            token.cancel();
+        }
+        let reply = recv.recv_timeout(Duration::from_secs(1)).unwrap();
+        let error = reply.error.unwrap();
+        assert_eq!(reply.effect, "not_applied");
+        assert_eq!(
+            error["code"],
+            if cancelled {
+                "CONTROL.CANCELLED"
+            } else {
+                "CONTROL.TIMEOUT"
+            }
+        );
+        assert_eq!(error["details"]["collection"]["failed_stage"], "queue");
+        assert_eq!(error["details"]["collection"]["actions"], 0);
+    }
+    drop(held);
+    assert_eq!(grid.observations.load(SeqCst), 0);
+}
+
+#[test]
 fn only_collection_accepts_a_longer_timeout_and_session_expiry_still_wins() {
     let (grid, session) = fixture(Stop::Observe);
     let session = session

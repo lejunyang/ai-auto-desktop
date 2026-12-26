@@ -275,6 +275,15 @@ fn a_call_cancelled_while_it_waits_is_answered_without_running() {
     let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
         "params":{"requestId":4,"reason":"test"}});
     feed(line(4, "control_act", click) + &format!("{cancel}\n"));
+    let mut collect = json!({"resource_id":"fixture:one","table":{"role":"grid"},
+        "columns":["ID"],"row_key":"ID","traversal":{"mode":"virtual_scroll","container":{"role":"region"}}});
+    let cancel_collect =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}});
+    feed(line(5, "control_collect_table", collect.clone()) + &format!("{cancel_collect}\n"));
+    collect["timeout_ms"] = json!(10);
+    feed(line(6, "control_collect_table", collect));
+    feed(line(7, "control_targets", json!({"timeout_ms":10})));
+    std::thread::sleep(Duration::from_millis(20));
     release.send(()).unwrap();
 
     assert_eq!(payload(reply())["effect"], "applied");
@@ -284,6 +293,25 @@ fn a_call_cancelled_while_it_waits_is_answered_without_running() {
     let cancelled = payload(cancelled);
     assert_eq!(cancelled["error"]["code"], "CONTROL.CANCELLED");
     assert_eq!(cancelled["effect"], "not_applied");
+    for (id, code) in [
+        (5, "CONTROL.CANCELLED"),
+        (6, "CONTROL.TIMEOUT"),
+        (7, "CONTROL.TIMEOUT"),
+    ] {
+        let response = reply();
+        assert_eq!(response["id"], id);
+        let stopped = payload(response);
+        assert_eq!(stopped["effect"], "not_applied");
+        assert_eq!(stopped["error"]["code"], code, "{stopped}");
+        let progress = &stopped["error"]["details"]["collection"];
+        if id == 7 {
+            assert!(progress.is_null());
+        } else {
+            assert_eq!(progress["failed_stage"], "queue");
+            assert_eq!(progress["actions"], 0);
+            assert_eq!(progress["timeout_ms"], if id == 5 { 10_000 } else { 10 });
+        }
+    }
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
     drop(send);

@@ -320,6 +320,18 @@ fn blocked_transport_writer_cannot_defeat_the_client_deadline() {
     let response = h.client.request(&request);
     assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(response.error.unwrap()["code"], "CONTROL.TIMEOUT");
+    // The first write still holds the pipe. A queued table request can be
+    // withdrawn with certainty before the writer gets a chance to send it.
+    let mut queued = Request::new(None,serde_json::from_value(json!({
+        "method":"collect_table","resource_id":"grid","table":{"role":"grid"},
+        "columns":["ID"],"row_key":"ID","traversal":{"mode":"virtual_scroll","container":{"role":"region"}}
+    })).unwrap());
+    queued.timeout_ms = 20;
+    let response = h.client.request(&queued);
+    assert_eq!(response.effect, "not_applied");
+    let error = response.error.unwrap();
+    assert_eq!(error["code"], "CONTROL.TIMEOUT");
+    assert_eq!(error["details"]["collection"]["failed_stage"], "queue");
 }
 #[test]
 fn framing_rejects_truncation_oversize_and_protocol_injection() {

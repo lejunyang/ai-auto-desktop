@@ -746,7 +746,7 @@ page/frame/loader/document、节点连接状态及语义指纹。导航、frame 
 关闭、EOF、断连和到期撤销观察与输入权限。重新连接创建全新会话，必须重新发现和观察；
 **不会恢复输入、自动重放或自动重试 unknown 动作**。
 
-MCP（`aad mcp`）一次只处理一个调用：回复上一个请求之后才开始下一个。
+MCP（`aad mcp`）一次只处理一个普通调用，回复上一个请求之后才开始下一个。控制请求的 `timeout_ms` 包含在 MCP 和远端发送队列里的等待时间。排队超时的请求仍按顺序回复，返回 `CONTROL.TIMEOUT` 和 `not_applied`，不会再派发输入。
 只有 `notifications/cancelled` 和 `control_cancel` 会提前处理，作用于正在处理或还在排队的控制调用；
 `control_cancel` 的回复可能先于更早请求的回复，客户端按 JSON-RPC id 对应。
 

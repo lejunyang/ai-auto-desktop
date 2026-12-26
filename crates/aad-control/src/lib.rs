@@ -46,6 +46,40 @@ pub fn error(code: &str, message: impl Into<String>) -> AutomationError {
     AutomationError::new(code, message).with_effect("not_applied")
 }
 
+impl Request {
+    /// Deduct time spent waiting for a serial MCP worker or a transport writer.
+    /// Call after validating the original bounds, before the request can run.
+    pub fn after_queue(&mut self, elapsed: Duration, cancelled: bool) -> Result<()> {
+        let timeout = Duration::from_millis(self.timeout_ms);
+        if !cancelled && elapsed < timeout {
+            self.timeout_ms -= elapsed.as_millis() as u64;
+            return Ok(());
+        }
+        Err(self.queue_failure(elapsed, cancelled))
+    }
+
+    fn queue_failure(&self, elapsed: Duration, cancelled: bool) -> AutomationError {
+        let failure = if cancelled {
+            error("CONTROL.CANCELLED", "cancelled before it started")
+        } else {
+            error(
+                "CONTROL.TIMEOUT",
+                "request deadline elapsed before dispatch",
+            )
+        };
+        match &self.operation {
+            Operation::CollectTable { spec, .. } => table::interrupted(
+                failure,
+                elapsed,
+                Duration::from_millis(self.timeout_ms),
+                spec,
+                None,
+            ),
+            _ => failure,
+        }
+    }
+}
+
 /// A truncated observation cannot authorize input or prove uniqueness. Name
 /// the limits the provider actually hit, so the recovery fits them.
 fn truncated(refusal: &str, observation: &Observation) -> AutomationError {
@@ -1396,8 +1430,24 @@ impl Session {
             download_source,
             collection: None,
         };
-        let (mut result, tracked) = {
-            let _gate = self.gate.lock().unwrap();
+        let (mut result, tracked) = 'request: {
+            // A long traversal must not keep another request waiting beyond
+            // its own deadline. Never hold the gate while sleeping.
+            let _gate = loop {
+                match self.gate.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        break 'request (
+                            Err(error("CONTROL.SESSION_CLOSED", "session lock failed")),
+                            None,
+                        )
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => match context.remaining() {
+                        Ok(left) => std::thread::sleep(left.min(Duration::from_millis(10))),
+                        Err(error) => break 'request (Err(error), None),
+                    },
+                }
+            };
             let resource_id = match &request.operation {
                 Operation::Act { target, .. } => Some(&target.resource_id),
                 Operation::CollectTable { resource_id, .. } => Some(resource_id),
@@ -1423,6 +1473,11 @@ impl Session {
             let tracked = track
                 .filter(|_| context.phase.load(Ordering::SeqCst) == 1)
                 .map(|(tracker, page)| {
+                    if result.is_ok() {
+                        if let Some(progress) = &mut dispatch.collection {
+                            progress.stage = "request_gate";
+                        }
+                    }
                     // Target.createTarget navigates the newly created page.
                     let tab = result.as_ref().ok().map(|r| &r["backend_result"]);
                     let page = tab
@@ -1475,9 +1530,17 @@ impl Session {
         }
         self.active.lock().unwrap().remove(&request.request_id);
         if let Operation::CollectTable { spec, .. } = &request.operation {
-            return result.map_err(|failure| {
-                table::interrupted(failure, &context, spec, dispatch.collection)
-            });
+            return result
+                .and_then(|done| context.remaining().map(|_| done))
+                .map_err(|failure| {
+                    table::interrupted(
+                        failure,
+                        context.started.elapsed(),
+                        context.deadline.duration_since(context.started),
+                        spec,
+                        dispatch.collection,
+                    )
+                });
         }
         result
     }

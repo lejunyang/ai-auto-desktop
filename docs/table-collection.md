@@ -72,11 +72,13 @@ aad browser collect-table --url 'http://localhost:8080/bills' --browser-port 922
 
 采集超时、被取消或执行出错时，查看 `error.details.collection`。CLI 退出码为 1，保留 `CLI.TABLE_ERROR`，原始错误码在 `error.cause.code`。control、MCP 和浏览器脚本直接给出原始错误码。
 
-- `complete` 为 `false`，`stop_reason` 为 `timeout`、`cancelled` 或 `provider_error`。`timeout_ms` 是这次采集的时间预算，`elapsed_ms` 从请求入队开始计时。
+- `complete` 为 `false`，`stop_reason` 为 `timeout`、`cancelled` 或 `provider_error`。`timeout_ms` 是扣除 MCP 或远端发送排队时间后交给会话的预算，`elapsed_ms` 从进入会话队列开始计时。若在外层队列就已中断，这两个值对应那一层的预算和等待时间。
 - `failed_stage` 标明中断位置，包括排队（`queue`）、观察（`observe`）、定位（`find`）、取表（`table_content`）、合并（`merge`）、派发（`dispatch`）、等待刷新（`wait_update`）、收尾（`finish`）及等待请求审批（`request_gate`）。
 - `pages` 和 `row_count` 只统计成功合并的窗口与去重行数，`expected_rows` 是已知总数。`records_verified: false` 表示尚未核实首个窗口，不能凭零行断定表为空。进度中不含行内容，无法用于导出或对账。
 - `actions` 是已确认的动作数。`unconfirmed_actions: 1` 表示最后一次操作可能已经派发。先重新观察页面，检查滚动位置或分页状态，避免重复操作。
 - `last_observation` 只取自已有观察，首次观察失败时为 `null`。页面可见性（`visibility_state`）和最近一次可读的滚动位置（`viewport.offset`）各带自己的 `elapsed_ms`。页面报告 `hidden` 时，无法据此判断窗口是否被遮住或最小化。
+
+远端请求开始写入后，若传输中断或客户端等不到回复，就无法取得现场进度。此时 `effect` 为 `unknown`，不要自动重试。
 
 ## CSV 文件与差异
 
