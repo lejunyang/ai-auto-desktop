@@ -973,7 +973,9 @@ fn scoped_discovery_polls_and_replaces_only_the_requested_provider() {
     assert_eq!(browser.polls.load(Ordering::SeqCst), 2);
 }
 
-struct Reader;
+struct Reader {
+    provenance: Option<Value>,
+}
 impl Backend for Reader {
     fn name(&self) -> &str {
         "fixture"
@@ -1007,14 +1009,18 @@ impl Backend for Reader {
         _: Duration,
     ) -> Result<Value> {
         assert_eq!(node["node_id"], "n");
-        Ok(json!({
+        let mut read = json!({
             "engine": "fixture-ocr",
             "language": language.unwrap_or("en-US"),
             "format": "png", "data": "cGl4ZWxz", "width": 200, "height": 50,
             "lines": [{"text": "Total 42", "bounds": {"x": 20, "y": 10, "width": 100, "height": 25},
                 "words": [{"text": "Total", "bounds": {"x": 20, "y": 10, "width": 60, "height": 25}},
                           {"text": "42", "bounds": {"x": 90, "y": 10, "width": 30, "height": 25}}]}],
-        }))
+        });
+        if let Some(source) = &self.provenance {
+            read["provenance"] = source.clone();
+        }
+        Ok(read)
     }
     fn act(&self, _: &Value, _: &Value, _: &Action, _: &Context) -> Result<Value> {
         unreachable!("reading never acts")
@@ -1024,7 +1030,10 @@ impl Backend for Reader {
 #[test]
 fn recognised_text_comes_back_as_element_fractions_with_the_capture_digest() {
     // Read-only: no input grant needed, and the observation stays usable.
-    let session = Session::new(vec![Arc::new(Reader)], Policy::default());
+    let session = Session::new(
+        vec![Arc::new(Reader { provenance: None })],
+        Policy::default(),
+    );
     let target = observed(&session);
     let read = call(
         &session,
@@ -1036,6 +1045,7 @@ fn recognised_text_comes_back_as_element_fractions_with_the_capture_digest() {
     assert_eq!(read.commit_state, CommitState::NotCommitted);
     let read = read.data.unwrap();
     assert_eq!(read["text"], "Total 42");
+    assert!(read.get("provenance").is_none());
     assert_eq!(read["read_only"], true);
     assert_eq!(
         read["lines"][0]["box"],
@@ -1066,6 +1076,44 @@ fn recognised_text_comes_back_as_element_fractions_with_the_capture_digest() {
         },
     );
     assert_eq!(refused.error.unwrap()["code"], "CONTROL.INVALID_REQUEST");
+}
+
+#[test]
+fn ocr_only_reports_the_checked_source_of_the_image_it_read() {
+    let source = json!({
+        "capture_method": "x11_root_xgetimage", "target_process_id": 42,
+        "target_window": 123, "snapshot_id": "s:3", "revision": 3, "node_id": "n",
+        "bounds": {"x": 12, "y": 31, "width": 200, "height": 50},
+        "private_window_checked": false
+    });
+    for provenance in [
+        source,
+        Value::Null,
+        json!(true),
+        json!("unknown"),
+        json!([]),
+    ] {
+        let reader = Reader {
+            provenance: Some(provenance.clone()),
+        };
+        let session = Session::new(vec![Arc::new(reader)], Policy::default());
+        let target = observed(&session);
+        let read = call(
+            &session,
+            Operation::ReadText {
+                target,
+                language: None,
+            },
+        )
+        .data
+        .unwrap();
+        assert_eq!(
+            read.get("provenance"),
+            provenance.is_object().then_some(&provenance)
+        );
+        assert!(read.get("data").is_none());
+        assert!(read["lines"][0].get("bounds").is_none());
+    }
 }
 
 #[test]

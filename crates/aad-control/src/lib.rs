@@ -251,7 +251,8 @@ pub trait Backend: Send + Sync {
     }
     /// OCR over the node's pixels: the PNG read (`format`, `data`, `width`,
     /// `height`), the `engine` and `language`, and `lines` of `{text, bounds,
-    /// words}` with bounds in that image's pixels.
+    /// words}` with bounds in that image's pixels. Include the capture's
+    /// `provenance` object when the provider supplies one.
     fn read_text(
         &self,
         _snapshot: &Value,
@@ -2843,6 +2844,21 @@ impl Session {
     }
 }
 
+/// Keep the same image fields for native capture and the internal OCR result.
+fn copy_capture(shot: &Value, answer: &mut Value) {
+    for key in ["format", "data", "width", "height", "clipped"] {
+        answer[key] = shot[key].clone();
+    }
+    copy_capture_provenance(shot, answer);
+}
+
+/// Only the provider can say where these particular pixels came from.
+fn copy_capture_provenance(shot: &Value, answer: &mut Value) {
+    if let Some(source) = shot.get("provenance").filter(|v| v.is_object()) {
+        answer["provenance"] = source.clone();
+    }
+}
+
 /// The sha256 of a screenshot's base64 PNG. Compared across captures to tell
 /// whether what is shown changed, e.g. a login code that refreshes, without
 /// reading the image; a read_text of the same pixels carries the same digest.
@@ -2920,6 +2936,7 @@ fn text_answer(read: &Value, provider: &str) -> Value {
         "clipped": read["clipped"] == true,
         "read_only": true,
     });
+    copy_capture_provenance(read, &mut answer);
     if let Some(region) = read.get("canvas_region") {
         answer["visible_region"] = region.clone();
     }

@@ -447,6 +447,17 @@ BiDi 新建标签页与导航是两条命令：创建后再次校验源文档，
 测试见 `tests/browser/firefox_bidi_e2e.mjs`。
 有界面 Firefox、Windows/macOS Firefox 与复杂 IME **[待真机验收]**；这些证据不等同于 Chromium 34 项回归。
 
+## 截图与 OCR 的来源
+
+`read_text`（MCP `control_read_text`）只返回识别结果和截图信息，不回传图片。
+`digest` 是本次 OCR 所用 PNG 的 Base64 字符串的 SHA-256。另调 `capture` 会重新截图，
+两次之间画面可能变化。两种操作都原样保留驱动提供的对象型 `provenance`，没有时省略。
+
+例如 Linux X11 的 `provenance` 包含截图方法 `capture_method`、窗口 `target_window`、
+进程 `target_process_id` 和截图前复核的 `snapshot_id`、`revision`、`node_id`。
+这些信息可用于核对像素来源，不能据此推断内容更新时间或画面仍未变化。
+操作时仍需引用观察得到的 `target`，文字位置使用元素内比例。
+
 ## 桌面截图、OCR、窗口、启动、剪贴板与全局快捷键（Windows）
 
 | 能力 | 入口 | 授权 | 语义 |
