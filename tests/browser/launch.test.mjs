@@ -53,6 +53,15 @@ test('background browser_open refuses close_running before profile selection, ev
   assert.match(refused.hint,/close_running/);
 });
 
+test('removing a bound variable cannot weaken the background session', {timeout:10000},async()=>{
+  const error=await browserTool('browser_open',{browser:family,headless:true,close_running:true,copy_profile:'Missing'},
+    ['--allow-input','--allow-secret-input','--secret-env','sample=AAD_EXECUTION','--execution','foreground'],
+    {AAD_EXECUTION:'background'});
+  assert.equal(error.code,'CONTROL.BACKGROUND_UNAVAILABLE');
+  assert.equal(error.details.dispatched,false);
+  assert.equal(error.effect,'not_applied');
+});
+
 test('background CLI refuses browser interruption before touching profiles', {timeout:15000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'aad-background-'));
   t.after(()=>rm(root,{recursive:true,force:true}));

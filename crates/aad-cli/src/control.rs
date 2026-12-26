@@ -117,6 +117,8 @@ impl Grants {
     }
     fn prepare_secrets(&mut self, allow_input: bool) -> std::io::Result<Vec<String>> {
         self.check(allow_input)?;
+        // A binding may consume AAD_EXECUTION before policy() runs.
+        self.execution = crate::execution::floor(self.execution);
         // Read every binding before the caller removes any environment key:
         // several public names may intentionally use the same source variable.
         let bindings =
