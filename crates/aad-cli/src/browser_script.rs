@@ -95,6 +95,7 @@ pub fn run(args: &Args) -> Result<Value, Value> {
     let (provider, session) = args.page.session(Policy {
         allow_input: args.allow_input,
         upload_roots: args.upload_dirs.clone(),
+        execution: crate::execution::floor(None),
         ..Policy::default()
     })?;
     let session = match (&args.allow_upload_tree, &args.upload_tree_stage) {

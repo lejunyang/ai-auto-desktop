@@ -15,6 +15,8 @@
 //!   as the desktop driver and the platform crates exchange them.
 //! - [`clip`]: clipboard content in every format, pasted and copied by
 //!   `aad assist`.
+//! - [`interference`]: where a person's pointer, focus and clipboard are, to
+//!   tell whether an action disturbed them.
 //! - [`probe`]: what a probe of the system's prerequisites reports.
 //! - [`Error`]: a structured failure the callers map to their own errors.
 use serde_json::{Map, Value};
@@ -24,6 +26,7 @@ pub mod buffer;
 pub mod clip;
 pub mod damage;
 pub mod input_timing;
+pub mod interference;
 pub mod keys;
 pub mod picker;
 pub mod probe;

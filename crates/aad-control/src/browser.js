@@ -267,6 +267,17 @@
   const deepHit = (x,y) => {let hit=document.elementFromPoint(x,y);while(hit && hit.shadowRoot){const inner=hit.shadowRoot.elementFromPoint(x,y);if(!inner||inner===hit)break;hit=inner;}return hit;};
   // Containment across shadow boundaries.
   const inside = (el,hit) => {for(let n=hit;n;n=n.parentNode||n.host){if(n===el)return true;}return false;};
+  // A link to a new tab brings that tab, and its window, to the front. So the
+  // page handles the click and the caller opens the tab behind this one.
+  const keepBehind = (el,result,click) => {
+    const link=el.closest('a[href]');
+    const name=link && !link.hasAttribute('download') &&
+      (link.target||document.querySelector('base[target]')?.target||'');
+    if(!name || ['_self','_top','_parent'].includes(name.toLowerCase()) || !/^https?:$/.test(link.protocol)) return click();
+    const last=event=>{if(!event.defaultPrevented){event.preventDefault();result.open_behind=link.href;}};
+    addEventListener('click',last);
+    try { click(); } finally { removeEventListener('click',last); }
+  };
   const parentsOf = el => {const parents=[];for(let n=el.parentNode||el.host;n;n=n.parentNode||n.host)parents.push(n);return parents;};
   const scopeState = el => {
     const shown=present(el), box=el.getBoundingClientRect();
@@ -479,7 +490,8 @@
           const source=uniqueDownloadSource(el);
           if(source) result.download_source=source;
         }
-        el.click();
+        if(args.behind) keepBehind(el,result,()=>el.click());
+        else el.click();
         return result;
       }
       if(args.action==='fill') {
@@ -521,6 +533,42 @@
     verify: args => {
       const found=check(args); if(found.error) return found;
       return {ok:activeElement()===found.el && document.hasFocus()};
+    },
+    // A click made of the events a pointer would cause, sent by the page to
+    // itself: the browser's own pointer input brings its window to the front.
+    press: args => {
+      const at=globalThis.__aadControlV1.point(args); if(at.error) return at;
+      let target=document.elementFromPoint(at.x,at.y);
+      while(target) {
+        const root=closedRoots.get(target)||target.shadowRoot;
+        const inner=root && root.elementFromPoint(at.x,at.y);
+        if(!inner||inner===target)break;
+        target=inner;
+      }
+      if(!target) return {error:'CONTROL.OCCLUDED'};
+      const [button,mask]={left:[0,1],middle:[1,4],right:[2,2]}[args.button];
+      const held=name=>args.modifiers.includes(name);
+      const mouse={bubbles:true,cancelable:true,composed:true,view:window,clientX:at.x,clientY:at.y,button,
+        ctrlKey:held('ctrl'),shiftKey:held('shift'),altKey:held('alt'),metaKey:held('meta')};
+      const send=(type,extra)=>target.dispatchEvent(type.startsWith('pointer')
+        ? new PointerEvent(type,{...mouse,pointerId:1,pointerType:'mouse',isPrimary:true,...extra})
+        : new MouseEvent(type,{...mouse,...extra}));
+      const result={submitted:true,native_operation:'pointer and mouse events',trusted_event:false};
+      keepBehind(target,result,()=>{
+        send('pointermove',{button:-1}); send('mousemove',{button:0});
+        for(let detail=1;detail<=args.count;detail++) {
+          send('pointerdown',{buttons:mask});
+          if(send('mousedown',{buttons:mask,detail})) {
+            const focus=target.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]');
+            if(focus) focus.focus({preventScroll:true});
+          }
+          send('pointerup'); send('mouseup',{detail});
+          send(button===0?'click':'auxclick',{detail});
+          if(button===2) send('contextmenu');
+        }
+        if(args.count===2 && button===0) send('dblclick',{detail:2});
+      });
+      return result;
     },
     // Whether the pointer is over the observed element, as this frame sees it.
     hovered: args => {

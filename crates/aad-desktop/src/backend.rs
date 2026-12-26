@@ -259,6 +259,20 @@ pub struct PointerGesture {
 
 /// The operations a platform backend must provide.
 pub trait Backend: Send + Sync {
+    /// Input for this element alone, without the foreground, the keyboard focus
+    /// or the pointer. No fallback is safe: every other way uses one of them.
+    fn background_input(
+        &self,
+        _window_id: &str,
+        _node: &Node,
+        _input: crate::background::BackgroundInput<'_>,
+        _control: &InputControl,
+    ) -> Result<serde_json::Value> {
+        Err(DriverError::new(
+            "DRIVER.ACTION_UNSUPPORTED",
+            "this platform sends no input in the background",
+        ))
+    }
     /// Defaults only bracket synchronous operations. Native implementations
     /// also check immediately before OS dispatch and inside bounded waits.
     fn element_input_controlled(

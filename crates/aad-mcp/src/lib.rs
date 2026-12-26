@@ -177,6 +177,12 @@ impl Server {
             })
     }
 
+    fn works_in_the_background(&self) -> bool {
+        self.local.as_ref().is_some_and(|session| {
+            session.policy().execution == Some(aad_control::background::Execution::Background)
+        })
+    }
+
     fn allows_input(&self) -> bool {
         self.local
             .as_ref()
@@ -329,6 +335,19 @@ workflow_run_cancel and workflow_run_resume.",
                 "\n\nThe operator allowlisted programs you may start with desktop_launch \
 (control_capabilities lists them under `launch`); it answers the new windows as resources.",
             );
+        }
+        if self.works_in_the_background() {
+            instructions.push_str(match aad_control::background::on_own_desktop() {
+                true => {
+                    "\n\nThis server has a desktop to itself, which nobody sees: only programs \
+started with desktop_launch are on it, and they end with this server. There is no pointer or \
+keyboard there; act with invoke, fill, scroll and, in classic text fields, type_text."
+                }
+                false => {
+                    "\n\nThe person at this computer keeps working while you act. What would \
+disturb them is refused before anything is sent; details.background_actions names what works."
+                }
+            });
         }
         if !self.allows_input() && self.local.is_some() {
             instructions.push_str(
@@ -935,6 +954,31 @@ mod tests {
         assert!(is_error);
         // Not refused as a write on this read-only server: there is just no browser.
         assert_eq!(payload["code"], "BROWSER.NOT_CONNECTED", "{payload}");
+    }
+
+    #[test]
+    fn a_background_server_opens_no_window_in_front_of_the_person() {
+        let server = Server::local(aad_control::Session::new(
+            Vec::new(),
+            aad_control::Policy {
+                allow_input: true,
+                execution: Some(aad_control::background::Execution::Background),
+                ..Default::default()
+            },
+        ));
+        let answer = server
+            .handle(&request(
+                "tools/call",
+                json!({"name": "browser_open", "arguments": {"browser": "chrome"}}),
+            ))
+            .unwrap();
+        let told = server.handle(&request("initialize", json!({}))).unwrap();
+        let instructions = told["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("keeps working while you act"));
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(answer["result"]["isError"], true, "{text}");
+        assert!(text.contains("CONTROL.BACKGROUND_UNAVAILABLE"), "{text}");
+        assert!(text.contains("headless: true"), "{text}");
     }
 
     #[test]

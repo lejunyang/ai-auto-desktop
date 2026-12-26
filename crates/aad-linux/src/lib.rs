@@ -7,6 +7,7 @@
 pub mod atspi;
 pub mod browser_picker;
 mod desktop;
+pub mod interference;
 pub mod probe;
 pub mod upload_tree;
 pub mod wayland_portal;

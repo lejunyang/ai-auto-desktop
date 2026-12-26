@@ -108,6 +108,7 @@ fn download(args: &Args) -> Result<Value, Value> {
         Policy {
             allow_input: true,
             providers: [PROVIDER.into()].into(),
+            execution: crate::execution::floor(None),
             ..Default::default()
         },
         None,

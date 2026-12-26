@@ -8,6 +8,7 @@
 //!   locators, snapshot handles);
 //! - [`backend`] — the trait an operating system must implement, plus the
 //!   snapshot store that makes handles safe to hold;
+//! - [`background`] — input for one control beside the person's own;
 //! - [`driver`] — action dispatch, staleness enforcement and the capability
 //!   manifest;
 //! - [`capture`] — turning observed interactions into recordable events;
@@ -16,6 +17,7 @@
 //!   subscription.
 
 pub mod backend;
+pub mod background;
 pub mod capture;
 pub mod driver;
 pub mod model;

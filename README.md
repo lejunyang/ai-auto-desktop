@@ -112,7 +112,13 @@ aad do hover     99e160f2 --name "帮助" --ms 400
 # 拖拽的起点与终点都必须是同一次观察里的元素
 aad do drag      99e160f2 --name "a.txt" --to-name "回收站"
 aad do focus     99e160f2 --role Edit
+# 不打扰正在用电脑的人；做不到就在动手前拒绝
+aad do invoke    99e160f2 --name "保存" --execution background
 ```
+
+`--execution background`（或环境变量 `AAD_EXECUTION=background`）让动作不占用鼠标、键盘焦点、最前面的窗口和剪贴板，
+`aad run`、`aad mcp`、`aad control serve` 和 MCP 的 `control_act` 都支持。哪些程序、哪些动作可以，见
+[后台执行](docs/background-execution.md)。
 
 定位参数：`--role`、`--name` 在所有平台精确匹配；`--automation-id`、`--contains`、`--protected`、
 `--nth`、`--near`（配 `--side`、`--within`）和 `--locator <JSON>` 由 Windows driver 求值，
@@ -299,6 +305,8 @@ aad resume job-1 workflow.yaml --store runs.sqlite3
 ```powershell
 aad mcp                  # 只读：能看，不能动
 aad mcp --allow-input    # 由启动它的人授予输入
+aad mcp --allow-input --execution background   # 只许在后台做，不打扰人
+aad mcp --own-desktop --allow-input --allow-launch charmap.exe   # Windows：在看不见的独立桌面上开程序、操作
 ```
 
 在 stdio 上说 JSON-RPC 2.0，protocolVersion `2024-11-05`。工具分两类：

@@ -138,7 +138,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_LWIN, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW,
+    BringWindowToTop, DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
     GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW, SendMessageW,
     SetForegroundWindow, GA_ROOT, GUITHREADINFO, MSG, PM_REMOVE, WINEVENT_OUTOFCONTEXT,
@@ -217,9 +217,14 @@ unsafe impl Sync for WindowsUiaBackend {}
 
 impl WindowsUiaBackend {
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            automation: automation()?,
-        })
+        let automation = automation()?;
+        // UI Automation sets itself up with its first question. A second
+        // thread that asks meanwhile is told that no window can be resolved.
+        static SET_UP: std::sync::Once = std::sync::Once::new();
+        SET_UP.call_once(|| {
+            let _ = unsafe { automation.ElementFromHandle(GetDesktopWindow()) };
+        });
+        Ok(Self { automation })
     }
 
     fn element_for(&self, window_id: &str) -> Result<(HWND, IUIAutomationElement)> {
@@ -307,6 +312,15 @@ fn rebuild_children(nodes: &mut [Node]) {
 }
 
 impl Backend for WindowsUiaBackend {
+    fn background_input(
+        &self,
+        window_id: &str,
+        node: &Node,
+        input: aad_desktop::background::BackgroundInput<'_>,
+        control: &InputControl,
+    ) -> Result<serde_json::Value> {
+        super::beside::send(self, window_id, node, input, control)
+    }
     fn element_input_controlled(
         &self,
         window_id: &str,
@@ -1188,7 +1202,11 @@ impl WindowsUiaBackend {
         Ok(None)
     }
 
-    fn require(&self, window_id: &str, node: &Node) -> Result<IUIAutomationElement> {
+    pub(super) fn automation(&self) -> &IUIAutomation {
+        &self.automation
+    }
+
+    pub(super) fn require(&self, window_id: &str, node: &Node) -> Result<IUIAutomationElement> {
         self.locate(window_id, node)?
             .ok_or_else(|| DriverError::stale("the element is no longer present in the window"))
     }
@@ -2057,7 +2075,7 @@ unsafe extern "system" fn collect_window(handle: HWND, param: LPARAM) -> BOOL {
     TRUE
 }
 
-fn parse_window_id(window_id: &str) -> Result<HWND> {
+pub(super) fn parse_window_id(window_id: &str) -> Result<HWND> {
     let raw = window_id.strip_prefix("hwnd:").unwrap_or(window_id);
     raw.parse::<isize>()
         .map(|value| HWND(value as *mut std::ffi::c_void))
@@ -3232,7 +3250,17 @@ mod tests {
             return;
         };
         let Some((_, captured)) = capturable(&backend, CaptureLimits::default()) else {
-            panic!("no window on this desktop could be captured");
+            let refused: Vec<String> = backend
+                .list_windows()
+                .unwrap()
+                .iter()
+                .map(|window| {
+                    let why = backend.capture(&window.window_id, CaptureLimits::default());
+                    let why = why.map(|tree| tree.nodes.len());
+                    format!("{:?} {:?}: {why:?}", window.process_name, window.class_name)
+                })
+                .collect();
+            panic!("no window on this desktop could be captured: {refused:#?}");
         };
 
         assert_eq!(captured.root_id.as_deref(), Some("e1"));

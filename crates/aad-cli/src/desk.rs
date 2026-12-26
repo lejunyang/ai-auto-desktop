@@ -6,6 +6,7 @@
 //! process rather than taking a reference from an earlier `find`: a reference
 //! into a session that has exited would point at nothing.
 use aad_control::{
+    background::{self, Execution},
     truncation::{self, Truncation},
     Action, Expect, Locator, Operation, PointFailureStage, Policy, Request, Response, Session,
     View, ViewMode,
@@ -331,6 +332,17 @@ pub enum DoCommand {
     Drag(DragArgs),
 }
 
+#[derive(Args)]
+pub struct DoArgs {
+    /// background: refuse the action, before anything is sent, if it would
+    /// take the pointer, the keyboard focus, the front window or the clipboard
+    /// from the person at this computer.
+    #[arg(long, global = true, value_name = "foreground|background")]
+    execution: Option<Execution>,
+    #[command(subcommand)]
+    command: DoCommand,
+}
+
 type Outcome = Result<Value, (Value, u8)>;
 
 fn usage(message: impl AsRef<str>) -> (Value, u8) {
@@ -349,6 +361,10 @@ impl Desk {
     /// With `AAD_CDP_PORT` set, the browser on that loopback debug port is a
     /// target too, e.g. one `aad browser-record start --browser` launched.
     fn open(allow_input: bool) -> Self {
+        Self::open_as(allow_input, None)
+    }
+
+    fn open_as(allow_input: bool, execution: Option<Execution>) -> Self {
         let port = std::env::var("AAD_CDP_PORT")
             .ok()
             .and_then(|port| port.trim().parse::<u16>().ok())
@@ -357,6 +373,7 @@ impl Desk {
             session: Session::native_with_browser(
                 Policy {
                     allow_input,
+                    execution: crate::execution::floor(execution),
                     ..Default::default()
                 },
                 port,
@@ -540,6 +557,20 @@ that has the key, or type text with the default unicode mode."
         }
         "CONTROL.ACTION_UNSUPPORTED" | "DRIVER.ACTION_UNSUPPORTED" => {
             "The element does not offer that action; `aad find` lists its capabilities."
+        }
+        background::UNAVAILABLE => match details["background_actions"].as_array() {
+            Some(actions) if !actions.is_empty() => {
+                "Nothing was sent. details.background_actions lists what this element takes \
+without disturbing the person."
+            }
+            _ => {
+                "Nothing was sent. This element takes nothing that leaves the person undisturbed; \
+run it without --execution background when they can spare the screen."
+            }
+        },
+        background::INTERRUPTED => {
+            "The action was carried out, then its window came to the front. Do not run it \
+again; `aad describe` shows the result."
         }
         "CONTROL.LOCATOR_UNSUPPORTED" => {
             "This platform matches --role and --name exactly; Linux AT-SPI also accepts \
@@ -971,7 +1002,8 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
     Ok((pick, action, to))
 }
 
-pub fn act(command: &DoCommand) -> (Value, u8) {
+pub fn act(args: &DoArgs) -> (Value, u8) {
+    let command = &args.command;
     if let DoCommand::ChooseFiles(args) = command {
         return open_picker::choose(args);
     }
@@ -995,7 +1027,7 @@ pub fn act(command: &DoCommand) -> (Value, u8) {
     }
 
     // Running `aad do` is the person's own grant of input.
-    let desk = Desk::open(true);
+    let desk = Desk::open_as(true, args.execution);
     let outcome = (|| {
         let observed = desk.observe(&pick.at, View::default())?;
         let found = desk.find(&observed, locator, Expect::One)?;

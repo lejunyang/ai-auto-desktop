@@ -1,4 +1,5 @@
 use aad_control::{
+    background::Execution,
     transport::{self, Endpoint, RemoteClient},
     Policy, SecretBindings, Session,
 };
@@ -57,6 +58,17 @@ pub struct Grants {
         conflicts_with = "browser_bidi_port"
     )]
     app_documents: Vec<String>,
+    /// background: refuse whatever would take the pointer, the keyboard focus,
+    /// the front window or the clipboard from the person at this computer.
+    /// Clients cannot ask for the foreground then. AAD_EXECUTION=background
+    /// does the same.
+    #[arg(long, value_name = "foreground|background")]
+    execution: Option<Execution>,
+    /// Windows: work on a desktop nobody sees. Only programs started from here
+    /// (--allow-launch) are on it; they end with this command. Implies
+    /// --execution background.
+    #[arg(long)]
+    own_desktop: bool,
     /// Permit replacing protected fields with server-owned secret bindings.
     /// Also requires --allow-input. Ordinary fill/type/paste stay prohibited.
     #[arg(long)]
@@ -75,6 +87,7 @@ impl Grants {
         Ok(Policy {
             allow_input,
             allow_secret_input: self.allow_secret_input,
+            execution: crate::execution::floor(self.execution),
             secret_bindings: if self.secret_env.is_empty() {
                 SecretBindings::default()
             } else {
@@ -166,6 +179,8 @@ impl Grants {
             || !self.app_documents.is_empty()
             || self.allow_secret_input
             || !self.secret_env.is_empty()
+            || self.execution.is_some()
+            || self.own_desktop
     }
 }
 
@@ -224,6 +239,9 @@ pub struct McpArgs {
 }
 
 impl McpArgs {
+    pub fn own_desktop(&self) -> bool {
+        self.grants.own_desktop && self.connect.is_none()
+    }
     pub fn prepare_secrets(&mut self) -> std::io::Result<Vec<String>> {
         if self.connect.is_some() {
             if self.allow_input || self.grants.any() {
@@ -269,6 +287,12 @@ pub struct ServeArgs {
     /// Explicit server-side grant. Remote sessions default to read-only.
     #[arg(long)]
     allow_input: bool,
+}
+
+impl ControlCommand {
+    pub fn own_desktop(&self) -> bool {
+        matches!(self, Self::Serve(args) if args.grants.own_desktop)
+    }
 }
 
 #[derive(Args)]

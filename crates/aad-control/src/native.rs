@@ -1,8 +1,10 @@
 //! Adapters over the existing native providers; no second OS implementation.
+use crate::background::{unavailable, Channel, Execution, Reason};
 use crate::{
     error, Action, Backend, BackendResource, Expect, Locator, Resource, Result, View, ViewMode,
     ACTION_NAMES,
 };
+use aad_desktop::background::{single_key, takes_keys, takes_text};
 use aad_plugin::CapabilityManifest;
 use aad_runtime::Provider;
 use serde_json::{json, Map, Value};
@@ -28,35 +30,57 @@ pub struct NativeBackend {
 struct WorkflowProvider {
     inner: Arc<dyn Provider>,
     manifest: CapabilityManifest,
+    execution: Option<Execution>,
 }
 
 /// Keep private, server-resolved secret input out of arbitrary workflow calls.
-pub fn workflow_provider(inner: Arc<dyn Provider>) -> Arc<dyn Provider> {
-    Arc::new(WorkflowProvider::new(inner))
+/// In the background only what looks and does not touch may be called: such a
+/// call names a driver action, not an observed element, so nothing here can
+/// tell whether it leaves the person alone.
+pub fn workflow_provider(
+    inner: Arc<dyn Provider>,
+    execution: Option<Execution>,
+) -> Arc<dyn Provider> {
+    Arc::new(WorkflowProvider::new(inner, execution))
 }
 
 impl WorkflowProvider {
-    fn new(inner: Arc<dyn Provider>) -> Self {
+    fn new(inner: Arc<dyn Provider>, execution: Option<Execution>) -> Self {
         let mut manifest = inner.manifest().clone();
         manifest.actions.remove("secret_input");
         if let Some(actions) = manifest.raw["actions"].as_object_mut() {
             actions.remove("secret_input");
         }
-        Self { inner, manifest }
+        Self {
+            inner,
+            manifest,
+            execution,
+        }
     }
 
-    fn refuse_secret(action: &str) -> Result<()> {
+    fn check(&self, action: &str) -> Result<()> {
         let name = action
             .split('@')
             .next()
             .unwrap_or(action)
             .rsplit('.')
-            .next();
-        if name == Some("secret_input") {
+            .next()
+            .unwrap_or_default();
+        if name == "secret_input" {
             return Err(error(
                 "CONTROL.SECRET_WORKFLOW_DENIED",
                 "secret input cannot run through a workflow",
             ));
+        }
+        let looks = self
+            .manifest
+            .actions
+            .get(name)
+            .is_some_and(|contract| contract.risk_category.as_deref() == Some("observe"));
+        if self.execution == Some(Execution::Background) && !looks {
+            return Err(unavailable(Reason::UnverifiedAction)
+                .with_detail("provider", json!(self.manifest.name))
+                .with_detail("action", json!(name)));
         }
         Ok(())
     }
@@ -67,7 +91,7 @@ impl Provider for WorkflowProvider {
         &self.manifest
     }
     fn invoke(&self, action: &str, args: Value, timeout: Option<Duration>) -> Result<Value> {
-        Self::refuse_secret(action)?;
+        self.check(action)?;
         self.inner.invoke(action, args, timeout)
     }
     fn invoke_cancellable(
@@ -77,7 +101,7 @@ impl Provider for WorkflowProvider {
         timeout: Option<Duration>,
         cancellation: &aad_runtime::CancellationToken,
     ) -> Result<Value> {
-        Self::refuse_secret(action)?;
+        self.check(action)?;
         self.inner
             .invoke_cancellable(action, args, timeout, cancellation)
     }
@@ -88,7 +112,7 @@ impl Provider for WorkflowProvider {
         timeout: Option<Duration>,
         artifacts: &aad_runtime::ArtifactStore,
     ) -> Result<Value> {
-        Self::refuse_secret(action)?;
+        self.check(action)?;
         self.inner
             .invoke_with_artifacts(action, args, timeout, artifacts)
     }
@@ -104,7 +128,7 @@ impl NativeBackend {
     /// A workflow view sharing the native instance and snapshot store, with
     /// ephemeral secret input removed from discovery and dispatch.
     pub fn provider(&self) -> Arc<dyn Provider> {
-        workflow_provider(self.provider.clone())
+        workflow_provider(self.provider.clone(), None)
     }
     fn invoke(&self, action: &str, args: Value, timeout: Duration) -> Result<Value> {
         self.provider
@@ -159,6 +183,76 @@ pub fn resource_id(provider: &str, selector: &Value) -> String {
         "{provider}:{:x}",
         Sha256::digest(serde_json::to_vec(selector).unwrap())
     )
+}
+
+/// The Windows toolkits whose controls were tried in the background.
+fn windows_framework(snapshot: &Value, node: &Value) -> bool {
+    match framework(snapshot, node) {
+        Some("Win32" | "WinForm" | "WPF") => true,
+        // A page in a browser or an Electron program; the buttons around it
+        // belong to the browser, and some open menus.
+        Some("Chrome") => lineage(snapshot, node).any(|one| one["role"] == "document"),
+        _ => false,
+    }
+}
+
+/// The toolkit an element belongs to. Items of a classic list name none; it is
+/// that of whatever holds them.
+fn framework<'a>(snapshot: &'a Value, node: &'a Value) -> Option<&'a str> {
+    lineage(snapshot, node)
+        .find_map(|one| one["framework_id"].as_str().filter(|name| !name.is_empty()))
+}
+
+/// The element and what holds it, outwards.
+fn lineage<'a>(snapshot: &'a Value, node: &'a Value) -> impl Iterator<Item = &'a Value> {
+    std::iter::successors(Some(node), |one| {
+        let parent = one["parent_id"].as_str()?;
+        let nodes = snapshot["nodes"].as_array()?;
+        nodes.iter().find(|other| other["node_id"] == parent)
+    })
+    .take(64)
+}
+
+/// Typing, a single key and scrolling, where Windows can send them to one
+/// control. `None`: the action is none of these.
+fn windows_background_input(
+    snapshot: &Value,
+    node: &Value,
+    action: &Action,
+) -> std::result::Result<Option<Channel>, Reason> {
+    // A WPF list box calls itself ListBox too, and has no window to ask.
+    let class = match framework(snapshot, node) {
+        Some("Win32" | "WinForm") => node["class_name"].as_str().unwrap_or_default(),
+        _ => "",
+    };
+    match action {
+        // Typing by keys means the person's keyboard layout, hence keyboard.
+        Action::TypeText {
+            mode: None | Some(crate::model::TypeMode::Unicode),
+            input_timing: None,
+            ..
+        } if takes_text(class) => Ok(Some(Channel::ControlMessages)),
+        Action::Key {
+            keys,
+            hold_ms: None,
+        } if takes_keys(class) && single_key(keys).is_some() => Ok(Some(Channel::ControlMessages)),
+        // Where the wheel would be does not matter: the element scrolls itself.
+        Action::Scroll {
+            input_timing: None, ..
+        } => match windows_framework(snapshot, node) {
+            true => Ok(Some(Channel::Accessibility)),
+            false => Err(Reason::UnverifiedApplication),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Whether this desktop is a Wayland one, where nothing was tried yet.
+fn wayland() -> bool {
+    #[cfg(target_os = "linux")]
+    return aad_linux::wayland_portal::is_wayland_session();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 fn fraction(value: &Option<crate::Fraction>) -> Value {
@@ -530,6 +624,90 @@ impl Backend for NativeBackend {
             format!("Linux XTest helper is missing {missing}{upgrade_hint}"),
         ))
     }
+    fn background(
+        &self,
+        snapshot: &Value,
+        node: &Value,
+        action: &Action,
+    ) -> std::result::Result<Channel, Reason> {
+        if matches!(self.flavor, Flavor::Windows) {
+            if let Some(channel) = windows_background_input(snapshot, node, action)? {
+                return Ok(channel);
+            }
+        }
+        match action {
+            Action::Fill { .. } | Action::Invoke {} => {}
+            Action::Focus {} | Action::Activate {} | Action::Restore {} => {
+                return Err(Reason::RequiresForeground)
+            }
+            Action::Click { .. }
+            | Action::TypeText { .. }
+            | Action::Key { .. }
+            | Action::Scroll { .. }
+            | Action::Hover { .. }
+            | Action::Drag { .. } => return Err(Reason::SharedInput),
+            Action::Paste { .. } => return Err(Reason::SharedClipboard),
+            _ => return Err(Reason::UnverifiedAction),
+        }
+        let role = node["role"].as_str().unwrap_or_default();
+        let known = match self.flavor {
+            Flavor::Windows => {
+                if !windows_framework(snapshot, node) {
+                    return Err(Reason::UnverifiedApplication);
+                }
+                // What opens a list or a menu takes the pointer with it, and a
+                // link hands over to whichever program opens it.
+                matches!(action, Action::Fill { .. }) && role != "combo_box"
+                    || matches!(
+                        role,
+                        "button"
+                            | "check_box"
+                            | "radio_button"
+                            | "list_item"
+                            | "tree_item"
+                            | "tab_item"
+                            | "data_item"
+                    )
+            }
+            Flavor::Linux => {
+                if wayland() {
+                    return Err(Reason::UnverifiedApplication);
+                }
+                let toolkit = node["provenance"]["toolkit_name"].as_str();
+                let gtk3 = toolkit == Some("gtk")
+                    && node["provenance"]["toolkit_version"]
+                        .as_str()
+                        .is_some_and(|version| version.starts_with("3."));
+                match action {
+                    Action::Fill { .. } if gtk3 || toolkit == Some("Qt") => true,
+                    // A combo box is a button too, and its open list takes the
+                    // keys the person types elsewhere.
+                    Action::Invoke {} if gtk3 => {
+                        matches!(role, "push_button" | "button" | "menu_item")
+                            && node["states"]["expandable"] != true
+                    }
+                    Action::Invoke {} if toolkit == Some("Qt") => {
+                        matches!(role, "push_button" | "button")
+                            && node["states"]["expandable"] != true
+                    }
+                    _ if gtk3 || toolkit == Some("Qt") => false,
+                    _ => return Err(Reason::UnverifiedApplication),
+                }
+            }
+            Flavor::MacOS => return Err(Reason::UnverifiedApplication),
+        };
+        match known {
+            true => Ok(Channel::Accessibility),
+            false => Err(Reason::UnverifiedAction),
+        }
+    }
+    fn process_id(&self, snapshot: &Value, node: &Value) -> Option<u32> {
+        let id = match self.flavor {
+            Flavor::Windows => &snapshot["window"]["process_id"],
+            _ => &node["provenance"]["process_id"],
+        };
+        u32::try_from(id.as_u64()?).ok()
+    }
     fn lease_key(&self, _snapshot: &Value) -> Option<String> {
         Some("desktop-input".into())
     }
@@ -826,6 +1004,25 @@ impl Backend for NativeBackend {
                 "POLICY.DENIED",
                 "secret input requires a server-resolved binding",
             ));
+        }
+        if context.in_background() && matches!(self.flavor, Flavor::Windows) {
+            let mut args = json!({"target": Self::target_of(snapshot, &node["node_id"])});
+            match action {
+                Action::TypeText { text, .. } => args["text"] = json!(text),
+                Action::Key { keys, .. } => args["keys"] = json!(keys),
+                Action::Scroll {
+                    direction, notches, ..
+                } => {
+                    args["scroll"] = json!({"direction": direction});
+                    if let Some(notches) = notches {
+                        args["scroll"]["notches"] = json!(notches);
+                    }
+                }
+                _ => {}
+            }
+            if args.as_object().is_some_and(|args| args.len() > 1) {
+                return self.invoke_controlled("background_input", args, context);
+            }
         }
         let native = self.native_action(action);
         if !node["actions"]

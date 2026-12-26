@@ -723,6 +723,9 @@ pub struct Request {
     pub session_id: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
+    /// Left out: as ever, with nothing about it in the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::background::Execution>,
     pub operation: Operation,
 }
 
@@ -736,6 +739,7 @@ impl Request {
             request_id: uuid::Uuid::new_v4().to_string(),
             session_id,
             timeout_ms: default_timeout(),
+            execution: None,
             operation,
         }
     }

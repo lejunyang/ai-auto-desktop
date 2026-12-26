@@ -10,6 +10,7 @@
 use crate::tools::Tool;
 use aad_browser::launch::{self, Browser};
 use aad_browser::recording::Options;
+use aad_control::background::{self, Execution, Reason};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -621,6 +622,15 @@ impl Browsers {
                 ));
             }
         }
+        let headless = arguments["headless"].as_bool().unwrap_or(false);
+        if session.policy().execution == Some(Execution::Background)
+            && !headless
+            && !background::on_own_desktop()
+        {
+            let mut error = background::unavailable(Reason::RequiresForeground).to_json();
+            error["hint"] = json!("Pass headless: true, or ask the person to open the browser.");
+            return Err(error);
+        }
         let copy = arguments["copy_profile"].as_str();
         if copy.is_some() && !self.allow_profile_copy {
             return Err(refused(
@@ -699,7 +709,7 @@ impl Browsers {
             copy_from,
             profile_id: copy.unwrap_or("Default").to_string(),
             kill_browser: arguments["close_running"].as_bool().unwrap_or(false),
-            headless: arguments["headless"].as_bool().unwrap_or(false),
+            headless,
         }, &Guard(session, context))
         .map_err(|e| {
             if let Err(cancelled) = context.remaining() { return cancelled.to_json(); }
