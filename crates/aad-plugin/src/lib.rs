@@ -490,27 +490,27 @@ impl ProcessPlugin {
             Err(error) => return Err(self.maybe_abort(error)),
         };
 
-        loop {
+        // Every failure below follows a successful flush, including failures
+        // while validating a late manifest or matching the response id.
+        let response = loop {
             let message = match self.read_message(deadline, false) {
                 Ok(Some(message)) => message,
                 Ok(None) => unreachable!("a blocking read returns a message or fails"),
-                Err(error) => {
-                    return Err(self.maybe_abort(error.with_dispatched(dispatched)));
-                }
+                Err(error) => break Err(error),
             };
             if let Some(Value::String(id)) = message.get("id") {
                 if self.discard_ids.contains(id) {
                     let id = id.clone();
-                    self.validate_discarded(&message, &id)?;
+                    if let Err(error) = self.validate_discarded(&message, &id) {
+                        break Err(error);
+                    }
                     self.discard_ids.remove(&id);
                     continue;
                 }
             }
-            return match self.result_from_message(message, &request_id, dispatched) {
-                Ok(value) => Ok(value),
-                Err(error) => Err(self.maybe_abort(error)),
-            };
-        }
+            break self.result_from_message(message, &request_id, dispatched);
+        };
+        response.map_err(|error| self.maybe_abort(error.with_dispatched(dispatched)))
     }
 
     /// A host/transport failure invalidates the process; a plugin error does not.

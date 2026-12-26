@@ -24,7 +24,12 @@ fn main() {
         let request: Value =
             serde_json::from_str(&line.expect("read request")).expect("valid fixture request");
         if request["type"] == "manifest" {
-            if mode == "badmanifest" {
+            if mode == "late-badmanifest" {
+                // The proactive manifest arrives after the host has sent its
+                // own request. Its paired reply is consumed during invoke.
+                emit(&serde_json::from_str(MANIFEST).unwrap());
+            }
+            if matches!(mode.as_str(), "badmanifest" | "late-badmanifest") {
                 emit(&json!({"id": request["id"], "result": {"nope": true}}));
             } else {
                 emit(

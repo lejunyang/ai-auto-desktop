@@ -84,6 +84,12 @@ fn error_effect_tracks_dispatch_boundary() {
     let error = aad_plugin::PluginError::new("PLUGIN.HOST_CLOSED", "closed");
     assert_eq!(error.into_automation_error().effect, "not_applied");
     let mut plugin = start("responsive");
+    let expired = plugin
+        .invoke("fixture.echo@1", json!({}), Some(Duration::ZERO))
+        .unwrap_err();
+    assert_eq!(expired.code, "PLUGIN.HOST_TIMEOUT");
+    assert!(expired.retryable && !expired.dispatched());
+    assert_eq!(expired.into_automation_error().effect, "not_applied");
     let error = plugin
         .invoke("fixture.boom@1", json!({}), None)
         .unwrap_err();
@@ -118,7 +124,7 @@ fn a_plugin_that_exits_is_reported_as_eof() {
 
 #[test]
 fn malformed_responses_are_protocol_errors() {
-    for mode in ["garbage", "wrongid", "both"] {
+    for mode in ["garbage", "wrongid", "both", "late-badmanifest"] {
         let mut plugin = start(mode);
         let error = plugin
             .invoke(
@@ -131,6 +137,15 @@ fn malformed_responses_are_protocol_errors() {
         if mode == "wrongid" {
             assert!(error.details["expected_id"].is_string());
         }
+        assert!(error.dispatched(), "mode={mode}");
+        assert!(!error.retryable);
+        assert_eq!(error.into_automation_error().effect, "unknown");
+        let closed = plugin
+            .invoke("fixture.echo@1", json!({}), None)
+            .unwrap_err();
+        assert_eq!(closed.code, "PLUGIN.HOST_CLOSED");
+        assert!(!closed.dispatched());
+        assert_eq!(closed.into_automation_error().effect, "not_applied");
     }
 }
 
