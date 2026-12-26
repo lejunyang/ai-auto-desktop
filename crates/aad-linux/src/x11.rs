@@ -60,6 +60,7 @@ pub struct X11 {
     pub shown: (Bounds, Bounds),
     /// Keycodes with nothing on them, borrowed for characters the map lacks.
     spare_keys: Vec<SpareKey>,
+    last_key: Option<Instant>,
     keysyms_per_keycode: u8,
     min_keycode: u8,
     keymap: Vec<u32>,
@@ -155,6 +156,7 @@ impl X11 {
             crop: Crop::default(),
             shown: (desktop, desktop),
             spare_keys: Vec::new(),
+            last_key: None,
             keysyms_per_keycode: mapping.keysyms_per_keycode,
             min_keycode,
             keymap: mapping.keysyms,
@@ -593,10 +595,7 @@ impl X11 {
     /// then. So each character gets a spare keycode of its own, kept until
     /// the viewer lets go (`release`), and a spare is only reused once its
     /// last press has had `SPARE_KEY_SETTLE` to be read.
-    fn remapped(&mut self, keysym: u32) -> Result<u8> {
-        if let Some(spare) = self.spare_keys.iter().find(|s| s.keysym == keysym) {
-            return Ok(spare.code);
-        }
+    fn remapped(&mut self, keysym: u32, reserved: &[u32]) -> Result<(u8, u64)> {
         let per = usize::from(self.keysyms_per_keycode.max(1));
         let unused = if self.spare_keys.len() < MAX_SPARE_KEYS {
             self.keymap
@@ -609,45 +608,78 @@ impl X11 {
         } else {
             None
         };
-        let index = match unused {
-            Some(code) => {
-                self.spare_keys.push(SpareKey {
-                    code,
-                    original: vec![0; per],
-                    keysym: 0,
-                    pressed: None,
-                });
-                self.spare_keys.len() - 1
-            }
+        let (code, index) = match unused {
+            Some(code) => (code, None),
             None => {
-                let index = (0..self.spare_keys.len())
-                    .min_by_key(|i| self.spare_keys[*i].pressed)
+                let index = reusable_spare(&self.spare_keys, reserved)
                     .ok_or("the keyboard map has no spare keycode to type this character")?;
-                settle(self.spare_keys[index].pressed);
-                index
+                let spare = &self.spare_keys[index];
+                settle(spare.pressed);
+                (spare.code, Some(index))
             }
         };
-        let code = self.spare_keys[index].code;
-        self.conn
+        let change = self
+            .conn
             .change_keyboard_mapping(1, code, per as u8, &vec![keysym; per])
             .map_err(|e| failed("keyboard")(&e))?;
-        self.flush()?;
-        self.spare_keys[index].keysym = keysym;
-        self.await_mapping_notify(code);
-        Ok(code)
+        let sequence = change.sequence_number();
+        change.check().map_err(|e| failed("keyboard")(&e))?;
+        if let Some(index) = index {
+            self.spare_keys[index].keysym = keysym;
+        } else {
+            self.spare_keys.push(SpareKey {
+                code,
+                original: vec![0; per],
+                keysym,
+                pressed: None,
+            });
+        }
+        Ok((code, sequence))
     }
 
-    /// Wait until the server has announced a changed key. On a busy server
-    /// the announcement can reach clients after a key event sent 20 ms after
-    /// the change, and a client then reads that press with the old, empty
-    /// map. It goes to every client at once, so ours arriving means theirs
-    /// is on its way ahead of the press; then a moment for them to read it.
-    fn await_mapping_notify(&mut self, code: u8) {
+    // An Xlib client can fetch its initial XKB map on the first press and
+    // only then subscribe to changes. A mapping sent between those requests
+    // is absent from both its snapshot and its events. Prepare the whole
+    // batch before its first press, including any leading native keys.
+    fn prepare_keys(&mut self, symbols: &[u32]) -> Result<()> {
+        if symbols
+            .iter()
+            .all(|sym| self.spare_keys.iter().any(|s| s.keysym == *sym))
+        {
+            return Ok(());
+        }
+        // A preceding viewer message may just have sent that first press.
+        // Spend the existing settle budget on that side of the change too.
+        // Across messages this remains best effort because X11 cannot
+        // confirm that a stalled client has finished subscribing.
+        let before = self
+            .last_key
+            .map_or(Duration::ZERO, |at| MAP_SETTLE.saturating_sub(at.elapsed()));
+        if !before.is_zero() {
+            std::thread::sleep(before);
+        }
+        let mut last = None;
+        for &sym in symbols {
+            if !self.spare_keys.iter().any(|s| s.keysym == sym) {
+                last = Some(self.remapped(sym, symbols)?);
+            }
+        }
+        if let Some((code, sequence)) = last {
+            self.await_mapping_notify(code, sequence);
+            std::thread::sleep(MAP_SETTLE - before);
+        }
+        Ok(())
+    }
+
+    // Changes on one connection are ordered. Do not mistake an earlier
+    // change or restoration of this same keycode for the last request.
+    fn await_mapping_notify(&mut self, code: u8, sequence: u64) {
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
-            match self.conn.poll_for_event() {
-                Ok(Some(Event::MappingNotify(notify)))
-                    if notify.request == Mapping::KEYBOARD
+            match self.conn.poll_for_event_with_sequence() {
+                Ok(Some((Event::MappingNotify(notify), serial)))
+                    if serial >= sequence
+                        && notify.request == Mapping::KEYBOARD
                         && (u16::from(notify.first_keycode)
                             ..u16::from(notify.first_keycode) + u16::from(notify.count))
                             .contains(&u16::from(code)) =>
@@ -660,7 +692,6 @@ impl X11 {
                 Err(_) => break,
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
 
     pub fn key(&mut self, key: keys::Key, down: bool) -> Result<()> {
@@ -673,11 +704,13 @@ impl X11 {
             self.held_keys.push(code);
         }
         self.fake(if down { KEY_PRESS } else { KEY_RELEASE }, code, 0, 0)?;
-        self.flush()
+        self.flush()?;
+        self.last_key = Some(Instant::now());
+        Ok(())
     }
 
     pub fn text(&mut self, text: &str, committed: bool) -> Result<()> {
-        let shift = self.keycode(0xFFE1).map(|(code, _)| code);
+        let mut keys = Vec::new();
         for ch in text.chars() {
             // A committed "n" is U+006E, not the N key starting another
             // phonetic composition. X11 Unicode keysyms carry that distinction.
@@ -688,9 +721,47 @@ impl X11 {
                 c if (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c) => c as u32,
                 c => 0x0100_0000 + c as u32,
             };
-            let (code, shifted) = match self.keycode(keysym) {
-                Some(found) => found,
-                None => (self.remapped(keysym)?, false),
+            keys.push(match self.keycode(keysym) {
+                Some((code, shift)) => TextKey::Native(code, shift),
+                None => TextKey::Borrowed(keysym),
+            });
+        }
+        let capacity = self
+            .keymap
+            .chunks(usize::from(self.keysyms_per_keycode.max(1)))
+            .filter(|syms| syms.iter().all(|s| *s == 0))
+            .take(MAX_SPARE_KEYS)
+            .count();
+        let mut remaining = keys.as_slice();
+        while !remaining.is_empty() {
+            let (count, symbols) = text_batch(remaining, capacity);
+            if count == 0 {
+                return Err("the keyboard map has no spare keycode to type this character".into());
+            }
+            if let Err(error) = self.prepare_keys(&symbols) {
+                // An earlier change in the batch may have succeeded.
+                let _ = self.restore_spare_keys();
+                return Err(error);
+            }
+            self.press_text(&remaining[..count])?;
+            remaining = &remaining[count..];
+        }
+        Ok(())
+    }
+
+    fn press_text(&mut self, keys: &[TextKey]) -> Result<()> {
+        let shift = self.keycode(0xFFE1).map(|(code, _)| code);
+        for key in keys {
+            let (code, shifted) = match *key {
+                TextKey::Native(code, shifted) => (code, shifted),
+                TextKey::Borrowed(sym) => {
+                    let spare = self
+                        .spare_keys
+                        .iter()
+                        .find(|s| s.keysym == sym)
+                        .ok_or("the prepared keyboard mapping is unavailable")?;
+                    (spare.code, false)
+                }
             };
             if shifted {
                 if let Some(shift) = shift {
@@ -705,8 +776,9 @@ impl X11 {
                 }
             }
             self.flush()?;
+            self.last_key = Some(Instant::now());
             if let Some(spare) = self.spare_keys.iter_mut().find(|s| s.code == code) {
-                spare.pressed = Some(Instant::now());
+                spare.pressed = self.last_key;
             }
         }
         Ok(())
@@ -868,6 +940,36 @@ impl X11 {
     }
 }
 
+enum TextKey {
+    Native(u8, bool),
+    Borrowed(u32),
+}
+
+// Keep repeated symbols on the same key, even if the cache was already
+// full and a symbol near the end of this batch is its oldest entry.
+fn text_batch(keys: &[TextKey], capacity: usize) -> (usize, Vec<u32>) {
+    let mut symbols = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        if let TextKey::Borrowed(sym) = key {
+            if !symbols.contains(sym) {
+                if symbols.len() == capacity {
+                    return (i, symbols);
+                }
+                symbols.push(*sym);
+            }
+        }
+    }
+    (keys.len(), symbols)
+}
+
+fn reusable_spare(keys: &[SpareKey], reserved: &[u32]) -> Option<usize> {
+    (0..keys.len())
+        .filter(|i| !reserved.contains(&keys[*i].keysym))
+        .min_by_key(|i| keys[*i].pressed)
+}
+
+const MAP_SETTLE: Duration = Duration::from_millis(20);
+
 /// A keycode borrowed for a character the keyboard map lacks.
 struct SpareKey {
     code: u8,
@@ -895,5 +997,43 @@ impl Drop for X11 {
         self.release();
         let _ = self.conn.destroy_window(self.window);
         let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TextKey::{Borrowed, Native};
+
+    #[test]
+    fn prepare_missing_symbols_before_the_native_prefix_and_split_only_at_capacity() {
+        let keys = [
+            Native(38, false),
+            Native(52, true),
+            Native(47, false),
+            Borrowed(0x01004e2d),
+            Borrowed(0x01004e2d),
+            Native(38, false),
+            Borrowed(0x01006587),
+        ];
+        assert_eq!(text_batch(&keys, 2), (7, vec![0x01004e2d, 0x01006587]));
+        assert_eq!(text_batch(&keys, 1), (6, vec![0x01004e2d]));
+        assert_eq!(text_batch(&keys[6..], 1), (1, vec![0x01006587]));
+        assert_eq!(text_batch(&keys, 0), (3, vec![]));
+        assert_eq!(text_batch(&keys[3..], 0), (0, vec![]));
+    }
+
+    #[test]
+    fn a_later_cached_symbol_is_not_evicted_for_an_earlier_new_one() {
+        let spare = |code, keysym, pressed| SpareKey {
+            code,
+            keysym,
+            pressed,
+            original: vec![0],
+        };
+        let keys = [spare(248, 1, None), spare(230, 2, Some(Instant::now()))];
+        let (_, reserved) = text_batch(&[Borrowed(3), Borrowed(1)], keys.len());
+        assert_eq!(reusable_spare(&keys, &reserved), Some(1));
+        assert_eq!(reusable_spare(&keys, &[1, 2]), None);
     }
 }
