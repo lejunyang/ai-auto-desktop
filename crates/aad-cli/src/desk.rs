@@ -346,7 +346,7 @@ pub enum DoCommand {
     Invoke(Pick),
     /// Click an element; right, middle, double or off-centre with the options.
     Click(ClickArgs),
-    /// Replace an element's value.
+    /// Replace an element's value. Background X11 text fills require a complete unchanged value.
     Fill(FillArgs),
     /// Set an observed checkbox to an explicit state.
     Check(CheckArgs),
@@ -538,6 +538,9 @@ fn hint(code: &str, details: &Value) -> Option<Cow<'static, str>> {
         return Some(truncation_hint(details).into());
     }
     Some(Cow::Borrowed(match code {
+        "DRIVER.FILL_CONFLICT" => {
+            "Do not retry automatically. Review the current field and confirm that replacement is intended."
+        }
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {
             "The interface changed while the command ran. Run it again."
         }
@@ -1652,6 +1655,9 @@ mod tests {
 
     #[test]
     fn hints_speak_in_command_line_terms() {
+        assert!(hint("DRIVER.FILL_CONFLICT", &Value::Null)
+            .unwrap()
+            .contains("Do not retry"));
         for code in [
             "CONTROL.AMBIGUOUS",
             "DRIVER.AMBIGUOUS_MATCH",

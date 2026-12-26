@@ -316,6 +316,17 @@ fn gtk4_multiline_editor(native_role: atspi::Role, states: Option<atspi::StateSe
         })
 }
 
+// Qt 5 indexes AT-SPI text in UTF-16 code units, GTK 3 in Unicode scalars.
+// Even a short returned string can be a prefix of a much longer Qt value.
+fn complete_text(toolkit: Option<&str>, count: i32, text: &str) -> bool {
+    (0..=MAX_FIELD_CHARS as i32).contains(&count)
+        && match toolkit {
+            Some("Qt") => text.encode_utf16().count() == count as usize,
+            Some("gtk") => text.chars().count() == count as usize,
+            _ => false,
+        }
+}
+
 fn canonical_role(native_role: atspi::Role, role_name: &str) -> String {
     // Qt 5 GetRoleName reports the base EditableText role ("text") even when
     // GetRole correctly returns PasswordText. The numeric protocol role is
@@ -1130,7 +1141,9 @@ impl LinuxBackend {
                         .map(|count| (proxy, count))
                 })
                 .and_then(|(proxy, count)| {
-                    zbus::block_on(proxy.get_text(0, count.clamp(0, MAX_FIELD_CHARS as i32))).ok()
+                    zbus::block_on(proxy.get_text(0, count.clamp(0, MAX_FIELD_CHARS as i32)))
+                        .ok()
+                        .map(|text| (text, count))
                 })
         };
         let action_metadata = if purpose == CapturePurpose::Observation && can_query_actions {
@@ -1168,6 +1181,10 @@ impl LinuxBackend {
         {
             actions.push("invoke".into());
         }
+        let complete = value
+            .as_ref()
+            .is_some_and(|(text, count)| complete_text(toolkit, *count, text));
+        let value = value.map(|(text, _)| text);
         let gtk4_editor = gtk4_semantic && gtk4_multiline_editor(native_role, states);
         if (actionable || gtk4_editor) && interfaces.contains(Interface::EditableText) && !protected
         {
@@ -1407,6 +1424,7 @@ impl LinuxBackend {
                     ),
                     ("atspi_role".into(), json!(native_role as u32)),
                     ("value_redacted".into(), json!(protected)),
+                    ("complete_text".into(), json!(complete)),
                     ("coordinate_space".into(), json!("screen")),
                     ("atspi_actions".into(), json!(native_actions)),
                     (
@@ -5023,6 +5041,23 @@ mod capture_tests {
         let not_editable = set(&[State::MultiLine, State::Sensitive]);
         assert!(!gtk4_multiline_editor(atspi::Role::Text, not_editable));
         assert!(!gtk4_multiline_editor(atspi::Role::Text, None));
+    }
+
+    #[test]
+    fn text_completeness_obeys_the_toolkits_offset_units() {
+        assert!(complete_text(Some("gtk"), 0, ""));
+        assert!(complete_text(Some("gtk"), 2, "a😀"));
+        assert!(complete_text(Some("Qt"), 3, "a😀"));
+        assert!(!complete_text(Some("Qt"), 3, "a"));
+        assert!(!complete_text(Some("gtk"), -1, ""));
+        assert!(!complete_text(None, 0, ""));
+        let prefix = "😀".repeat(MAX_FIELD_CHARS / 2);
+        assert!(complete_text(Some("Qt"), MAX_FIELD_CHARS as i32, &prefix));
+        assert!(!complete_text(
+            Some("Qt"),
+            MAX_FIELD_CHARS as i32 + 1,
+            &prefix
+        ));
     }
 
     #[test]

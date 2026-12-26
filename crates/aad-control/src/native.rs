@@ -1091,14 +1091,16 @@ impl Backend for NativeBackend {
         match action {
             Action::Select { option } => set("option", json!(option)),
             Action::Check { checked } => set("checked", json!(checked)),
-            Action::Fill { value } => set(
-                if matches!(self.flavor, Flavor::Linux) {
-                    "text"
-                } else {
-                    "value"
-                },
-                json!(value),
-            ),
+            Action::Fill { value } if matches!(self.flavor, Flavor::Linux) => {
+                set("text", json!(value));
+                if context.in_background()
+                    && matches!(node["role"].as_str(), Some("text" | "entry"))
+                {
+                    // Compare inside the driver. Never send the prior draft as a locator.
+                    set("require_unchanged", json!(true));
+                }
+            }
+            Action::Fill { value } => set("value", json!(value)),
             Action::TypeText {
                 text,
                 mode,
