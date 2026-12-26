@@ -19,6 +19,15 @@
 以 `capabilities` 和观察节点的 `capabilities` 为准。可列出 provider 不表示当前 OS 已授予
 桌面权限。启动失败或不可用原因在 `unavailable` 中返回。
 
+Linux 下，若本次读取 AT-SPI 应用属性超时，`aad apps`、`targets` 和 MCP `control_targets`
+会保留已读到的字段，在该项的 `metadata` 中标明 `application_responding: false`、
+`cause: "timed out"` 和 `hint`。短时间忙碌或 `timeout_ms` 过小都可能导致属性没读完。
+能力列表表示驱动支持的操作，不保证应用此刻能响应。
+
+稍后重新列出应用，核对 `resource_id`、`metadata.bus_name` 和可用的 `metadata.process_id`，
+再观察同一应用。若观察也超时，检查 `error.details` 里的应用身份和提示。
+应用恢复应答后，新列表不再带超时标记。
+
 在 Linux X11 上，先用 `aad find <资源> --role combo_box --name "字号"` 查看 GTK 3 组合框。
 有 `select` 能力时，`value` 是当前选项，`options` 按原顺序列出全部标签，包括重名和禁用项。
 用 `aad do select <资源> --role combo_box --name "字号" --option "大"` 选择。

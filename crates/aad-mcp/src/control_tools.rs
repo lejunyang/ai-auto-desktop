@@ -756,6 +756,10 @@ fn hint(code: &str, details: &Value) -> Option<&'static str> {
         return Some("Observe the combo again. Use the exact label of a unique enabled option in `options`. Repeated labels cannot be selected by index.");
     }
     Some(match code {
+        "DRIVER.ACTION_FAILED" if details["application_responding"] == false => {
+            "Reading application properties timed out. Wait, call control_targets to confirm the same \
+process and resource ID, then call control_observe for that resource."
+        }
         "DRIVER.FILL_CONFLICT" | "CONTROL.FILL_CONFLICT" => {
             "Do not retry automatically. Review the current field and confirm that replacement is intended."
         }
@@ -1554,6 +1558,14 @@ mod tests {
 
     #[test]
     fn failures_carry_the_recovery_that_works() {
+        let mut missed = failure_response("DRIVER.ACTION_FAILED");
+        assert!(payload(failure_response("DRIVER.ACTION_FAILED"))["error"]
+            .get("hint")
+            .is_none());
+        missed.error.as_mut().unwrap()["details"] = json!({"application_responding": false});
+        let missed = payload(missed);
+        let guidance = missed["error"]["hint"].as_str().unwrap();
+        assert!(guidance.contains("control_targets") && guidance.contains("control_observe"));
         let conflict = payload(failure_response("DRIVER.FILL_CONFLICT"));
         assert!(conflict["error"]["hint"]
             .as_str()

@@ -24,7 +24,12 @@ fn main() {
         let request: Value =
             serde_json::from_str(&line.expect("read request")).expect("valid fixture request");
         if request["type"] == "manifest" {
-            if mode == "badmanifest" {
+            if mode == "late-badmanifest" {
+                // The proactive manifest arrives after the host has sent its
+                // own request. Its paired reply is consumed during invoke.
+                emit(&serde_json::from_str(MANIFEST).unwrap());
+            }
+            if matches!(mode.as_str(), "badmanifest" | "late-badmanifest") {
                 emit(&json!({"id": request["id"], "result": {"nope": true}}));
             } else {
                 emit(
@@ -45,7 +50,25 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(300));
             }
             "exits" => std::process::exit(3),
-            "noisy" => {
+            "held-pipes" if request["action"] == "fixture.echo@1" => {
+                emit(&json!({"id": request["id"], "result": std::process::id()}));
+            }
+            "held-pipes" => {
+                eprintln!("diagnostic before exit");
+                if request["action"] == "fixture.bad@1" {
+                    print!("{{");
+                    std::io::stdout().flush().expect("flush partial line");
+                }
+                std::process::exit(1);
+            }
+            "noisy-utf8" => {
+                eprintln!("{}详细!", "详".repeat(44_000));
+                std::process::exit(1);
+            }
+            "noisy" | "noisy-tail" => {
+                if mode == "noisy-tail" {
+                    eprint!("{}", "x".repeat(128 * 1024));
+                }
                 eprintln!("diagnostic detail from the plugin");
                 std::process::exit(1);
             }

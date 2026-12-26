@@ -19,11 +19,11 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod artifact;
 pub mod manifest;
+mod pipe;
 
 pub use artifact::{Artifact, ArtifactError, Frame, Receiver as ArtifactReceiver, Transfer};
 pub use manifest::{ActionContract, CapabilityManifest};
@@ -35,6 +35,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const STDOUT_QUEUE_SIZE: usize = 128;
 const MAX_STDOUT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// A descendant outside the process group may still hold a pipe open.
+const STDERR_DRAIN_LIMIT: Duration = Duration::from_millis(100);
 /// Reserve most of a short startup budget for the request-based handshake.
 const MANIFEST_PROBE: Duration = Duration::from_millis(100);
 #[cfg(unix)]
@@ -167,7 +169,7 @@ impl PluginSpec {
 }
 
 struct Shared {
-    stderr: Mutex<String>,
+    stderr: Mutex<Vec<u8>>,
     closed: AtomicBool,
     reader_stop: AtomicBool,
 }
@@ -181,7 +183,10 @@ pub struct ProcessPlugin {
     stdin: Option<ChildStdin>,
     events: Option<Receiver<StreamEvent>>,
     event_sender: Option<SyncSender<StreamEvent>>,
-    readers: Vec<JoinHandle<()>>,
+    stderr_done: Receiver<()>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    stop_sender: Option<std::os::unix::net::UnixStream>,
     shared: Arc<Shared>,
     /// Response ids that are paired but must be ignored, so a late proactive
     /// manifest cannot poison the first real invocation.
@@ -256,6 +261,17 @@ impl ProcessPlugin {
             }
         }
 
+        #[cfg(unix)]
+        let (stop_signal, stop_sender) =
+            std::os::unix::net::UnixStream::pair().map_err(|error| {
+                PluginError::new(
+                    "PLUGIN.START_FAILED",
+                    format!("could not create reader wakeup: {error}"),
+                )
+                .with_dispatched(false)
+                .with_retryable(true)
+            })?;
+
         let mut child = command.spawn().map_err(|error| {
             PluginError::new(
                 "PLUGIN.START_FAILED",
@@ -288,7 +304,7 @@ impl ProcessPlugin {
         };
 
         let shared = Arc::new(Shared {
-            stderr: Mutex::new(String::new()),
+            stderr: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             reader_stop: AtomicBool::new(false),
         });
@@ -297,7 +313,15 @@ impl ProcessPlugin {
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
 
+        #[cfg(unix)]
+        let stop_signal = Arc::new(stop_signal);
+        #[cfg(not(unix))]
+        let stop_signal = Arc::clone(&shared);
+        let stdout = pipe::Reader(stdout, Arc::clone(&stop_signal));
+        let stderr = pipe::Reader(stderr, stop_signal);
+
         let mut readers = Vec::new();
+        let (stderr_finished, stderr_done) = mpsc::channel();
         {
             let sender = sender.clone();
             let shared = Arc::clone(&shared);
@@ -309,6 +333,7 @@ impl ProcessPlugin {
             let shared = Arc::clone(&shared);
             readers.push(std::thread::spawn(move || {
                 read_stderr(stderr, shared);
+                let _ = stderr_finished.send(());
             }));
         }
 
@@ -320,7 +345,10 @@ impl ProcessPlugin {
             stdin,
             events: Some(receiver),
             event_sender: Some(sender),
+            stderr_done,
             readers,
+            #[cfg(unix)]
+            stop_sender: Some(stop_sender),
             shared,
             discard_ids: HashSet::new(),
             #[cfg(windows)]
@@ -354,7 +382,16 @@ impl ProcessPlugin {
         self.shared
             .stderr
             .lock()
-            .map(|text| text.clone())
+            .map(|bytes| {
+                // Decode after joining chunks, then cap again if replacement
+                // characters expanded malformed UTF-8.
+                let text = String::from_utf8_lossy(&bytes);
+                let mut start = text.len().saturating_sub(MAX_STDERR_BYTES);
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                text[start..].to_owned()
+            })
             .unwrap_or_default()
     }
 
@@ -453,27 +490,27 @@ impl ProcessPlugin {
             Err(error) => return Err(self.maybe_abort(error)),
         };
 
-        loop {
+        // Every failure below follows a successful flush, including failures
+        // while validating a late manifest or matching the response id.
+        let response = loop {
             let message = match self.read_message(deadline, false) {
                 Ok(Some(message)) => message,
                 Ok(None) => unreachable!("a blocking read returns a message or fails"),
-                Err(error) => {
-                    return Err(self.maybe_abort(error.with_dispatched(dispatched)));
-                }
+                Err(error) => break Err(error),
             };
             if let Some(Value::String(id)) = message.get("id") {
                 if self.discard_ids.contains(id) {
                     let id = id.clone();
-                    self.validate_discarded(&message, &id)?;
+                    if let Err(error) = self.validate_discarded(&message, &id) {
+                        break Err(error);
+                    }
                     self.discard_ids.remove(&id);
                     continue;
                 }
             }
-            return match self.result_from_message(message, &request_id, dispatched) {
-                Ok(value) => Ok(value),
-                Err(error) => Err(self.maybe_abort(error)),
-            };
-        }
+            break self.result_from_message(message, &request_id, dispatched);
+        };
+        response.map_err(|error| self.maybe_abort(error.with_dispatched(dispatched)))
     }
 
     /// A host/transport failure invalidates the process; a plugin error does not.
@@ -749,6 +786,9 @@ impl ProcessPlugin {
                     .as_mut()
                     .and_then(|child| child.try_wait().ok().flatten())
                     .and_then(|status| status.code());
+                // stdout EOF can race the final stderr reads. Reclaim the tree
+                // before draining, then snapshot the tail for the error.
+                self.close_with_stderr_deadline(deadline);
                 return Err(self
                     .host_error(
                         "PLUGIN.HOST_EOF",
@@ -802,6 +842,10 @@ impl ProcessPlugin {
 
     /// Terminate the plugin process tree.  Idempotent.
     pub fn close(&mut self) {
+        self.close_with_stderr_deadline(Instant::now());
+    }
+
+    fn close_with_stderr_deadline(&mut self, deadline: Instant) {
         if self.shared.closed.swap(true, Ordering::SeqCst) && self.child.is_none() {
             return;
         }
@@ -816,11 +860,26 @@ impl ProcessPlugin {
         if let Some(mut child) = self.child.take() {
             self.terminate(&mut child);
         }
-        self.shared.reader_stop.store(true, Ordering::SeqCst);
         self.events = None;
         self.event_sender = None;
-        for reader in std::mem::take(&mut self.readers) {
+        // Only EOF uses the remaining budget to drain stderr.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            let _ = self
+                .stderr_done
+                .recv_timeout(remaining.min(STDERR_DRAIN_LIMIT));
+        }
+        self.shared.reader_stop.store(true, Ordering::SeqCst);
+        // Closing the peer wakes both polls, even with a partial stdout line.
+        #[cfg(unix)]
+        drop(self.stop_sender.take());
+        for reader in self.readers.drain(..) {
+            #[cfg(windows)]
+            reader.thread().unpark();
+            #[cfg(any(unix, windows))]
             let _ = reader.join();
+            #[cfg(not(any(unix, windows)))]
+            drop(reader);
         }
     }
 
@@ -881,11 +940,7 @@ impl std::fmt::Debug for ProcessPlugin {
     }
 }
 
-fn read_stdout(
-    stdout: std::process::ChildStdout,
-    sender: SyncSender<StreamEvent>,
-    shared: Arc<Shared>,
-) {
+fn read_stdout(stdout: impl Read, sender: SyncSender<StreamEvent>, shared: Arc<Shared>) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
     loop {
@@ -932,7 +987,7 @@ fn read_stdout(
     }
 }
 
-fn read_stderr(mut stderr: std::process::ChildStderr, shared: Arc<Shared>) {
+fn read_stderr(mut stderr: impl Read, shared: Arc<Shared>) {
     let mut chunk = [0u8; 4096];
     loop {
         if shared.reader_stop.load(Ordering::SeqCst) {
@@ -941,18 +996,20 @@ fn read_stderr(mut stderr: std::process::ChildStderr, shared: Arc<Shared>) {
         match stderr.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(count) => {
-                let text = String::from_utf8_lossy(&chunk[..count]);
                 if let Ok(mut buffer) = shared.stderr.lock() {
-                    buffer.push_str(&text);
-                    // Keep only the bounded tail.
+                    // An inherited writer may have unblocked us after close.
+                    if shared.reader_stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..count]);
                     if buffer.len() > MAX_STDERR_BYTES {
-                        let excess = buffer.len() - MAX_STDERR_BYTES;
-                        let boundary = buffer
-                            .char_indices()
-                            .map(|(index, _)| index)
-                            .find(|index| *index >= excess)
-                            .unwrap_or(buffer.len());
-                        buffer.drain(..boundary);
+                        let mut start = buffer.len() - MAX_STDERR_BYTES;
+                        // Skip continuation bytes of a truncated scalar.
+                        let limit = start + 3;
+                        while start < limit && buffer[start] & 0xc0 == 0x80 {
+                            start += 1;
+                        }
+                        buffer.drain(..start);
                     }
                 }
             }

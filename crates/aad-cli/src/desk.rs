@@ -538,6 +538,10 @@ fn hint(code: &str, details: &Value) -> Option<Cow<'static, str>> {
         return Some(truncation_hint(details).into());
     }
     Some(Cow::Borrowed(match code {
+        "DRIVER.ACTION_FAILED" if details["application_responding"] == false => {
+            "Reading application properties timed out. Wait, run `aad apps` to confirm the same \
+process and resource ID, then read it with `aad snapshot <resource_id>`."
+        }
         "DRIVER.FILL_CONFLICT" | "CONTROL.FILL_CONFLICT" => {
             "Do not retry automatically. Review the current field and confirm that replacement is intended."
         }
@@ -1655,6 +1659,10 @@ mod tests {
 
     #[test]
     fn hints_speak_in_command_line_terms() {
+        let missed = json!({"application_responding": false});
+        let guidance = hint("DRIVER.ACTION_FAILED", &missed).unwrap();
+        assert!(guidance.contains("aad apps") && guidance.contains("aad snapshot"));
+        assert!(hint("DRIVER.ACTION_FAILED", &Value::Null).is_none());
         assert!(hint("DRIVER.FILL_CONFLICT", &Value::Null)
             .unwrap()
             .contains("Do not retry"));

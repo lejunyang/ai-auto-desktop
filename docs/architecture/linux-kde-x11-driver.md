@@ -16,6 +16,11 @@
 registry 或平台 profile 不满足要求时返回 `DRIVER.UNAVAILABLE`。`inspect_session` 仍可返回
 有界诊断，但不会把其他动作伪装成可用。
 
+`list_applications` 在同一预算内并发读取应用属性。属性读取超时的条目保留可用的身份和已读到的字段，
+并附上 `application_responding: false`、`cause`、`hint`。缺少可选属性本身不会触发这个标记。
+按选择器观察时，若尚未确认多义且有超时应用仍可能匹配，驱动返回 `DRIVER.ACTION_FAILED`，
+在 `details` 中标明该应用的总线名、对象路径、进程号（若已知）和恢复提示，避免误选其他应用。
+
 ## snapshot、locator 与写前复核
 
 应用按 PID/name/toolkit 等已声明字段精确选择；零匹配和多匹配都失败关闭。树抓取受
