@@ -718,53 +718,69 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn singleton_owner_requires_the_matching_listening_socket_and_pid() {
-        use std::os::unix::fs::symlink;
-        use std::os::unix::net::UnixListener;
-
-        let path = std::env::temp_dir().join(format!("aad-socket-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path).unwrap();
         let pid = Pid::from_u32(std::process::id());
-        let target = path.canonicalize().unwrap().join("actual socket");
         let host = System::host_name().unwrap();
-        symlink(format!("{host}-{pid}"), path.join("SingletonLock")).unwrap();
-        symlink(&target, path.join("SingletonSocket")).unwrap();
-        assert!(!singleton_owner(&path, pid));
-        let listener = UnixListener::bind(&target).unwrap();
-        assert!(singleton_owner(&path, pid));
-        assert!(!singleton_owner(&path, Pid::from_u32(1)));
+        let left = Leftover::new(&format!("{host}-{pid}"));
+        assert!(!singleton_owner(&left.dir, pid));
+        let listener = left.bind();
+        assert!(singleton_owner(&left.dir, pid));
+        assert!(!singleton_owner(&left.dir, Pid::from_u32(1)));
         drop(listener);
-        assert!(!singleton_owner(&path, pid));
-        std::fs::remove_dir_all(path).unwrap();
+        assert!(!singleton_owner(&left.dir, pid));
     }
 
     /// A Chromium-style singleton: lock and socket links in `dir`, the socket
     /// file itself in a separate directory, as Chromium keeps it under /tmp.
     #[cfg(target_os = "linux")]
     struct Leftover {
+        root: PathBuf,
         dir: PathBuf,
-        socket_dir: PathBuf,
     }
 
     #[cfg(target_os = "linux")]
     impl Leftover {
+        const SOCKET: &'static str = "actual socket/SingletonSocket";
+
         fn new(lock_target: &str) -> Self {
-            use std::os::unix::fs::symlink;
-            let id = uuid::Uuid::new_v4();
-            let dir = std::env::temp_dir().join(format!("aad-singleton-{id}"));
-            let socket_dir = std::env::temp_dir().join(format!("aad-singleton-socket-{id}"));
-            std::fs::create_dir(&dir).unwrap();
-            symlink(lock_target, dir.join("SingletonLock")).unwrap();
-            symlink(
-                socket_dir.join("SingletonSocket"),
-                dir.join("SingletonSocket"),
-            )
-            .unwrap();
-            symlink("cookie", dir.join("SingletonCookie")).unwrap();
-            Self { dir, socket_dir }
+            use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+            use std::os::unix::net::SocketAddr;
+
+            // Both bind (real path) and connect (profile symlink) must fit
+            // sun_path. Prefer the caller's temp directory, then try /tmp.
+            let root = [std::env::temp_dir(), PathBuf::from("/tmp")]
+                .into_iter()
+                .find_map(|base| {
+                    let base = base.canonicalize().ok()?;
+                    let meta = std::fs::symlink_metadata(&base).ok()?;
+                    if !meta.is_dir() || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
+                        return None;
+                    }
+                    let (nonce, _) = uuid::Uuid::new_v4().as_u64_pair();
+                    let root = base.join(format!("aad-{nonce:016x}"));
+                    SocketAddr::from_pathname(root.join(Self::SOCKET)).ok()?;
+                    SocketAddr::from_pathname(root.join("profile/SingletonSocket")).ok()?;
+                    // Only take ownership for cleanup after an exclusive mkdir.
+                    std::fs::DirBuilder::new().mode(0o700).create(&root).ok()?;
+                    Some(root)
+                })
+                .expect("no safe, short directory for a private Unix socket under TMPDIR or /tmp");
+            let fixture = Self {
+                dir: root.join("profile"),
+                root,
+            };
+            std::fs::create_dir(&fixture.dir).unwrap();
+            symlink(lock_target, fixture.dir.join("SingletonLock")).unwrap();
+            symlink(fixture.socket(), fixture.dir.join("SingletonSocket")).unwrap();
+            symlink("cookie", fixture.dir.join("SingletonCookie")).unwrap();
+            fixture
         }
         fn socket(&self) -> PathBuf {
-            std::fs::create_dir_all(&self.socket_dir).unwrap();
-            self.socket_dir.join("SingletonSocket")
+            self.root.join(Self::SOCKET)
+        }
+        fn bind(&self) -> std::os::unix::net::UnixListener {
+            let socket = self.socket();
+            std::fs::create_dir(socket.parent().unwrap()).unwrap();
+            std::os::unix::net::UnixListener::bind(socket).unwrap()
         }
         /// The whole check from the initial PID namespace; elsewhere (WSL,
         /// containers) the rule and the removal it leads to.
@@ -794,8 +810,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl Drop for Leftover {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-            let _ = std::fs::remove_dir_all(&self.socket_dir);
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
@@ -819,7 +834,7 @@ mod tests {
     fn a_killed_browsers_lock_with_an_orphaned_socket_is_recovered() {
         let host = System::host_name().unwrap();
         let left = Leftover::new(&format!("{host}-{}", exited_pid()));
-        drop(std::os::unix::net::UnixListener::bind(left.socket()).unwrap());
+        drop(left.bind());
         assert!(
             left.socket().exists(),
             "the socket file outlives its listener"
@@ -853,7 +868,7 @@ mod tests {
     fn a_lock_whose_socket_still_answers_is_kept() {
         let host = System::host_name().unwrap();
         let left = Leftover::new(&format!("{host}-{}", exited_pid()));
-        let listener = std::os::unix::net::UnixListener::bind(left.socket()).unwrap();
+        let listener = left.bind();
         let error = left.recover().unwrap_err();
         assert!(
             error.contains("listening on its SingletonSocket"),
