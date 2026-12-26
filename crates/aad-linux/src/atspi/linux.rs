@@ -833,6 +833,19 @@ impl LinuxBackend {
         .map_err(|error| native_failure("Action proxy", target, error))
     }
 
+    fn text_proxy<'a>(&'a self, target: &'a NativeRef) -> Option<TextProxy<'a>> {
+        let builder = TextProxy::builder(self.connection.inner())
+            .destination(target.bus_name.as_str())
+            .and_then(|builder| builder.path(target.object_path.as_str()))
+            .ok()?;
+        zbus::block_on(
+            builder
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build(),
+        )
+        .ok()
+    }
+
     fn component_proxy<'a>(
         &'a self,
         target: &'a NativeRef,
@@ -1123,18 +1136,7 @@ impl LinuxBackend {
         {
             None
         } else {
-            TextProxy::builder(self.connection.inner())
-                .destination(target.bus_name.as_str())
-                .and_then(|builder| builder.path(target.object_path.as_str()))
-                .ok()
-                .and_then(|builder| {
-                    zbus::block_on(
-                        builder
-                            .cache_properties(zbus::proxy::CacheProperties::No)
-                            .build(),
-                    )
-                    .ok()
-                })
+            self.text_proxy(&target)
                 .and_then(|proxy| {
                     zbus::block_on(proxy.character_count())
                         .ok()
@@ -1730,6 +1732,44 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<Value, AutomationError> {
         self.set_checkbox_state(target, verb, observed, checked, deadline)
+    }
+
+    fn verify_fill(
+        &self,
+        target: &NativeRef,
+        expected: &str,
+        toolkit: &str,
+        deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        use super::fill_conflict;
+        self.check_cancelled(false)?;
+        remaining(deadline, false)?;
+        // This verification has no reason to report any text or D-Bus errors.
+        let accessible = self.accessible(target).map_err(|_| fill_conflict())?;
+        let interfaces =
+            zbus::block_on(accessible.get_interfaces()).map_err(|_| fill_conflict())?;
+        let states = zbus::block_on(accessible.get_state()).map_err(|_| fill_conflict())?;
+        let role = zbus::block_on(accessible.get_role()).map_err(|_| fill_conflict())?;
+        if !matches!(role, atspi::Role::Entry | atspi::Role::Text)
+            || !interfaces.contains(Interface::EditableText)
+            || !interfaces.contains(Interface::Text)
+            || states.contains(State::ReadOnly)
+            || ![State::Enabled, State::Sensitive, State::Editable]
+                .iter()
+                .all(|s| states.contains(*s))
+        {
+            return Err(fill_conflict());
+        }
+        let proxy = self.text_proxy(target).ok_or_else(fill_conflict)?;
+        // Always request the full bounded range. Reusing the old end offset
+        // could silently ignore an appended suffix.
+        let current = zbus::block_on(proxy.get_text(0, MAX_FIELD_CHARS as i32))
+            .map_err(|_| fill_conflict())?;
+        let count = zbus::block_on(proxy.character_count()).map_err(|_| fill_conflict())?;
+        if current != expected || !complete_text(Some(toolkit), count, &current) {
+            return Err(fill_conflict());
+        }
+        self.check_cancelled(false)
     }
 
     fn set_text(

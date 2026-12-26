@@ -393,6 +393,17 @@ pub trait AtspiBackend: Send + Sync {
         text: &str,
         deadline: Instant,
     ) -> Result<Value, AutomationError>;
+    /// The rest of a large tree may have taken time to scan since this
+    /// editor was read. Recheck just that accessible before a guarded write.
+    fn verify_fill(
+        &self,
+        _target: &NativeRef,
+        _expected: &str,
+        _toolkit: &str,
+        _deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        Err(fill_conflict())
+    }
     /// Trusted server-bound replacement for a fresh protected editable element.
     /// Implementations must neither use the clipboard nor expose text or its length.
     fn secret_input(
@@ -1280,6 +1291,10 @@ impl AtspiProvider {
             if provenance.remove("complete_text") == Some(Value::Bool(true))
                 && !protected
                 && member
+                && item.actions.iter().any(|action| action == "set_text")
+                && ["enabled", "sensitive", "editable"]
+                    .iter()
+                    .all(|key| states[*key] == true)
                 && item
                     .value
                     .as_ref()
@@ -1608,10 +1623,7 @@ impl AtspiProvider {
                 || initial.is_none()
                 || initial != resolved["value"].as_str()
             {
-                return Err(driver_error(
-                    "DRIVER.FILL_CONFLICT",
-                    "text changed or could not be compared in full; review the field before replacing it",
-                ).with_retryable(false).with_detail("dispatched", json!(false)));
+                return Err(fill_conflict());
             }
         }
         // A change even *to* the requested state makes the observation stale.
@@ -2051,6 +2063,17 @@ impl AtspiProvider {
             });
             Some((points, validate))
         };
+        if action == "set_text" && args.get("require_unchanged") == Some(&Value::Bool(true)) {
+            self.backend.verify_fill(
+                &native,
+                node["value"].as_str().ok_or_else(fill_conflict)?,
+                node["provenance"]["toolkit_name"]
+                    .as_str()
+                    .ok_or_else(fill_conflict)?,
+                deadline,
+            )?;
+            remaining(deadline, false)?;
+        }
         let mut dispatched = false;
         let gtk_pointer = node["provenance"]["coordinate_space"] == "gtk_window_logical";
         let click = |point| {
@@ -3996,6 +4019,15 @@ fn invalid(message: impl Into<String>) -> AutomationError {
     driver_error("DRIVER.INVALID_REQUEST", message)
 }
 
+fn fill_conflict() -> AutomationError {
+    driver_error(
+        "DRIVER.FILL_CONFLICT",
+        "editable text changed or could not be verified in full; review the field before replacing it",
+    )
+    .with_retryable(false)
+    .with_detail("dispatched", json!(false))
+}
+
 fn stale(message: impl Into<String>) -> AutomationError {
     driver_error("DRIVER.STALE_SNAPSHOT", message)
 }
@@ -4537,6 +4569,7 @@ mod tests {
         checkbox: Option<[Option<bool>; 2]>,
         combo: Option<&'static str>,
         draft: Option<[(Option<&'static str>, bool); 2]>,
+        late_edit: bool,
         hit_chain: u8,
         path_supported: bool,
         scroll_supported: bool,
@@ -4661,6 +4694,7 @@ mod tests {
                     let fresh = self.captures.load(Ordering::SeqCst) > 1;
                     let (value, complete) = drafts[usize::from(fresh)];
                     node.role = "text".into();
+                    node.states.insert("editable".into(), Some(true));
                     node.value = value.map(String::from);
                     node.provenance
                         .insert("complete_text".into(), json!(complete));
@@ -5175,6 +5209,19 @@ mod tests {
             }
             // Deliberately hostile metadata verifies the provider never forwards it.
             Ok(json!({"submitted": true, "value": text, "length": text.len()}))
+        }
+        fn verify_fill(
+            &self,
+            _: &NativeRef,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<(), AutomationError> {
+            if self.late_edit {
+                Err(fill_conflict())
+            } else {
+                Ok(())
+            }
         }
         fn set_text(
             &self,
@@ -7045,20 +7092,22 @@ mod tests {
         let empty = (Some(""), true);
         let missing = (None, false);
         let prefix = (Some("draft-A"), false);
-        for (draft, guarded, writes) in [
-            ([old, old], true, 1),
-            ([empty, empty], true, 1),
-            ([old, edited], true, 0),
-            ([empty, edited], true, 0),
-            ([old, empty], true, 0),
-            ([missing, missing], true, 0),
-            ([missing, empty], true, 0),
-            ([old, prefix], true, 0),
-            ([prefix, old], true, 0),
-            ([old, edited], false, 1),
+        for (draft, guarded, late_edit, writes) in [
+            ([old, old], true, false, 1),
+            ([empty, empty], true, false, 1),
+            ([old, edited], true, false, 0),
+            ([empty, edited], true, false, 0),
+            ([old, empty], true, false, 0),
+            ([missing, missing], true, false, 0),
+            ([missing, empty], true, false, 0),
+            ([old, prefix], true, false, 0),
+            ([prefix, old], true, false, 0),
+            ([old, edited], false, false, 1),
+            ([old, old], true, true, 0),
         ] {
             let backend = Arc::new(FakeBackend {
                 draft: Some(draft),
+                late_edit,
                 ..Default::default()
             });
             let provider = AtspiProvider::new(backend.clone()).unwrap();

@@ -149,6 +149,9 @@ impl AtspiBackend for Tree {
         if self.editing {
             let mut draft = self.panel("/draft", "text", "Draft", None);
             draft.actions = vec!["set_text".into()];
+            for key in ["enabled", "editable", "sensitive"] {
+                draft.states.insert(key.into(), Some(true));
+            }
             draft.value = Some(if capture == 0 { "initial" } else { "edited" }.into());
             draft.provenance.insert("complete_text".into(), json!(true));
             draft.provenance.insert("toolkit_name".into(), json!("gtk"));
@@ -220,6 +223,10 @@ impl AtspiBackend for Tree {
     fn invoke(&self, _: &NativeRef, _: Instant) -> Result<Value> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(json!({"accepted": true}))
+    }
+    fn verify_fill(&self, _: &NativeRef, expected: &str, _: &str, _: Instant) -> Result<()> {
+        assert_eq!(expected, "edited");
+        Ok(())
     }
     fn set_text(&self, _: &NativeRef, _: &str, _: Instant) -> Result<Value> {
         assert!(self.editing);
