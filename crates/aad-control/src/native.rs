@@ -163,6 +163,7 @@ impl Flavor {
             "fill" if matches!(self, Flavor::Linux) => "set_text",
             "fill" => "set_value",
             "check" if self.x11() => "check",
+            "select" if self.x11() => "select",
             "type_text" => "type_text",
             "secret_input" => "secret_input",
             "key" => "key_chord",
@@ -277,7 +278,7 @@ pub(crate) fn background_action(
 ) -> std::result::Result<(), Reason> {
     match action {
         Action::Fill { .. } | Action::Invoke {} => Ok(()),
-        Action::Check { .. } if flavor.x11() => Ok(()),
+        Action::Check { .. } | Action::Select { .. } if flavor.x11() => Ok(()),
         Action::Focus {} | Action::Activate {} | Action::Restore {} => {
             Err(Reason::RequiresForeground)
         }
@@ -702,6 +703,12 @@ impl Backend for NativeBackend {
                         .as_str()
                         .is_some_and(|version| version.starts_with("3."));
                 match action {
+                    Action::Select { .. } => {
+                        gtk3 && role == "combo_box"
+                            && node["states"]["expanded"] == false
+                            && node["states"]["editable"] == false
+                            && node["options"].is_array()
+                    }
                     Action::Check { .. } => {
                         let qt5 = toolkit == Some("Qt")
                             && node["provenance"]["toolkit_version"]
@@ -1082,6 +1089,7 @@ impl Backend for NativeBackend {
             }
         };
         match action {
+            Action::Select { option } => set("option", json!(option)),
             Action::Check { checked } => set("checked", json!(checked)),
             Action::Fill { value } => set(
                 if matches!(self.flavor, Flavor::Linux) {
@@ -1206,7 +1214,9 @@ impl Backend for NativeBackend {
             _ => {}
         }
         let mut result = self.invoke_controlled(native, args, context)?;
-        if action.has_input_timing() || matches!(action, Action::Check { .. }) {
+        if action.has_input_timing()
+            || matches!(action, Action::Check { .. } | Action::Select { .. })
+        {
             return Ok(result["backend_result"].take());
         }
         Ok(result)

@@ -20,6 +20,9 @@ save.connect('clicked', lambda *_: note(what='saved'))
 wrap = Gtk.CheckButton(label='Wrap'); add(wrap, 'Wrap')
 wrap.connect('toggled', lambda box: note(what='wrap on' if box.get_active() else 'wrap off'))
 size = Gtk.ComboBoxText(); size.append_text('Small'); size.append_text('Large'); add(size, 'Size')
+size.set_active(0)
+size.connect('changed', lambda box: note(what='size ' + box.get_active_text()))
+size.connect('notify::popup-shown', lambda box, _: note(what='opened') if box.props.popup_shown else None)
 rows.pack_start(status, False, False, 0)
 window.show_all()
 Gtk.main()
@@ -108,6 +111,7 @@ fn behind(mut program: Command, toolkit: &str, cases: Vec<(&str, Value, Then)>) 
             .unwrap_or_else(|| panic!("{name} not in {observed}"));
         let target = serde_json::from_value(found["target"].clone()).unwrap();
         let before = shown(&observed);
+        let select = action["type"] == "select";
         beside(
             &person,
             &session,
@@ -119,6 +123,18 @@ fn behind(mut program: Command, toolkit: &str, cases: Vec<(&str, Value, Then)>) 
             },
             || 0,
         );
+        if select {
+            let after = snapshot();
+            let log = after["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|node| node["name"].as_str())
+                .find(|name| name.starts_with("log "))
+                .unwrap();
+            assert_eq!(log.matches("size Large").count(), 1, "{log}");
+            assert!(!log.contains("opened"), "{log}");
+        }
     }
 }
 
@@ -168,6 +184,16 @@ fn gtk_controls_are_operated_beside_a_typing_person() {
                 json!({"type":"check","checked":false}),
                 Shows("wrap off"),
             ),
+            (
+                "Size",
+                json!({"type":"select","option":"Large"}),
+                Shows("size Large"),
+            ),
+            (
+                "Size",
+                json!({"type":"select","option":"Large"}),
+                Then::Works,
+            ),
             // Its open list takes the keys the person types elsewhere.
             (
                 "Size",
@@ -215,5 +241,73 @@ fn qt_controls_are_operated_beside_a_typing_person() {
                 Shows("wrap off"),
             ),
         ],
+    );
+}
+
+#[test]
+#[ignore = "needs GTK 3 and an isolated X11 desktop"]
+fn gtk_combo_reverted_by_the_application_is_uncertain_and_never_retried() {
+    let fixture = r#"
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib
+window = Gtk.Window(title='aad-revert-gtk')
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+window.add(box)
+combo = Gtk.ComboBoxText()
+combo.get_accessible().set_name('Size')
+combo.append_text('Small')
+combo.append_text('Large')
+combo.set_active(0)
+log = Gtk.Label(label='changes')
+def record(widget):
+    log.set_text(log.get_text() + ' ' + widget.get_active_text())
+    if widget.get_active() == 1:
+        GLib.timeout_add(40, lambda: widget.set_active(0))
+combo.connect('changed', record)
+box.add(combo)
+box.add(log)
+window.show_all()
+Gtk.main()
+"#;
+    let program = Program(
+        Command::new("python3")
+            .env("NO_AT_BRIDGE", "0")
+            .args(["-c", fixture])
+            .spawn()
+            .unwrap(),
+    );
+    let session = Session::native(Policy {
+        allow_input: true,
+        ..Default::default()
+    });
+    let observed = observe(&session, program.0.id(), "gtk");
+    let size = observed["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "Size")
+        .unwrap();
+    assert_eq!(size["options"], json!(["Small", "Large"]));
+    let operation = Operation::Act {
+        target: serde_json::from_value(size["target"].clone()).unwrap(),
+        action: Action::Select {
+            option: "Large".into(),
+        },
+        verify: None,
+    };
+    let response = call(&session, operation, Some(Execution::Background));
+    assert_eq!(response.effect, "unknown", "{response:?}");
+    let error = response.error.unwrap();
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["dispatch_started"], true);
+    let after = observe(&session, program.0.id(), "gtk");
+    assert!(
+        after["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "changes Large Small"),
+        "{after}"
     );
 }

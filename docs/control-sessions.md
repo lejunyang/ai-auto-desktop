@@ -9,7 +9,7 @@
 | provider | 类型化动作 | 实际语义 / 限制 |
 | --- | --- | --- |
 | `desktop.windows_uia` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | UIA + 原生输入；click 带 button/count/fraction 时走原生手势；invoke 和 fill 不抢前台（Win32 单选按钮例外）；列表项、标签页、单选项等可选中的元素，invoke 就是选中它并回读确认，要打开它用 count 为 2 的 click；节点必须暴露对应能力。指针动作先对落点做 UIA 命中检查，键盘动作先证明窗口在前台、焦点在元素内（见下文）。另有只读的 capture / read_text，以及需单独授权的 launch、clipboard_read、global_key |
-| `desktop.linux_atspi` | focus, invoke, click, fill, check, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AT-SPI；check 限 X11 的 GTK 3 和 Qt 5 复选框；指针/键盘经 X11 XTest helper，本机 KDE/X11 已验收，GNOME/XFCE X11 待真机验收，原生 Wayland 的 GTK 表单已验证 AT-SPI 填写和触发按钮，物理键鼠仍需 portal 支持；派发前核对焦点、PID 与落点，drag 起止两点都核对；窗口动作只在顶层窗口节点上、需要 EWMH 窗口管理器。另有只读 capture / read_text（Tesseract），以及需单独授权的 launch、clipboard_read、global_key（见下文“其他平台”） |
+| `desktop.linux_atspi` | focus, invoke, click, fill, select, check, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AT-SPI；select 限 X11 的 GTK 3 非编辑单选组合框，check 限 X11 的 GTK 3 和 Qt 5 复选框；指针/键盘经 X11 XTest helper，本机 KDE/X11 已验收，GNOME/XFCE X11 待真机验收，原生 Wayland 的 GTK 表单已验证 AT-SPI 填写和触发按钮，物理键鼠仍需 portal 支持；派发前核对焦点、PID 与落点，drag 起止两点都核对；窗口动作只在顶层窗口节点上、需要 EWMH 窗口管理器。另有只读 capture / read_text（Tesseract），以及需单独授权的 launch、clipboard_read、global_key（见下文“其他平台”） |
 | `desktop.macos_ax` | focus, invoke, click, fill, type_text, key, scroll, hover, drag, paste, minimize, maximize, restore, close_window, activate | AX helper；需要同一登录用户的辅助功能权限；指针动作要求目标应用在前台并经 AX 命中检查，事件只投递给目标进程；key 名称按字面（`ctrl` 是 Control，`cmd` 是 Command）；窗口动作只在 AXWindow 节点上，maximize 即全屏。另有 capture（需屏幕录制权限）、read_text、launch、clipboard_read、global_key。[待验证] 全部新增项需 macOS 真机 |
 | `browser.cdp` | focus, click, fill, type_text, key, scroll, hover, drag, select, check, navigate, back, forward, reload, open_tab, activate_page, close_page, accept, dismiss, upload, choose_files, emulate, clear_site_data | 普通 click 为 `HTMLElement.click()` 的 DOM 激活；带 button/count/fraction 的 click、scroll、hover、drag 为可信 CDP Input（任何 frame，含跨进程 OOPIF），落点先在页面里命中检查；fill/select 为 DOM 值及 input/change 事件；check 已是目标状态时不点击；type_text/key 为发给焦点元素的可信 CDP 键盘输入；navigate/back/forward/reload、标签页动作 open_tab/activate_page/close_page 以及 emulate/clear_site_data 在 body 节点上，只限主 frame；accept/dismiss 只在 JavaScript 对话框节点上；upload 用于文件框，choose_files 可操作上传按钮，两者的文件路径受 `--allow-upload-dir` 限制 |
 | `browser.firefox_bidi` | focus, invoke, fill, click, hover, scroll, key, type_text, select, check, navigate, back, forward, reload, open_tab, activate_page, close_page | Firefox WebDriver BiDi；主文档支持下列动作，子 frame 支持 focus、invoke、fill、check、select；click/hover/scroll/key/keys 文本使用可信输入，invoke/fill/check/select 使用 DOM 语义。key/单击支持有界长按。支持安全局部 capture 和锚定 body 的导航/标签页操作；历史只支持可证明目标的连续同源 HTTP(S) 片段。双击、指针修饰键尚未实现，参数范围见下文 Firefox 专节 |
@@ -18,6 +18,16 @@
 
 以 `capabilities` 和观察节点的 `capabilities` 为准。可列出 provider 不表示当前 OS 已授予
 桌面权限。启动失败或不可用原因在 `unavailable` 中返回。
+
+在 Linux X11 上，先用 `aad find <资源> --role combo_box --name "字号"` 查看 GTK 3 组合框。
+有 `select` 能力时，`value` 是当前选项，`options` 按原顺序列出全部标签，包括重名和禁用项。
+用 `aad do select <资源> --role combo_box --name "字号" --option "大"` 选择。
+control、MCP 和保存的步骤都用 `"action":{"type":"select","option":"大"}`。
+
+- 只接受一个已选中、不可编辑、收起的单选组合框。列表是平铺的，最多 100 项。每个标签 1–1024 个字符，不能全为空白或含控制字符。
+- 按标签原文匹配，不修剪空格。缺失、禁用、重名都不派发。即使标签没变，重新排序或替换选项、切换当前选择后也要重新观察。
+- 已选中目标时，`submitted` 和 `backend_result.dispatched` 都是 `false`。发生选择时只发一次 AT-SPI 请求，立即回读，再在原期限内等 200 毫秒复核。成功时 `backend_result.selected` 是选中的标签。
+- 派发后回读失败、状态回退、超时或取消都按 `effect: unknown` 处理。先重新观察，不要重试。AT-SPI 不能把最后一次核对和按行选择合成一个原子操作，也不能保证程序此后不改值。
 
 原生 Linux 复选框用 `aad do check <资源> --name "自动换行" --checked true`，取消时改成 `false`。
 control 的 `act` 和 MCP 的 `control_act` 都把观察得到的 `target` 与
@@ -859,8 +869,8 @@ MCP 的上传目录由服务方启动 `aad mcp --allow-input --allow-upload-dir 
 
 `execution_requirement` 按已保存的动作和原生驱动规则判断（`basis: static_contract`）。例如，Linux X11 上
 `click` 要用鼠标，可能把键盘焦点也带走。`fill` 走无障碍接口，仍要观察应用才能判断能否后台执行。
-Linux X11 的 `check` 也走无障碍接口，预览时还不知道具体控件，`support` 为 `unknown`。
-Wayland、Windows 和 macOS 的原生勾选标为 `unsupported`。只等元素出现或消失的 `control.session.check@1` 没有这项提示。
+Linux X11 的 `check` 和 `select` 也走无障碍接口，预览时还不知道具体控件，`support` 为 `unknown`。
+Wayland、Windows 和 macOS 的原生勾选和组合框选择标为 `unsupported`。只等元素出现或消失的 `control.session.check@1` 没有这项提示。
 
 | 字段 | 怎么读 |
 | --- | --- |

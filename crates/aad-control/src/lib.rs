@@ -1306,7 +1306,7 @@ impl Session {
                 .as_ref()
                 .is_ok_and(|v| v["actions"].as_u64().is_some_and(|n| n > 0)),
             Operation::Act {
-                action: Action::Check { .. },
+                action: Action::Check { .. } | Action::Select { .. },
                 ..
             } => result
                 .as_ref()
@@ -2038,9 +2038,9 @@ impl Session {
                     };
                     (background::receipt(mode, channel), seen)
                 });
-                // A checkbox already in the desired state sent no input. A
+                // A control already in the desired state sent no input. A
                 // simultaneous window switch belongs in the observation only.
-                let no_op = matches!(action, Action::Check { .. }) && result.as_ref()
+                let no_op = matches!(action, Action::Check { .. } | Action::Select { .. }) && result.as_ref()
                     .is_ok_and(|value| value["no_op"] == true && value["dispatched"] == false);
                 let value = match (result, &report) {
                     (Err(failure), Some((receipt, seen))) => return Err(failure

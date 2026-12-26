@@ -23,6 +23,7 @@ use zbus::blocking::{connection, Connection, Proxy};
 
 mod actions;
 mod anchored_helper;
+mod combo;
 mod coordinates;
 mod drag_between;
 mod drag_path;
@@ -1302,7 +1303,7 @@ impl LinuxBackend {
             actions.extend(["expand".into(), "collapse".into()]);
         }
         let state_value = |state| states.map(|set| set.contains(state));
-        let states = BTreeMap::from_iter([
+        let mut states_map = BTreeMap::from_iter([
             ("enabled".into(), state_value(State::Enabled)),
             ("visible".into(), state_value(State::Visible)),
             ("showing".into(), state_value(State::Showing)),
@@ -1324,6 +1325,20 @@ impl LinuxBackend {
             ("selectable".into(), state_value(State::Selectable)),
             ("selected".into(), state_value(State::Selected)),
         ]);
+        // Internal only. STATE_NAMES deliberately omits this predicate.
+        if gtk3
+            && matches!(
+                native_role,
+                atspi::Role::ComboBox | atspi::Role::Menu | atspi::Role::MenuItem
+            )
+        {
+            let safe = states.is_some_and(|s| combo::qualifies(native_role, s, child_count))
+                && attributes.as_ref().is_ok_and(combo::gtk_attributes)
+                && (native_role != atspi::Role::ComboBox
+                    || (interfaces.contains(Interface::Selection)
+                        && !interfaces.contains(Interface::EditableText)));
+            states_map.insert("combo_member".into(), Some(safe));
+        }
         let native_actions = action_metadata
             .iter()
             .enumerate()
@@ -1350,7 +1365,7 @@ impl LinuxBackend {
                 description,
                 value,
                 attributes: attributes.unwrap_or_default().into_iter().collect(),
-                states,
+                states: states_map,
                 bounds,
                 actions,
                 provenance: Map::from_iter([
@@ -1669,6 +1684,23 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<Value, AutomationError> {
         self.invoke_canonical(target, name, deadline)
+    }
+
+    fn observed_combos(
+        &self,
+        snapshot: &BackendSnapshot,
+        deadline: Instant,
+    ) -> Result<BTreeMap<usize, super::Combo>, AutomationError> {
+        self.gtk_combos(snapshot, deadline)
+    }
+
+    fn select_option(
+        &self,
+        combo: &super::Combo,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<Value, AutomationError> {
+        self.select_gtk_option(combo, index, deadline)
     }
 
     fn set_checked(

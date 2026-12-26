@@ -9,7 +9,7 @@ use std::time::Duration;
 
 const PROCESS: u32 = 77;
 
-/// Knows how to invoke and check in the background.
+/// Knows how to invoke, check and select in the background.
 #[derive(Default)]
 struct Fake(AtomicUsize);
 impl Backend for Fake {
@@ -17,7 +17,12 @@ impl Backend for Fake {
         "fixture"
     }
     fn capabilities(&self) -> Vec<String> {
-        vec!["click".into(), "invoke".into(), "check".into()]
+        vec![
+            "click".into(),
+            "invoke".into(),
+            "check".into(),
+            "select".into(),
+        ]
     }
     fn resources(&self, _: Duration) -> Result<Vec<BackendResource>> {
         Ok(vec![BackendResource {
@@ -44,7 +49,9 @@ impl Backend for Fake {
         action: &Action,
     ) -> std::result::Result<Channel, Reason> {
         match action {
-            Action::Invoke {} | Action::Check { .. } => Ok(Channel::Accessibility),
+            Action::Invoke {} | Action::Check { .. } | Action::Select { .. } => {
+                Ok(Channel::Accessibility)
+            }
             _ => Err(Reason::SharedInput),
         }
     }
@@ -54,6 +61,10 @@ impl Backend for Fake {
     fn act(&self, _: &Value, _: &Value, action: &Action, context: &Context) -> Result<Value> {
         context.commit()?;
         self.0.fetch_add(1, Ordering::SeqCst);
+        if let Action::Select { option } = action {
+            let unchanged = option == "Large";
+            return Ok(json!({"selected":option, "no_op":unchanged, "dispatched":!unchanged}));
+        }
         if let Action::Check { checked } = action {
             return Ok(json!({"checked":checked, "no_op":checked, "dispatched":!checked}));
         }
@@ -117,6 +128,23 @@ fn perform(
 }
 
 #[test]
+fn matching_selection_is_not_committed_even_if_the_user_switches_windows() {
+    let (session, _) = session(Some(Execution::Background), true);
+    let reply = perform(
+        &session,
+        json!({"type":"select","option":"Large"}),
+        None,
+        None,
+    );
+    assert_eq!(reply.commit_state, CommitState::NotCommitted);
+    assert_eq!(reply.effect, "not_applied");
+    let data = reply.data.unwrap();
+    assert_eq!(data["submitted"], false);
+    assert_eq!(data["backend_result"]["no_op"], true);
+    assert_eq!(data["execution"]["channel"], "accessibility");
+}
+
+#[test]
 fn matching_checkbox_is_not_committed_even_if_the_user_switches_windows() {
     for verify in [None, Some(json!({"name":"Save"}))] {
         let (session, _) = session(Some(Execution::Background), true);
@@ -157,7 +185,7 @@ fn what_the_backend_does_not_know_is_refused_before_anything_is_sent() {
     // A way that works is named.
     assert_eq!(
         error["details"]["background_actions"],
-        json!(["invoke", "check"])
+        json!(["invoke", "check", "select"])
     );
     assert_eq!(response.commit_state, CommitState::NotCommitted);
     assert_eq!(backend.0.load(Ordering::SeqCst), 0);

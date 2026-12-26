@@ -56,7 +56,7 @@ pub fn action_preview(uses: &str, with: &Value) -> Option<ActionPreview> {
         || name == "secret_input"
     {
         if let Some(action) = step.get_mut("action").and_then(Value::as_object_mut) {
-            for key in ["value", "text", "files", "secret_ref"] {
+            for key in ["value", "text", "option", "files", "secret_ref"] {
                 action.remove(key);
             }
         }
@@ -163,7 +163,7 @@ fn requirement(raw: &Value) -> Value {
             info["clipboard"] = json!("may_change");
             info["keyboard_focus"] = json!("may_change");
         }
-        Action::Fill { .. } | Action::Invoke {} | Action::Check { .. } => {
+        Action::Fill { .. } | Action::Invoke {} | Action::Check { .. } | Action::Select { .. } => {
             info["foreground_channel"] = json!(Channel::Accessibility);
         }
         Action::Focus {} | Action::Activate {} | Action::Restore {} => {
@@ -278,6 +278,9 @@ mod tests {
             let check = preview(provider, json!({"type":"check","checked":false}));
             assert_eq!(check["support"], "unsupported");
             assert_eq!(check["foreground_channel"], "unknown");
+            let select = preview(provider, json!({"type":"select","option":"Large"}));
+            assert_eq!(select["support"], "unsupported");
+            assert_eq!(select["foreground_channel"], "unknown");
         }
         let keys = preview(
             "desktop.macos_ax",

@@ -230,6 +230,25 @@ fn typing_speed(value: &str) -> Result<f64, &'static str> {
 }
 
 #[derive(Args)]
+pub struct SelectArgs {
+    #[command(flatten)]
+    pick: Pick,
+    /// Exact label from the observed options. Browsers also accept a value.
+    #[arg(long, value_parser = option_label)]
+    option: String,
+}
+
+fn option_label(label: &str) -> Result<String, &'static str> {
+    if label.trim().is_empty()
+        || label.chars().count() > 1024
+        || label.chars().any(char::is_control)
+    {
+        return Err("option must be a nonblank label of up to 1024 characters without controls");
+    }
+    Ok(label.to_owned())
+}
+
+#[derive(Args)]
 pub struct CheckArgs {
     #[command(flatten)]
     pick: Pick,
@@ -331,6 +350,8 @@ pub enum DoCommand {
     Fill(FillArgs),
     /// Set an observed checkbox to an explicit state.
     Check(CheckArgs),
+    /// Select an observed option without opening the list.
+    Select(SelectArgs),
     /// Type text into an element.
     TypeText(TextArgs),
     /// Press a key combination on an element, e.g. ctrl,c or f5.
@@ -510,6 +531,9 @@ result before deciding whether to retry."
 
 /// What the CLI user can do about a failure, in this command line's terms.
 fn hint(code: &str, details: &Value) -> Option<Cow<'static, str>> {
+    if details["layer"] == "option" {
+        return Some("Use `aad find` on the combo box. --option must match one enabled label exactly. Repeated labels cannot be selected by index.".into());
+    }
     if code == "CONTROL.OBSERVATION_TRUNCATED" {
         return Some(truncation_hint(details).into());
     }
@@ -889,6 +913,11 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         DoCommand::ChooseFiles(_) => unreachable!("choose-files has a native dialog target"),
         DoCommand::Focus(pick) => (pick, json!({"type": "focus"}), None),
         DoCommand::Invoke(pick) => (pick, json!({"type": "invoke"}), None),
+        DoCommand::Select(args) => (
+            &args.pick,
+            json!({"type": "select", "option": args.option}),
+            None,
+        ),
         DoCommand::Check(args) => (
             &args.pick,
             json!({"type": "check", "checked": args.checked}),
@@ -1243,6 +1272,19 @@ mod tests {
         let mut argv = vec!["do"];
         argv.extend_from_slice(args);
         Probe::try_parse_from(argv).map(|p| p.command)
+    }
+
+    #[test]
+    fn select_requires_an_exact_bounded_label() {
+        let cmd = parse(&["select", "Fixture", "--name", "Size", "--option", " Large "]).unwrap();
+        assert_eq!(
+            plan(&cmd).unwrap().1,
+            json!({"type":"select","option":" Large "})
+        );
+        assert!(parse(&["select", "Fixture", "--name", "Size"]).is_err());
+        for bad in ["", "  ", "X\nY", &"x".repeat(1025)] {
+            assert!(parse(&["select", "Fixture", "--name", "Size", "--option", bad]).is_err());
+        }
     }
 
     #[test]

@@ -62,7 +62,9 @@ fn preview_agrees_for_saved_actions_and_never_resolves_inputs() {
         {"id":"choice","app":{"provider":"browser.cdp"},"locator":{"name":"Size"},
          "action":{"type":"select","option":"Large"}},
         {"id":"alias","app":app,"locator":{"name":"Name"},
-         "action":{"type":"fill"},"input":{"name":"local"}}
+         "action":{"type":"fill"},"input":{"name":"local"}},
+        {"id":"size","app":app,"locator":{"role":"combo_box","name":"Size"},
+         "action":{"type":"select","option":"Medium"}}
     ])).unwrap();
     let mut document = workflow("example", &steps).unwrap();
     document["steps"][1]["with"]["inputs"]["field"] = json!("private_binding");
@@ -108,10 +110,12 @@ fn preview_agrees_for_saved_actions_and_never_resolves_inputs() {
     assert_eq!(mcp["actions"][9]["needsInput"], alias);
     assert!(!plan.to_string().contains("ordinary text"));
     assert!(!plan.to_string().contains("Large"));
+    assert!(!plan.to_string().contains("Medium"));
+    assert_eq!(mcp["actions"][10]["parameters"]["option"], "Medium");
     let planned = &plan["steps"];
     for rows in [&explanation["actions"], planned, &mcp["actions"]] {
         assert_eq!(rows.as_array().unwrap().len(), steps.len(), "{rows}");
-        for index in [0, 1, 2, 3, 5, 6, 7, 8, 9] {
+        for index in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10] {
             for key in ["recorded_action", "locator", "execution_requirement"] {
                 assert_eq!(rows[index][key], planned[index][key], "{index} {key}");
             }
@@ -132,6 +136,11 @@ fn preview_agrees_for_saved_actions_and_never_resolves_inputs() {
     assert_eq!(fill["foreground_channel"], "accessibility");
     assert_eq!(fill["requires_foreground"], "unknown");
     assert_eq!(fill["keyboard_focus"], "unknown");
+    assert_eq!(planned[10]["recorded_action"], "select");
+    assert_eq!(
+        planned[10]["execution_requirement"],
+        planned[3]["execution_requirement"]
+    );
     assert_eq!(planned[3]["recorded_action"], "check");
     let checkbox = &planned[3]["execution_requirement"];
     assert_eq!(checkbox["foreground_channel"], "accessibility");
@@ -156,6 +165,10 @@ fn preview_agrees_for_saved_actions_and_never_resolves_inputs() {
         assert_eq!(
             wayland["steps"][1]["execution_requirement"]["background_refusal"],
             "unverified_application"
+        );
+        assert_eq!(
+            wayland["steps"][10]["execution_requirement"]["support"],
+            "unsupported"
         );
         assert_eq!(
             wayland["steps"][3]["execution_requirement"]["support"],
