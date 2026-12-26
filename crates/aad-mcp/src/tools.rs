@@ -695,11 +695,12 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         })
         .unwrap_or_default();
 
+    let guidance = inputs::describe(raw);
     let mut answer = json!({
         "kind": "WorkflowDescription",
         "name": name,
         "planDigest": aad_runtime::plan_digest(&descriptor),
-        "inputs": raw.get("inputs").cloned().unwrap_or(json!({})),
+        "inputs": guidance.declarations(raw),
         "outputs": raw.get("outputs").cloned().unwrap_or(json!({})),
         "steps": steps,
         "step_count": steps.len(),
@@ -711,7 +712,7 @@ fn describe_workflow(arguments: &Value) -> Result<Value, String> {
         // rather than from a refused run.
         "runnable": !uses_scripts(raw),
     });
-    inputs::describe(raw).add_to_description(&mut answer, Surface::Mcp);
+    guidance.add_to_description(&mut answer, Surface::Mcp);
     Ok(answer)
 }
 

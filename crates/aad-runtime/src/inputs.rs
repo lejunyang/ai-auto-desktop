@@ -48,10 +48,39 @@ pub struct WorkflowInputsGuidance {
 }
 
 impl WorkflowInputsGuidance {
+    /// MCP keeps declarations keyed by name. Build sensitive ones only from
+    /// the public shape so a stored default never enters the description.
+    pub fn declarations(&self, raw: &Value) -> Map<String, Value> {
+        let mut result = Map::new();
+        for entry in &self.entries {
+            let original = &raw["inputs"][&entry.name];
+            let declaration = if entry.sensitive {
+                let mut public = json!({"sensitive": true, "schema": entry.schema});
+                if original.get("required").is_some() {
+                    public["required"] = json!(entry.required);
+                }
+                public
+            } else {
+                original.clone()
+            };
+            result.insert(entry.name.clone(), declaration);
+        }
+        result
+    }
+
     /// Add the fields shared by workflow descriptions on both surfaces.
     pub fn add_to_description(&self, answer: &mut Value, surface: Surface) {
         if self.template.is_empty() {
             return;
+        }
+        let redacted: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.sensitive)
+            .map(|entry| &entry.name)
+            .collect();
+        if !redacted.is_empty() {
+            answer["redacted_inputs"] = json!(redacted);
         }
         answer["inputs_template"] = json!(self.template);
         answer["inputs_json"] = json!(self.template_json);
@@ -182,7 +211,11 @@ fn guidance(raw: &Value, include: impl Fn(&str) -> bool) -> WorkflowInputsGuidan
             };
             InputGuidance {
                 name: name.clone(),
-                schema: schema.clone(),
+                schema: if sensitive {
+                    schema_shape(schema)
+                } else {
+                    schema.clone()
+                },
                 required: definition["required"] == true,
                 sensitive,
                 example,
@@ -204,6 +237,46 @@ fn guidance(raw: &Value, include: impl Fn(&str) -> bool) -> WorkflowInputsGuidan
         entries,
         template,
     }
+}
+
+/// A type hint, never a replacement for the schema used to validate data.
+/// Free-form values (including property names, references and extensions)
+/// may themselves be sensitive, even deep inside an array or a union.
+fn schema_shape(schema: &Value) -> Value {
+    fn is_type(value: &Value) -> bool {
+        matches!(
+            value.as_str(),
+            Some("null" | "boolean" | "integer" | "number" | "string" | "array" | "object")
+        )
+    }
+
+    let Some(fields) = schema.as_object() else {
+        return if schema.is_boolean() {
+            schema.clone()
+        } else {
+            json!({})
+        };
+    };
+    let mut shape = Map::new();
+    for (key, value) in fields {
+        let child = match key.as_str() {
+            "type"
+                if is_type(value)
+                    || value
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty() && items.iter().all(is_type)) =>
+            {
+                value.clone()
+            }
+            "items" | "prefixItems" | "anyOf" | "oneOf" | "allOf" if value.is_array() => {
+                Value::Array(value.as_array().unwrap().iter().map(schema_shape).collect())
+            }
+            "items" | "contains" | "additionalProperties" => schema_shape(value),
+            _ => continue,
+        };
+        shape.insert(key.clone(), child);
+    }
+    Value::Object(shape)
 }
 
 fn placeholder(schema: &Value, sensitive: bool) -> Value {
@@ -339,7 +412,18 @@ mod tests {
             .iter()
             .find(|entry| entry.name == "token")
             .unwrap();
-        assert_eq!(token.schema, raw["inputs"]["token"]["schema"]);
+        assert_eq!(token.schema, json!({"type":"string"}));
+        let declarations = guidance.declarations(&raw);
+        assert_eq!(
+            declarations["token"],
+            json!({"schema":{"type":"string"},"sensitive":true})
+        );
+        assert_eq!(
+            declarations["codes"]["schema"],
+            json!({"type":"array","items":{"type":"integer"}})
+        );
+        assert_eq!(declarations["mode"], raw["inputs"]["mode"]);
+        assert_eq!(raw["inputs"]["token"]["default"], "secret_default");
         assert!(token.sensitive);
         assert!(!token.required);
         let option = cli_inputs_option(&guidance.template_json, false);

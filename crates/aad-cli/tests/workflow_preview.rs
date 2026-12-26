@@ -151,3 +151,49 @@ fn preview_agrees_for_saved_actions_and_never_resolves_inputs() {
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), document.to_string());
 }
+
+#[test]
+fn sensitive_input_declarations_reveal_only_shape_on_both_surfaces() {
+    let directory = tempfile::tempdir().unwrap();
+    let document = json!({
+        "apiVersion":"ai-auto-desktop.dev/v1alpha1","kind":"Workflow","metadata":{"name":"example"},
+        "budgets":{"max_duration":"10s","max_executed_steps":5},
+        "inputs":{
+            "mode":{"schema":{"type":"string","enum":["blue","green"]},"default":"green"},
+            "pin":{"sensitive":true,"default":"hidden_default",
+                "schema":{"type":"string","enum":["hidden_default"],"pattern":"hidden_pattern"}},
+            "items":{"sensitive":true,"required":true,"schema":{"type":"array","items":{
+                "type":"object","properties":{"hidden_key":{"const":"hidden_property"}},
+                "required":["hidden_key"],"examples":["hidden_example"],
+                "anyOf":[{"type":"string","description":"hidden_annotation"},
+                         {"type":["integer","null"],"enum":[1234567]}]
+            }}}
+        },
+        "steps":[{"id":"done","type":"return","value":true}]
+    });
+    let path = directory.path().join("example.workflow.json");
+    std::fs::write(&path, document.to_string()).unwrap();
+    let cli = inspect(directory.path(), &["workflows", "example"], "x11");
+    let mcp = inspect(directory.path(), &["mcp"], "x11");
+    for answer in [&cli, &mcp] {
+        assert!(!answer.to_string().contains("hidden_"));
+        assert_eq!(answer["redacted_inputs"], json!(["pin", "items"]));
+        assert!(!answer["inputs"].to_string().contains("1234567"));
+        assert_eq!(answer["inputs_template"]["mode"], "blue");
+        assert_eq!(answer["inputs_template"]["pin"], "<secret>");
+    }
+    assert_eq!(mcp["inputs"]["mode"], document["inputs"]["mode"]);
+    assert!(mcp["inputs"]["pin"].get("default").is_none());
+    assert_eq!(mcp["inputs"]["items"]["required"], true);
+    assert_eq!(
+        mcp["inputs"]["items"]["schema"],
+        json!({"type":"array","items":{
+            "type":"object","anyOf":[{"type":"string"},{"type":["integer","null"]}]
+        }})
+    );
+    for input in cli["inputs"].as_array().unwrap() {
+        let name = input["name"].as_str().unwrap();
+        assert_eq!(input["schema"], mcp["inputs"][name]["schema"]);
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), document.to_string());
+}
