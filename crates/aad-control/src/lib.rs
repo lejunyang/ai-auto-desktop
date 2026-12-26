@@ -1500,14 +1500,14 @@ impl Session {
             let cancelled = || context.cancellation().is_cancelled();
             let (decided, records) = tracker.finish(&page, end, context.deadline, cancelled);
             let failure = if !records.is_empty() {
-                Some(error("BROWSER.REQUEST_BLOCKED","The request gate blocked a browser request. See blocked_requests for the decision and next step."))
+                Some(error("BROWSER.REQUEST_BLOCKED","The gate blocked requests in the action's page and time window. They may include unrelated traffic. Check the outcome before retrying."))
             } else if !decided {
                 let (code, what) = if cancelled() {
                     ("CONTROL.CANCELLED", "The call was cancelled")
                 } else {
                     ("CONTROL.TIMEOUT", "The call's time ran out")
                 };
-                Some(error(code, format!("{what} while the request gate was still deciding on a request the action made. The request goes out if it is approved later, so read the result (observe, or browser_network) before trying again.")))
+                Some(error(code, format!("{what} while the gate was deciding on a request in the page's time window. It may be unrelated and can still go out if approved. Check the outcome with observe or browser_network before retrying.")))
             } else {
                 None
             };

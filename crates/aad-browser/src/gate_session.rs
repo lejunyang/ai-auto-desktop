@@ -306,16 +306,15 @@ pub struct ActionTracker {
     from: u64,
 }
 impl ActionTracker {
-    /// Where the action's own requests end. What a click starts reaches the gate
+    /// End of the action's sampling window. A click's traffic reaches the gate
     /// from another browser process, after the click itself has been answered.
     /// With 12 ms a refused write now and then read as done.
     pub fn end(&self) -> u64 {
         thread::sleep(TICK * 15);
         self.gate.upgrade().map_or(self.from, |g| g.cursor())
     }
-    /// The requests the action made that the gate refused, once it has decided
-    /// on all of them; false when `deadline` or a cancellation came first. The
-    /// gate goes on deciding then: a late approval still lets a request out.
+    /// Blocked requests in the page window. The flag is false if the deadline
+    /// or cancellation came first. A late approval still lets a request out.
     pub fn finish(
         self,
         page: &str,
@@ -329,9 +328,15 @@ impl ActionTracker {
             let Some(gate) = self.gate.upgrade() else {
                 return (true, Vec::new());
             };
-            let (pending, records) = gate.window(page, self.from, end);
+            let (pending, mut records) = gate.window(page, self.from, end);
             drop(gate);
             if !pending || cancelled() || Instant::now() >= until {
+                // Only the action report uses this association. Network and
+                // recording evidence match gate decisions to request IDs.
+                for record in &mut records {
+                    record["association"] =
+                        json!({"method":"page_time_window","causality":"unknown"});
+                }
                 return (!pending, records);
             }
             thread::sleep(TICK * 3);
@@ -696,7 +701,7 @@ impl Driver {
                 Ok(Decision::Pending { message, ask_id }) => (
                     "pending",
                     message,
-                    "Wait for owner approval, then repeat this step.",
+                    "Wait for owner approval. Check the outcome before deciding whether to retry.",
                     Some(ask_id),
                 ),
                 Ok(Decision::Deny { message }) => (
@@ -708,7 +713,7 @@ impl Driver {
                 Err(e) => (
                     "unavailable",
                     e.into(),
-                    "Restore the request gate before retrying.",
+                    "Restore the request gate and check the outcome before deciding whether to retry.",
                     None,
                 ),
             };
@@ -851,5 +856,54 @@ impl Driver {
         for key in keys {
             let _ = self.resolve(&key, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timer_and_a_submission_in_the_same_window_are_both_candidates() {
+        let history = Arc::new(Mutex::new(History::default()));
+        let gate = Arc::new(GateSession(Owner::Local(Local {
+            history: history.clone(),
+            stop: mpsc::channel().0,
+            replies: mpsc::channel().0,
+            worker: None,
+        })));
+        let tracker = gate.tracker();
+        let mut h = history.lock().unwrap();
+        for (page, name) in [
+            ("main", "timer"),
+            ("main", "submit"),
+            ("other", "unrelated"),
+            ("main", "later"),
+        ] {
+            let origin = Origin {
+                sequence: h.next,
+                page: page.into(),
+                opener: None,
+            };
+            h.next += 1;
+            h.blocked.push_back((
+                origin,
+                json!({"page_id":page,"request_id":name,"decision":"deny"}),
+            ));
+        }
+        drop(h);
+        let (decided, records) = tracker.finish("main", 3, Instant::now(), || false);
+        assert!(decided);
+        assert_eq!(records.len(), 2);
+        for (record, name) in records.iter().zip(["timer", "submit"]) {
+            assert_eq!(record["request_id"], name);
+            assert_eq!(
+                record["association"],
+                json!({"method":"page_time_window","causality":"unknown"})
+            );
+        }
+        let network = gate.records("main", 0);
+        assert_eq!(network.len(), 3);
+        assert!(network.iter().all(|r| r.get("association").is_none()));
     }
 }
