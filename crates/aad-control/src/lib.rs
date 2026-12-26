@@ -27,7 +27,7 @@ use aad_core::AutomationError;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -452,8 +452,12 @@ pub struct Context {
     cancellation: aad_runtime::CancellationToken,
     // 0=pending, 1=may have committed, 2=cancelled before, 3=cancelled after.
     phase: AtomicU8,
+    // A traversal may enter the may-commit boundary on several actions.
+    // Distinguish a fresh attempt from a refusal after a previous action.
+    commits: AtomicUsize,
     browser_publication: AtomicU8,
     browser_cancelled: Arc<AtomicBool>,
+    started: Instant,
     deadline: Instant,
     mutating: bool,
     execution: Option<background::Execution>,
@@ -505,13 +509,16 @@ fn capture_cancellable<T: Send + 'static>(
 
 impl Context {
     pub fn new(timeout: Duration, mutating: bool) -> Self {
+        let started = Instant::now();
         Self {
             effect_gate: Mutex::new(()),
             cancellation: aad_runtime::CancellationToken::new(),
             browser_publication: AtomicU8::new(0),
             browser_cancelled: Arc::new(AtomicBool::new(false)),
             phase: AtomicU8::new(0),
-            deadline: Instant::now() + timeout,
+            commits: AtomicUsize::new(0),
+            started,
+            deadline: started + timeout,
             mutating,
             execution: None,
         }
@@ -577,7 +584,9 @@ impl Context {
         let _ = self
             .phase
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
-        self.remaining()
+        let remaining = self.remaining()?;
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        Ok(remaining)
     }
     pub fn remaining(&self) -> Result<Duration> {
         let browser_phase = self.browser_publication.load(Ordering::SeqCst);
@@ -611,6 +620,13 @@ impl Context {
         }
         Ok(self.deadline.saturating_duration_since(Instant::now()))
     }
+}
+
+/// State retained until any browser request gate has also finished.
+#[derive(Default)]
+struct DispatchState<'a> {
+    download_source: Option<&'a mut Option<browser::export::DownloadSource>>,
+    collection: Option<table::Progress>,
 }
 
 pub struct Session {
@@ -1369,17 +1385,20 @@ impl Session {
             .cancelled_requests
             .remove(&request.request_id);
         let context = Arc::new(Context {
-            effect_gate: Mutex::new(()),
             cancellation,
-            browser_publication: AtomicU8::new(0),
-            browser_cancelled: Arc::new(AtomicBool::new(false)),
             phase: AtomicU8::new(if cancelled { 2 } else { 0 }),
-            deadline: Instant::now() + Duration::from_millis(request.timeout_ms),
-            mutating: request.mutating(),
             execution,
+            ..Context::new(
+                Duration::from_millis(request.timeout_ms),
+                request.mutating(),
+            )
         });
         active.insert(request.request_id.clone(), context.clone());
         drop(active);
+        let mut dispatch = DispatchState {
+            download_source,
+            collection: None,
+        };
         let (mut result, tracked) = {
             let _gate = self.gate.lock().unwrap();
             let resource_id = match &request.operation {
@@ -1402,7 +1421,7 @@ impl Session {
                 if self.closed.load(Ordering::SeqCst) {
                     return Err(error("CONTROL.SESSION_CLOSED", "session is closed"));
                 }
-                self.dispatch(&request.operation, &context, download_source)
+                self.dispatch(&request.operation, &context, &mut dispatch)
             });
             let tracked = track
                 .filter(|_| context.phase.load(Ordering::SeqCst) == 1)
@@ -1458,6 +1477,11 @@ impl Session {
             }
         }
         self.active.lock().unwrap().remove(&request.request_id);
+        if let Operation::CollectTable { spec, .. } = &request.operation {
+            return result.map_err(|failure| {
+                table::interrupted(failure, &context, spec, dispatch.collection)
+            });
+        }
         result
     }
 
@@ -1475,7 +1499,7 @@ impl Session {
         &self,
         operation: &Operation,
         context: &Context,
-        download_source: Option<&mut Option<browser::export::DownloadSource>>,
+        state: &mut DispatchState<'_>,
     ) -> Result<Value> {
         match operation {
             Operation::BrowserNetwork { resource_id, limit } =>
@@ -1641,7 +1665,7 @@ impl Session {
                 let observation = self.observation(observation_id)?;
                 self.find_in(observation_id, &observation, locator, *expect, context)
             }
-            Operation::CollectTable {resource_id, spec} => self.collect_table(resource_id, spec, context)
+            Operation::CollectTable {resource_id, spec} => self.collect_table(resource_id, spec, context, &mut state.collection)
                 .map_err(|failure| if matches!(context.phase.load(Ordering::SeqCst), 1 | 3) && failure.effect == "not_applied" { failure.with_effect("unknown") } else { failure }),
             Operation::ReadTable { target, columns, max_characters } => self.read_table(target, columns, *max_characters, context),
             Operation::ReadCanvasGrid { resource_id, spec } => self.read_canvas_grid(resource_id, spec, context),
@@ -1926,7 +1950,7 @@ impl Session {
                             action,
                             context,
                         ),
-                        None => match download_source {
+                        None => match state.download_source.as_deref_mut() {
                             Some(source) => self.browser.as_ref()
                                 .filter(|_| observation.provider == browser::PROVIDER)
                                 .ok_or_else(|| error("CONTROL.ACTION_UNSUPPORTED", "download export requires Chromium"))?

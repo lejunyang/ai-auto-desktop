@@ -83,4 +83,34 @@ test('one CLI invocation traverses Chromium, exports CSV and compares exact amou
       const result=JSON.parse(error.stdout);
       return error.code===1 && result.matches===false && result.comparison.differences[0].key==='B2';
     });
+    // A wheel can be delivered even when the application never renders
+    // another row. The failure must not leak a cell or publish a CSV.
+    await page.cdp.eval(`
+      document.body.innerHTML='<div role="region" aria-label="Viewport" style="height:200px;overflow:auto">' +
+        '<div style="height:500px"><table aria-label="Bills" aria-rowcount="3">' +
+        '<tr><th>ID</th><th>Amount</th><th>Note</th></tr>' +
+        '<tr><td>private-key</td><td>1</td><td>private-note</td></tr></table></div></div>' +
+        '<input type="password" value="private-field">';
+      window.wheels=0;
+      document.querySelector('[role=region]').onwheel=e=>{e.preventDefault(); if(e.isTrusted) wheels++};
+      true`);
+    spec.traversal={mode:'virtual_scroll',container:{role:'region',name:'Viewport'}};
+    await writeFile(join(page.root,'spec.json'),JSON.stringify(spec));
+    await assert.rejects(invoke(...compare,'--output','timeout.csv','--timeout-ms','1400'),error=>{
+      const {error:failure}=JSON.parse(error.stdout);
+      assert.equal(failure.code,'CLI.TABLE_ERROR');
+      assert.equal(failure.cause.code,'CONTROL.TIMEOUT');
+      assert.equal(failure.effect,'unknown');
+      const progress=failure.details.collection;
+      assert.equal(progress.complete,false);
+      assert.equal(progress.stop_reason,'timeout');
+      assert.equal(progress.actions,1);
+      assert.equal(progress.row_count,1);
+      assert.equal(progress.expected_rows,2);
+      assert.equal(progress.last_observation.visibility_state,'visible');
+      assert.doesNotMatch(error.stdout,/private-/);
+      return error.code===1;
+    });
+    assert.equal(await page.cdp.eval('wheels'),1);
+    await assert.rejects(readFile(join(page.root,'timeout.csv')), {code:'ENOENT'});
   });

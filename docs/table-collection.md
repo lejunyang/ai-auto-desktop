@@ -55,6 +55,16 @@ aad browser collect-table --url 'http://localhost:8080/bills' --browser-port 922
 | 整次收集 | `max_pages` 默认 64、最多 256，包含初始窗口。`max_rows` 默认及上限为 10,000。记录的 JSON 字节预算为 2 MiB。达到上限时检查 `page_limit`、`row_limit` 或 `output_byte_limit`。 |
 | 动态更新 | 点击或滚动后最多等待约 2 秒获取更新。无进展返回 `no_progress`，不会自动再次点击同一页。CLI 收集请求的 `--timeout-ms` 默认及上限为 30,000。超时、取消或失效操作可能以错误结束。 |
 
+## 中断时查看进度
+
+采集超时、被取消或执行出错时，查看 `error.details.collection`。CLI 退出码为 1，保留 `CLI.TABLE_ERROR`，原始错误码在 `error.cause.code`。control、MCP 和浏览器脚本直接给出原始错误码。
+
+- `complete` 为 `false`，`stop_reason` 为 `timeout`、`cancelled` 或 `provider_error`。`timeout_ms` 是这次采集的时间预算，`elapsed_ms` 从请求入队开始计时。
+- `failed_stage` 标明中断位置，包括排队（`queue`）、观察（`observe`）、定位（`find`）、取表（`table_content`）、合并（`merge`）、派发（`dispatch`）、等待刷新（`wait_update`）、收尾（`finish`）及等待请求审批（`request_gate`）。
+- `pages` 和 `row_count` 只统计成功合并的窗口与去重行数，`expected_rows` 是已知总数。`records_verified: false` 表示尚未核实首个窗口，不能凭零行断定表为空。进度中不含行内容，无法用于导出或对账。
+- `actions` 是已确认的动作数。`unconfirmed_actions: 1` 表示最后一次操作可能已经派发。先重新观察页面，检查滚动位置或分页状态，避免重复操作。
+- `last_observation` 只取自已有观察，首次观察失败时为 `null`。页面可见性（`visibility_state`）和最近一次可读的滚动位置（`viewport.offset`）各带自己的 `elapsed_ms`。页面报告 `hidden` 时，无法据此判断窗口是否被遮住或最小化。
+
 ## CSV 文件与差异
 
 也可先保存完整的收集结果，再通过本地命令处理。两个命令的 `--input` 都读取包含 `columns`、`row_key`、`row_count`、`complete` 和 `records` 的收集对象。

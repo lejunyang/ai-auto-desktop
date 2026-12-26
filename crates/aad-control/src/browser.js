@@ -420,7 +420,7 @@
       // Top to bottom, then left to right: the order "the third button" means.
       const order=kept.map((el,index)=>{const box=el.getBoundingClientRect();return [Math.round(box.top+scrollY),Math.round(box.left+scrollX),index];})
         .sort((a,b)=>a[0]-b[0]||a[1]-b[1]||a[2]-b[2]).map(entry=>'n'+entry[2]);
-      return {document_token:documentToken,scope_id:scopeId,scope_revision:scopeId===null?null:id,nodes:result,order,truncated:items.length>limit||stack.length>0};
+      return {document_token:documentToken,visibility_state:document.visibilityState,scope_id:scopeId,scope_revision:scopeId===null?null:id,nodes:result,order,truncated:items.length>limit||stack.length>0};
     },
     // The observed elements in node order, for the browser's accessibility tree.
     elements: () => Array.from(nodes.values()).map(found=>found.el),

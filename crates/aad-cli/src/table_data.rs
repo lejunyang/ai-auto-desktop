@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 mod workbook;
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T, E = String> = std::result::Result<T, E>;
 type Record = BTreeMap<String, String>;
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_DIFFERENCES: usize = 100;
@@ -405,7 +405,7 @@ pub(crate) fn compare_download(collection: &Path, csv: &Path, decimal: &[String]
     )
 }
 
-pub fn collect(args: &CollectArgs) -> Result<Value> {
+pub fn collect(args: &CollectArgs) -> Result<Value, Value> {
     use aad_control::{
         browser::{BrowserBackend, PROVIDER},
         table::Collection,
@@ -423,9 +423,9 @@ pub fn collect(args: &CollectArgs) -> Result<Value> {
         .transpose()?;
     if let Some(output) = &args.output {
         match output.symlink_metadata() {
-            Ok(_) => return Err(format!("output already exists: {}", output.display())),
+            Ok(_) => return Err(format!("output already exists: {}", output.display()).into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         }
     }
     let session = Session::new(
@@ -440,15 +440,13 @@ pub fn collect(args: &CollectArgs) -> Result<Value> {
         let mut req = Request::new(Some(session.id().into()), operation);
         req.timeout_ms = args.timeout_ms;
         let result = session.execute(&req);
-        result
-            .data
-            .ok_or_else(|| result.error.unwrap_or_default().to_string())
+        result.data.ok_or_else(|| result.error.unwrap_or_default())
     };
     let listed = request(Operation::Targets {
         provider: Some(PROVIDER.into()),
     })?;
     if let Some(failure) = listed["unavailable"].get(PROVIDER) {
-        return Err(format!("Chromium discovery failed: {failure}"));
+        return Err(format!("Chromium discovery failed: {failure}").into());
     }
     let matches: Vec<_> = listed["resources"]
         .as_array()
@@ -463,10 +461,7 @@ pub fn collect(args: &CollectArgs) -> Result<Value> {
         })
         .collect();
     let [page] = matches.as_slice() else {
-        return Err(format!(
-            "expected one Chromium resource, found {}",
-            matches.len()
-        ));
+        return Err(format!("expected one Chromium resource, found {}", matches.len()).into());
     };
     let resource_id = page["resource_id"]
         .as_str()
@@ -538,13 +533,25 @@ pub fn csv(command: &CsvCommand) -> Result<Value> {
     }
 }
 
-pub fn outcome(result: Result<Value>) -> (Value, u8) {
+pub fn outcome(result: Result<Value, impl Into<Value>>) -> (Value, u8) {
     use crate::{failure, EXIT_FAILED, EXIT_OK};
     match result {
         Ok(value) if value["complete"] == false || value["matches"] == false => {
             (value, EXIT_FAILED)
         }
         Ok(value) => (value, EXIT_OK),
-        Err(message) => (failure("CLI.TABLE_ERROR", &message, None), EXIT_FAILED),
+        Err(error) => {
+            let error = error.into();
+            let message = error
+                .as_str()
+                .or_else(|| error["message"].as_str())
+                .unwrap_or("table request failed");
+            let details = error.is_object().then(|| {
+                json!({
+                    "cause":error, "effect":error["effect"], "details":error["details"]
+                })
+            });
+            (failure("CLI.TABLE_ERROR", message, details), EXIT_FAILED)
+        }
     }
 }

@@ -246,8 +246,93 @@ impl Rows {
     }
 }
 
+// Errors are also written to workflow journals. Keep counts and a small,
+// typed subset of the last observations, never rows, locators or page text.
+#[derive(Default)]
+pub(super) struct Progress {
+    stage: &'static str,
+    row_count: usize,
+    expected_rows: Option<usize>,
+    pages: usize,
+    actions: usize,
+    unconfirmed: bool,
+    last_observation: Value,
+}
+
+pub(super) fn interrupted(
+    error: AutomationError,
+    context: &Context,
+    spec: &Collection,
+    progress: Option<Progress>,
+) -> AutomationError {
+    match progress {
+        Some(progress) => progress.failure(error, context),
+        None if matches!(error.code.as_str(), "CONTROL.TIMEOUT" | "CONTROL.CANCELLED") => {
+            Progress {
+                stage: "queue",
+                expected_rows: spec.expected_rows,
+                ..Progress::default()
+            }
+            .failure(error, context)
+        }
+        None => error,
+    }
+}
+
+impl Progress {
+    fn observe(&mut self, raw: &Value, context: &Context) {
+        let visibility = raw["visibility_state"]
+            .as_str()
+            .filter(|state| matches!(*state, "visible" | "hidden"))
+            .unwrap_or("unknown");
+        self.last_observation["visibility_state"] = json!(visibility);
+        self.last_observation["main_frame"] = json!(raw["metadata"]["main_frame"].as_bool());
+        self.last_observation["elapsed_ms"] = json!(context.started.elapsed().as_millis());
+    }
+
+    fn viewport(&mut self, view: &Value, context: &Context) {
+        if view.is_object() {
+            self.last_observation["viewport"] = json!({
+                "offset":view["offset"].as_number(),
+                "at_top":view["at_top"].as_bool(),
+                "at_bottom":view["at_bottom"].as_bool(),
+                "elapsed_ms":context.started.elapsed().as_millis(),
+            });
+        }
+    }
+
+    fn failure(self, error: AutomationError, context: &Context) -> AutomationError {
+        let reason = match error.code.as_str() {
+            "CONTROL.TIMEOUT" => "timeout",
+            "CONTROL.CANCELLED" => "cancelled",
+            _ => "provider_error",
+        };
+        error
+            .with_detail("completed_actions", json!(self.actions))
+            .with_detail(
+                "collection",
+                json!({
+                    "complete":false, "stop_reason":reason, "failed_stage":self.stage,
+                    "elapsed_ms":context.started.elapsed().as_millis(),
+                    "timeout_ms":context.deadline.duration_since(context.started).as_millis(),
+                    "records_verified":self.pages > 0, "row_count":self.row_count,
+                    "expected_rows":self.expected_rows, "pages":self.pages,
+                    "actions":self.actions, "unconfirmed_actions":usize::from(self.unconfirmed),
+                    "last_observation":self.last_observation,
+                }),
+            )
+    }
+}
+
 impl Session {
-    fn table_page(&self, resource: &str, spec: &Collection, context: &Context) -> Result<Page> {
+    fn table_page(
+        &self,
+        resource: &str,
+        spec: &Collection,
+        context: &Context,
+        progress: &mut Progress,
+    ) -> Result<Page> {
+        progress.stage = "observe";
         let (id, observation) = self.observe_resource(resource, MAX_NODES, context)?;
         if observation.provider != browser::PROVIDER {
             return Err(error(
@@ -255,6 +340,8 @@ impl Session {
                 "table collection requires Chromium",
             ));
         }
+        progress.observe(&observation.raw, context);
+        progress.stage = "find";
         let table = self.find_in(&id, &observation, &spec.table, Expect::One, context)?;
         if !supported_node(&table["node"]) {
             return Err(error(
@@ -285,6 +372,7 @@ impl Session {
             ));
         }
         let table_id = &table["target"]["node_id"];
+        progress.stage = "table_content";
         let content = self.backends[&observation.provider].table_content(
             &observation.raw,
             table_id.as_str().unwrap(),
@@ -295,7 +383,9 @@ impl Session {
             },
             context.remaining()?,
         )?;
+        context.remaining()?;
         let projected = project(&content, table_id, &spec.columns)?;
+        progress.viewport(&content["viewport"], context);
         let limits = serde_json::from_value::<Vec<String>>(projected["truncation_reasons"].clone())
             .map_err(|_| error("CONTROL.BAD_PROVIDER_OUTPUT", "invalid table limits"))?;
         Ok(Page {
@@ -317,7 +407,9 @@ impl Session {
         page: &Page,
         movement: TableMove,
         context: &Context,
+        progress: &mut Progress,
     ) -> Result<Option<Page>> {
+        progress.stage = "dispatch";
         let control = if matches!(movement, TableMove::First) {
             &page.first
         } else {
@@ -339,24 +431,36 @@ impl Session {
         } else {
             Action::click()
         };
-        self.dispatch(
+        let before = context.commits.load(Ordering::Relaxed);
+        let dispatched = self.dispatch(
             &Operation::Act {
                 target,
                 action,
                 verify: None,
             },
             context,
-            None,
-        )?;
+            &mut DispatchState::default(),
+        );
+        if let Err(error) = dispatched {
+            if error.effect == "applied" {
+                progress.actions += 1;
+            } else if context.commits.load(Ordering::Relaxed) != before {
+                progress.unconfirmed = true;
+            }
+            return Err(error);
+        }
+        progress.actions += 1;
 
         // Wait for a changed row window (or a moved virtual viewport).
         // Never submit a second click to make a delayed first click "work".
         let started = Instant::now();
         let mut candidate: Option<Page> = None;
         loop {
+            progress.stage = "wait_update";
             std::thread::sleep(context.remaining()?.min(Duration::from_millis(80)));
+            context.remaining()?;
             let elapsed = started.elapsed();
-            let fresh = match self.table_page(resource, spec, context) {
+            let fresh = match self.table_page(resource, spec, context, progress) {
                 Ok(fresh) => fresh,
                 Err(e)
                     if elapsed < Duration::from_secs(2)
@@ -401,6 +505,7 @@ impl Session {
         resource: &str,
         spec: &Collection,
         context: &Context,
+        progress: &mut Option<Progress>,
     ) -> Result<Value> {
         spec.validate()?;
         if !self.policy.allow_input {
@@ -409,11 +514,14 @@ impl Session {
                 "table traversal requires input permission",
             ));
         }
+        let progress = progress.insert(Progress {
+            expected_rows: spec.expected_rows,
+            ..Progress::default()
+        });
         let scrolling = matches!(spec.traversal, Traversal::VirtualScroll { .. });
-        let mut page = self.table_page(resource, spec, context)?;
+        let mut page = self.table_page(resource, spec, context, progress)?;
         let mut rows = Rows::default();
         let mut pages = 0;
-        let mut actions = 0;
         // A paginated site's aria-rowcount may describe just this HTML table
         // on the last page. Only a caller-supplied business total proves the
         // entire paginated dataset by count alone.
@@ -421,15 +529,15 @@ impl Session {
         let expected = spec
             .expected_rows
             .or(if scrolling { declared } else { None });
+        progress.expected_rows = expected;
         let mut first_verified = page.first["node"]["states"]["enabled"] == false;
         let mut seek_first = page.first["node"]["states"]["enabled"] == true;
         let at_top = scrolling && page.viewport["at_top"] == true;
         let mut unrendered = false;
         let (complete, reason) = loop {
             if seek_first {
-                actions += 1;
                 let Some(first) =
-                    self.advance_table(resource, spec, &page, TableMove::First, context)?
+                    self.advance_table(resource, spec, &page, TableMove::First, context, progress)?
                 else {
                     break (false, "first_unconfirmed".into());
                 };
@@ -458,9 +566,12 @@ impl Session {
                 .iter()
                 .any(|reason| reason == "rows_not_rendered");
             let before = rows.records.len();
+            progress.stage = "merge";
             if let Some(reason) = rows.merge(&page, spec)? {
                 break (false, reason.into());
             }
+            progress.pages = pages;
+            progress.row_count = rows.records.len();
             if expected.is_some_and(|n| rows.records.len() > n) {
                 break (false, "row_count_mismatch".into());
             }
@@ -515,17 +626,18 @@ impl Session {
             } else {
                 TableMove::Next
             };
-            actions += 1;
-            match self.advance_table(resource, spec, &page, movement, context)? {
+            match self.advance_table(resource, spec, &page, movement, context, progress)? {
                 Some(next) => page = next,
                 None => break (false, "no_progress".into()),
             }
         };
+        progress.stage = "finish";
         context.remaining()?;
+        progress.stage = "request_gate";
         Ok(json!({
             "scope":if at_top {"virtual_scroll_from_top"} else if scrolling {"virtual_scroll_from_current_position"} else if first_verified {"pagination_from_first_page"} else {"pagination_from_current_page"},
             "columns":spec.columns,"row_key":spec.row_key,"records":rows.records,
-            "row_count":rows.records.len(),"expected_rows":expected,"pages":pages,"actions":actions,
+            "row_count":rows.records.len(),"expected_rows":expected,"pages":pages,"actions":progress.actions,
             "complete":complete,"stop_reason":reason
         }))
     }
