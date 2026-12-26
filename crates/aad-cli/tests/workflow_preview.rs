@@ -132,10 +132,12 @@ fn preview_agrees_for_saved_actions_and_never_resolves_inputs() {
     assert_eq!(fill["foreground_channel"], "accessibility");
     assert_eq!(fill["requires_foreground"], "unknown");
     assert_eq!(fill["keyboard_focus"], "unknown");
-    assert_eq!(
-        planned[3]["execution_requirement"]["support"],
-        "unsupported"
-    );
+    assert_eq!(planned[3]["recorded_action"], "check");
+    let checkbox = &planned[3]["execution_requirement"];
+    assert_eq!(checkbox["foreground_channel"], "accessibility");
+    assert_eq!(checkbox["support"], "unknown");
+    assert_eq!(checkbox["requires_foreground"], "unknown");
+    assert!(checkbox.get("background_refusal").is_none());
     assert_eq!(
         planned[6]["execution_requirement"]["foreground_channel"],
         "unknown"
@@ -154,6 +156,10 @@ fn preview_agrees_for_saved_actions_and_never_resolves_inputs() {
         assert_eq!(
             wayland["steps"][1]["execution_requirement"]["background_refusal"],
             "unverified_application"
+        );
+        assert_eq!(
+            wayland["steps"][3]["execution_requirement"]["support"],
+            "unsupported"
         );
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), document.to_string());

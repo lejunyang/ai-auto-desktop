@@ -153,6 +153,7 @@ pub fn resolve(
 pub fn alternatives(offered: impl Fn(&Action) -> bool) -> Vec<&'static str> {
     [
         Action::Invoke {},
+        Action::Check { checked: true },
         Action::Click {
             button: None,
             count: None,

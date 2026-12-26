@@ -5,11 +5,16 @@ server，不再通过 Python/NDJSON worker 注册。Rust provider 使用 `atspi`
 当前用户的 accessibility bus。
 
 公开动作包括 `inspect_session`、`list_applications`、`snapshot`、`find`、`focus`、
-`invoke`、`set_text`、`toggle`、`expand`、`collapse`，以及显式的 `type_text`、
+`invoke`、`set_text`、`check`、`toggle`、`expand`、`collapse`，以及显式的 `type_text`、
 `pointer_click`、`pointer_gesture`（右键、中键、双击、滚轮、悬停，位置是元素内比例）、`drag`、
 `key_chord`、`capture_target`。观察、输入、截图分别受 `desktop.observe`、
 `desktop.input`、`desktop.capture` 权限控制。所有写动作都基于未截断快照中的 target，
 派发前重新抓树并核对原生 identity 与语义 fingerprint；多义、过期或无法验证时失败关闭。
+
+`desktop.linux_atspi.check@1` 需要 `target`、`locator` 和布尔值 `checked`。
+X11 上只接受 GTK 3 的 `click` 或 Qt 5 的 `Toggle`（同一控件还列出 `SetFocus`，不会调用它）。
+核对复选框状态和原生动作后，只有状态不同时才派发一次，并向同一个 AT-SPI 对象回读。
+Qt 5 的混合态能同时带有 `Checked` 和 `Indeterminate`，此时 `states.checked` 返回 `null`。
 
 录制用 `watch` / `collect` / `release`：AT-SPI 信号报告文本修改、勾选和焦点，XTest helper 的
 `record-input` 用 XRecord 报告落在目标进程窗口上的点击、滚轮和按键（只读，不注入），合成步骤见

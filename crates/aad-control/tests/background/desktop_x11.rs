@@ -17,6 +17,8 @@ def note(*_, what): status.set_text(status.get_text() + ' ' + what)
 entry = Gtk.Entry(); add(entry, 'Name')
 save = Gtk.Button(label='Save'); add(save, 'Save')
 save.connect('clicked', lambda *_: note(what='saved'))
+wrap = Gtk.CheckButton(label='Wrap'); add(wrap, 'Wrap')
+wrap.connect('toggled', lambda box: note(what='wrap on' if box.get_active() else 'wrap off'))
 size = Gtk.ComboBoxText(); size.append_text('Small'); size.append_text('Large'); add(size, 'Size')
 rows.pack_start(status, False, False, 0)
 window.show_all()
@@ -131,6 +133,16 @@ fn gtk_controls_are_operated_beside_a_typing_person() {
                 Refuses("requires_foreground"),
             ),
             ("Save", json!({"type": "invoke"}), Shows("saved")),
+            (
+                "Wrap",
+                json!({"type":"check","checked":true}),
+                Shows("wrap on"),
+            ),
+            (
+                "Wrap",
+                json!({"type":"check","checked":false}),
+                Shows("wrap off"),
+            ),
             // Its open list takes the keys the person types elsewhere.
             (
                 "Size",
@@ -165,6 +177,16 @@ fn qt_controls_are_operated_beside_a_typing_person() {
                 button,
                 json!({"type": "invoke"}),
                 Shows("Qt fixture status invoked"),
+            ),
+            (
+                "Wrap",
+                json!({"type":"check","checked":true}),
+                Shows("wrap on"),
+            ),
+            (
+                "Wrap",
+                json!({"type":"check","checked":false}),
+                Shows("wrap off"),
             ),
         ],
     );

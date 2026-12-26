@@ -28,10 +28,13 @@
 | Windows：Win32、WinForms | 按钮、勾选、列表项、标签页的默认动作，填值，滚动，在文本框里打字，文本框和列表的单个按键 | 组合键、下拉框、鼠标点击、获得焦点 |
 | Windows：WPF | 默认动作、填值、滚动 | 打字、按键（控件没有自己的窗口，收不到） |
 | Windows：Electron 等 Chromium 内核的程序 | 页面里的默认动作、填值、滚动 | 链接、下拉框、浏览器自己的菜单按钮 |
-| Linux X11：GTK 3 | 填值，按钮和菜单项的默认动作 | 下拉框（打开的列表会接走按键） |
-| Linux X11：Qt 5 | 填值，按钮的默认动作 | 其他 |
+| Linux X11：GTK 3 | 填值，按钮和菜单项的默认动作，用 `check` 勾选或取消勾选 | 下拉框（打开的列表会接走按键） |
+| Linux X11：Qt 5 | 填值，按钮的默认动作，用 `check` 勾选或取消勾选 | 其他 |
 | 无界面的浏览器 | 全部 | 无 |
 | macOS、Wayland、Firefox、其他界面库 | 无 | 全部，还没有验证过 |
+
+Linux 上，`aad do check <资源> --name "自动换行" --checked false --execution background`
+会取消勾选。已取消时不派发。只用节点列出的 `check`，不会用鼠标或空格键补做。
 
 拒绝时返回 `CONTROL.BACKGROUND_UNAVAILABLE`，`effect` 是 `not_applied`。`details.reason` 说原因，
 `details.background_actions` 列出这个元素在后台能做的动作：
@@ -108,7 +111,7 @@ aad mcp --own-desktop --allow-input --allow-launch charmap.exe
 | Windows Server 2025 桌面，Chrome | 网页、WinForms、WPF、Chrome 窗口的无障碍接口 |
 | Ubuntu，X11，xfwm4 | 网页、GTK 3、Qt 5 |
 
-另外单独跑过：Windows Server 2022；Linux 的 openbox（不含 GTK）；Windows 11 上一个看不见的独立桌面
+另外单独跑过：Windows Server 2022；Linux 的 openbox（Xvfb 下实测 GTK 3 和 Qt 5 的复选框）；Windows 11 上一个看不见的独立桌面
 （没有人打字，只核对动作生效），那里还试过 VS Code 的切换标签、填写和按钮。
 
 还没有验证：macOS、Wayland、Qt 6、GTK 4、WinUI 和 UWP 程序、

@@ -14,8 +14,16 @@ pub(super) struct NativeAction {
     pub keybinding: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CheckboxRead {
+    Before,
+    Immediate,
+    Settled,
+}
+
 trait ActionSource {
     fn role(&self) -> Result<atspi::Role, AutomationError>;
+    fn checked(&self, read: CheckboxRead) -> Result<Option<bool>, AutomationError>;
     fn count(&self) -> Result<i32, AutomationError>;
     fn name(&self, index: i32) -> Result<String, AutomationError>;
     fn label(&self, index: i32) -> Result<atspi::Action, AutomationError>;
@@ -122,6 +130,15 @@ fn dispatch_qualified(
             "native action changed after target validation",
         ));
     }
+    let index = verified_index(source, &actions, selected)?;
+    submit(source, index, selected)
+}
+
+fn verified_index(
+    source: &impl ActionSource,
+    actions: &[NativeAction],
+    selected: &NativeAction,
+) -> Result<usize, AutomationError> {
     let index = actions
         .iter()
         .position(|action| std::ptr::eq(action, selected))
@@ -132,6 +149,14 @@ fn dispatch_qualified(
             "native action slot changed before dispatch",
         ));
     }
+    Ok(index)
+}
+
+fn submit(
+    source: &impl ActionSource,
+    index: usize,
+    selected: &NativeAction,
+) -> Result<Value, AutomationError> {
     if !source.dispatch(index as i32)? {
         return Err(dispatch_uncertain(driver_error(
             "DRIVER.ACTION_FAILED",
@@ -145,6 +170,91 @@ fn dispatch_qualified(
             "key_binding":selected.keybinding},
         "accepted":true,"dispatched":true,"no_op":false
     }))
+}
+
+// Both toolkits omit CHECKABLE even on a real checkbox. Qt can set CHECKED
+// and INDETERMINATE together. Neither the role nor CHECKED alone is enough.
+pub(super) fn checkbox_state(states: atspi::StateSet) -> Option<bool> {
+    if !visible_and_enabled(Some(states))
+        || [
+            State::Indeterminate,
+            State::Invalid,
+            State::Defunct,
+            State::Stale,
+            State::ReadOnly,
+            State::HasPopup,
+            State::Expandable,
+            State::Expanded,
+            State::Busy,
+            State::Pressed,
+        ]
+        .into_iter()
+        .any(|state| states.contains(state))
+    {
+        return None;
+    }
+    Some(states.contains(State::Checked))
+}
+
+// Only these exact canonical action lists were verified. In particular,
+// Toggle stays outside generic invoke and cannot be requested by name.
+pub(super) fn checkbox_action(actions: &[NativeAction]) -> Option<&NativeAction> {
+    match actions {
+        [click] if click.name == "click" => Some(click),
+        [toggle, focus] if toggle.name == "Toggle" && focus.name == "SetFocus" => Some(toggle),
+        _ => None,
+    }
+}
+
+fn set_checked(
+    source: &impl ActionSource,
+    expected: &str,
+    observed: bool,
+    checked: bool,
+) -> Result<Value, AutomationError> {
+    let actions = read(source)?;
+    let selected = checkbox_action(&actions)
+        .filter(|action| action.name == expected)
+        .ok_or_else(|| super::super::stale("checkbox action changed before dispatch"))?;
+    if source.checked(CheckboxRead::Before)? != Some(observed) {
+        return Err(super::super::stale(
+            "checkbox state changed before dispatch",
+        ));
+    }
+    if observed == checked {
+        return Ok(json!({"dispatched":false,"no_op":true,"checked":checked}));
+    }
+    // Reading the role and state can race a slot change to SetFocus.
+    let index = verified_index(source, &actions, selected)?;
+    let mut result = submit(source, index, selected)?;
+    // Require both confirmations. A later match cannot erase a failed
+    // first read, and a callback may undo the change after the first match.
+    for (read, stage) in [
+        (CheckboxRead::Immediate, "immediate"),
+        (CheckboxRead::Settled, "settled"),
+    ] {
+        let uncertain = |error| {
+            dispatch_uncertain(error)
+                .with_retryable(false)
+                .with_detail("phase", json!("post_dispatch"))
+                .with_detail("readback", json!(stage))
+        };
+        let after = source.checked(read).map_err(uncertain)?;
+        if after != Some(checked) {
+            let reason = match after {
+                None => "checkbox_state_unavailable",
+                Some(_) if read == CheckboxRead::Immediate => "checkbox_state_unchanged",
+                Some(_) => "checkbox_state_reverted",
+            };
+            return Err(uncertain(driver_error(
+                "DRIVER.UNKNOWN_EFFECT",
+                "the requested checkbox state was not confirmed after dispatch",
+            ))
+            .with_detail("reason", json!(reason)));
+        }
+    }
+    result["checked"] = json!(checked);
+    Ok(result)
 }
 
 fn dispatch_uncertain(error: AutomationError) -> AutomationError {
@@ -177,6 +287,34 @@ impl ActionSource for DbusActions<'_> {
         self.check(false)?;
         zbus::block_on(self.backend.accessible(self.target)?.get_role())
             .map_err(|err| native_failure("Accessible.GetRole", self.target, err))
+    }
+
+    fn checked(&self, read: CheckboxRead) -> Result<Option<bool>, AutomationError> {
+        let dispatched = read != CheckboxRead::Before;
+        self.check(dispatched)?;
+        let accessible = self.backend.accessible(self.target)?;
+        let checked = self.backend.bounded_read(self.deadline, async {
+            // GTK idle handlers can run after the first GetState. Give the
+            // event loop a short turn within the original deadline.
+            if read == CheckboxRead::Settled {
+                async_io::Timer::after(Duration::from_millis(20)).await;
+                self.check(true)?;
+            }
+            let role = accessible
+                .get_role()
+                .await
+                .map_err(|error| native_failure("Accessible.GetRole", self.target, error))?;
+            if role != atspi::Role::CheckBox {
+                return Ok(None);
+            }
+            let states = accessible
+                .get_state()
+                .await
+                .map_err(|error| native_failure("Accessible.GetState", self.target, error))?;
+            Ok(checkbox_state(states))
+        })?;
+        self.check(dispatched)?;
+        Ok(checked)
     }
 
     fn count(&self) -> Result<i32, AutomationError> {
@@ -245,6 +383,26 @@ impl ActionSource for DbusActions<'_> {
 }
 
 impl LinuxBackend {
+    pub(super) fn set_checkbox_state(
+        &self,
+        target: &NativeRef,
+        verb: &str,
+        observed: bool,
+        checked: bool,
+        deadline: Instant,
+    ) -> Result<Value, AutomationError> {
+        set_checked(
+            &DbusActions {
+                backend: self,
+                target,
+                deadline,
+            },
+            verb,
+            observed,
+            checked,
+        )
+    }
+
     pub(super) fn show_file_location(
         &self,
         chooser: &NativeRef,
@@ -349,11 +507,13 @@ mod tests {
 
     struct Source {
         role: atspi::Role,
+        states: [Option<atspi::StateSet>; 3],
         names: Vec<String>,
         localized: Vec<String>,
         calls: Cell<usize>,
         changed_count: bool,
-        changed_slot: bool,
+        changed_slot: Cell<bool>,
+        swap_on_read: bool,
         accepted: bool,
         dispatched: RefCell<Vec<i32>>,
     }
@@ -362,11 +522,13 @@ mod tests {
         fn new(names: &[&str]) -> Self {
             Self {
                 role: atspi::Role::Button,
+                states: [None; 3],
                 names: names.iter().map(|s| (*s).into()).collect(),
                 localized: vec![String::new(); names.len()],
                 calls: Cell::new(0),
                 changed_count: false,
-                changed_slot: false,
+                changed_slot: Cell::new(false),
+                swap_on_read: false,
                 accepted: true,
                 dispatched: RefCell::new(Vec::new()),
             }
@@ -377,14 +539,25 @@ mod tests {
         fn role(&self) -> Result<atspi::Role, AutomationError> {
             Ok(self.role)
         }
+        fn checked(&self, read: CheckboxRead) -> Result<Option<bool>, AutomationError> {
+            if self.swap_on_read {
+                self.changed_slot.set(true);
+            }
+            if self.role != atspi::Role::CheckBox {
+                return Ok(None);
+            }
+            self.states[read as usize]
+                .map(checkbox_state)
+                .ok_or_else(|| crate::atspi::timeout_error(false))
+        }
         fn count(&self) -> Result<i32, AutomationError> {
             let n = self.names.len() as i32;
             Ok(n + i32::from(self.changed_count && self.calls.get() > 0))
         }
         fn name(&self, index: i32) -> Result<String, AutomationError> {
             self.calls.set(self.calls.get() + 1);
-            if self.changed_slot && self.calls.get() > self.names.len() {
-                return Ok("showContextMenu".into());
+            if self.changed_slot.get() && self.calls.get() > self.names.len() {
+                return Ok("SetFocus".into());
             }
             Ok(self.names[index as usize].clone())
         }
@@ -398,6 +571,133 @@ mod tests {
         fn dispatch(&self, index: i32) -> Result<bool, AutomationError> {
             self.dispatched.borrow_mut().push(index);
             Ok(self.accepted)
+        }
+    }
+
+    #[test]
+    fn check_only_dispatches_a_verified_change() {
+        for names in [vec!["click"], vec!["Toggle", "SetFocus"]] {
+            for checked in [false, true] {
+                for observed in [false, true] {
+                    let mut source = Source::new(&names);
+                    source.role = atspi::Role::CheckBox;
+                    source.states =
+                        [observed, checked, checked].map(|on| checkbox_states(on, None));
+                    let result = set_checked(&source, names[0], observed, checked).unwrap();
+                    assert_eq!(result["checked"], checked);
+                    assert_eq!(result["no_op"], observed == checked);
+                    assert_eq!(result["dispatched"], observed != checked);
+                    let expected = if observed == checked { vec![] } else { vec![0] };
+                    assert_eq!(*source.dispatched.borrow(), expected);
+                }
+            }
+        }
+    }
+
+    fn checkbox_states(on: bool, extra: Option<State>) -> Option<atspi::StateSet> {
+        Some(
+            [
+                State::Visible,
+                State::Showing,
+                State::Enabled,
+                State::Sensitive,
+            ]
+            .into_iter()
+            .chain(on.then_some(State::Checked))
+            .chain(extra)
+            .collect(),
+        )
+    }
+
+    #[test]
+    fn check_rejects_unknown_mixed_stale_and_unqualified_targets_before_dispatch() {
+        let mut source = Source::new(&["click"]);
+        source.role = atspi::Role::CheckBox;
+        for states in [
+            None,
+            Some(atspi::StateSet::new(State::Visible)),
+            checkbox_states(true, None),
+            checkbox_states(true, Some(State::Indeterminate)),
+            checkbox_states(false, Some(State::Indeterminate)),
+            checkbox_states(false, Some(State::HasPopup)),
+            checkbox_states(false, Some(State::Defunct)),
+            checkbox_states(false, Some(State::ReadOnly)),
+        ] {
+            source.states[0] = states;
+            for desired in [false, true] {
+                assert_eq!(
+                    set_checked(&source, "click", false, desired)
+                        .unwrap_err()
+                        .effect,
+                    "not_applied"
+                );
+            }
+        }
+        source.states[0] = checkbox_states(false, None);
+        source.role = atspi::Role::Button;
+        assert!(set_checked(&source, "click", false, true).is_err());
+        assert!(source.dispatched.borrow().is_empty());
+
+        let mut reordered = Source::new(&["Toggle", "SetFocus"]);
+        reordered.role = atspi::Role::CheckBox;
+        reordered.swap_on_read = true;
+        reordered.states[0] = checkbox_states(false, None);
+        assert!(set_checked(&reordered, "Toggle", false, true).is_err());
+        assert!(reordered.dispatched.borrow().is_empty());
+
+        for names in [
+            vec!["click", "click"],
+            vec!["Toggle", "Press"],
+            vec!["press"],
+        ] {
+            let mut source = Source::new(&names);
+            source.role = atspi::Role::CheckBox;
+            source.states[0] = checkbox_states(false, None);
+            assert!(set_checked(&source, names[0], false, true).is_err());
+            assert!(source.dispatched.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn check_never_retries_an_unconfirmed_dispatch() {
+        let off = checkbox_states(false, None);
+        let on = checkbox_states(true, None);
+        let mixed = checkbox_states(true, Some(State::Indeterminate));
+        for (states, stage, reason) in [
+            ([off, None, on], "immediate", None),
+            (
+                [off, off, on],
+                "immediate",
+                Some("checkbox_state_unchanged"),
+            ),
+            (
+                [off, mixed, on],
+                "immediate",
+                Some("checkbox_state_unavailable"),
+            ),
+            ([off, on, None], "settled", None),
+            ([off, on, off], "settled", Some("checkbox_state_reverted")),
+            (
+                [off, on, mixed],
+                "settled",
+                Some("checkbox_state_unavailable"),
+            ),
+        ] {
+            let mut source = Source::new(&["Toggle", "SetFocus"]);
+            source.role = atspi::Role::CheckBox;
+            source.states = states;
+            let error = set_checked(&source, "Toggle", false, true).unwrap_err();
+            assert_eq!(error.effect, "unknown");
+            assert!(!error.retryable);
+            assert_eq!(error.details["phase"], "post_dispatch");
+            assert_eq!(error.details["readback"], stage);
+            if let Some(reason) = reason {
+                assert_eq!(error.details["reason"], reason);
+            } else {
+                assert_eq!(error.code, "DRIVER.TIMEOUT");
+            }
+            assert_eq!(error.details["dispatch_started"], true);
+            assert_eq!(*source.dispatched.borrow(), vec![0]);
         }
     }
 
@@ -462,7 +762,7 @@ mod tests {
         for (changed_count, changed_slot) in [(true, false), (false, true)] {
             let mut source = Source::new(&["press", "showContextMenu"]);
             source.changed_count = changed_count;
-            source.changed_slot = changed_slot;
+            source.changed_slot.set(changed_slot);
             assert!(dispatch_named(&source, "press").is_err());
             assert!(source.dispatched.borrow().is_empty());
         }

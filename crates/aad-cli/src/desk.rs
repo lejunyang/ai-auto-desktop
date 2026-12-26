@@ -230,6 +230,15 @@ fn typing_speed(value: &str) -> Result<f64, &'static str> {
 }
 
 #[derive(Args)]
+pub struct CheckArgs {
+    #[command(flatten)]
+    pick: Pick,
+    /// Desired state. An already matching checkbox is left alone.
+    #[arg(long, action = clap::ArgAction::Set, required = true)]
+    checked: bool,
+}
+
+#[derive(Args)]
 pub struct KeyArgs {
     #[command(flatten)]
     pick: Pick,
@@ -320,6 +329,8 @@ pub enum DoCommand {
     Click(ClickArgs),
     /// Replace an element's value.
     Fill(FillArgs),
+    /// Set an observed checkbox to an explicit state.
+    Check(CheckArgs),
     /// Type text into an element.
     TypeText(TextArgs),
     /// Press a key combination on an element, e.g. ctrl,c or f5.
@@ -878,6 +889,11 @@ fn plan(command: &DoCommand) -> Result<(&Pick, Value, Option<Locator>), (Value, 
         DoCommand::ChooseFiles(_) => unreachable!("choose-files has a native dialog target"),
         DoCommand::Focus(pick) => (pick, json!({"type": "focus"}), None),
         DoCommand::Invoke(pick) => (pick, json!({"type": "invoke"}), None),
+        DoCommand::Check(args) => (
+            &args.pick,
+            json!({"type": "check", "checked": args.checked}),
+            None,
+        ),
         DoCommand::Click(args) => {
             if args.speed.is_some_and(|speed| {
                 !(aad_control::ClickTiming::MIN_SPEED..=aad_control::ClickTiming::MAX_SPEED)
@@ -1227,6 +1243,21 @@ mod tests {
         let mut argv = vec!["do"];
         argv.extend_from_slice(args);
         Probe::try_parse_from(argv).map(|p| p.command)
+    }
+
+    #[test]
+    fn check_requires_an_explicit_boolean() {
+        for value in ["true", "false"] {
+            let command =
+                parse(&["check", "Fixture", "--name", "Wrap", "--checked", value]).unwrap();
+            assert_eq!(
+                plan(&command).unwrap().1,
+                json!({"type": "check", "checked": value == "true"})
+            );
+        }
+        assert!(parse(&["check", "Fixture", "--name", "Wrap"]).is_err());
+        assert!(parse(&["check", "Fixture", "--name", "Wrap", "--checked"]).is_err());
+        assert!(parse(&["check", "Fixture", "--name", "Wrap", "--checked", "toggle"]).is_err());
     }
 
     #[test]

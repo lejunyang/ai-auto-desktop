@@ -9,7 +9,7 @@ use std::time::Duration;
 
 const PROCESS: u32 = 77;
 
-/// Knows how to invoke in the background and nothing else.
+/// Knows how to invoke and check in the background.
 #[derive(Default)]
 struct Fake(AtomicUsize);
 impl Backend for Fake {
@@ -17,7 +17,7 @@ impl Backend for Fake {
         "fixture"
     }
     fn capabilities(&self) -> Vec<String> {
-        vec!["click".into(), "invoke".into()]
+        vec!["click".into(), "invoke".into(), "check".into()]
     }
     fn resources(&self, _: Duration) -> Result<Vec<BackendResource>> {
         Ok(vec![BackendResource {
@@ -44,16 +44,19 @@ impl Backend for Fake {
         action: &Action,
     ) -> std::result::Result<Channel, Reason> {
         match action {
-            Action::Invoke {} => Ok(Channel::Accessibility),
+            Action::Invoke {} | Action::Check { .. } => Ok(Channel::Accessibility),
             _ => Err(Reason::SharedInput),
         }
     }
     fn process_id(&self, _: &Value, _: &Value) -> Option<u32> {
         Some(PROCESS)
     }
-    fn act(&self, _: &Value, _: &Value, _: &Action, context: &Context) -> Result<Value> {
+    fn act(&self, _: &Value, _: &Value, action: &Action, context: &Context) -> Result<Value> {
         context.commit()?;
         self.0.fetch_add(1, Ordering::SeqCst);
+        if let Action::Check { checked } = action {
+            return Ok(json!({"checked":checked, "no_op":checked, "dispatched":!checked}));
+        }
         Ok(json!({"ok": true}))
     }
 }
@@ -82,6 +85,15 @@ fn session(execution: Option<Execution>, takes_over: bool) -> (Session, Arc<Fake
 }
 
 fn act(session: &Session, kind: &str, execution: Option<Execution>) -> Response {
+    perform(session, json!({"type":kind}), None, execution)
+}
+
+fn perform(
+    session: &Session,
+    action: Value,
+    verify: Option<Value>,
+    execution: Option<Execution>,
+) -> Response {
     let call = |operation, execution| {
         let mut request = Request::new(Some(session.id().into()), operation);
         request.execution = execution;
@@ -97,11 +109,40 @@ fn act(session: &Session, kind: &str, execution: Option<Execution>) -> Response 
         None,
     );
     let operation = serde_json::from_value(json!({
-        "method": "act", "action": {"type": kind},
+        "method": "act", "action": action, "verify": verify,
         "target": observed.data.unwrap()["nodes"][0]["target"],
     }))
     .unwrap();
     call(operation, execution)
+}
+
+#[test]
+fn matching_checkbox_is_not_committed_even_if_the_user_switches_windows() {
+    for verify in [None, Some(json!({"name":"Save"}))] {
+        let (session, _) = session(Some(Execution::Background), true);
+        let response = perform(
+            &session,
+            json!({"type":"check","checked":true}),
+            verify.clone(),
+            None,
+        );
+        assert_eq!(response.commit_state, CommitState::NotCommitted);
+        assert_eq!(response.effect, "not_applied");
+        let data = response.data.unwrap();
+        assert_eq!(data["submitted"], false);
+        assert_eq!(data["interference"]["target_took_over"], true);
+        if verify.is_some() {
+            assert_eq!(data["verified"], true);
+        }
+        let changed = perform(
+            &session,
+            json!({"type":"check","checked":false}),
+            verify,
+            None,
+        );
+        assert_eq!(changed.commit_state, CommitState::Committed);
+        assert_eq!(changed.data.unwrap()["submitted"], true);
+    }
 }
 
 #[test]
@@ -114,7 +155,10 @@ fn what_the_backend_does_not_know_is_refused_before_anything_is_sent() {
     assert_eq!(error["details"]["reason"], "shared_input");
     assert_eq!(error["details"]["dispatched"], false);
     // A way that works is named.
-    assert_eq!(error["details"]["background_actions"], json!(["invoke"]));
+    assert_eq!(
+        error["details"]["background_actions"],
+        json!(["invoke", "check"])
+    );
     assert_eq!(response.commit_state, CommitState::NotCommitted);
     assert_eq!(backend.0.load(Ordering::SeqCst), 0);
 }

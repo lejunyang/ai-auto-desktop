@@ -209,9 +209,10 @@ fn action_schema() -> Value {
     label as the observation lists it in `options`, or by its value.", json!({
             "option": {"type": "string", "minLength": 1, "maxLength": 1024}
         }), &["option"]),
-        variant("check", "Set a checkbox, switch or radio button to checked or unchecked. \
-    Nothing is clicked when it is already in that state; a radio button is cleared by checking \
-    another one.", json!({
+        variant("check", "Set an explicit checked state. A matching state is left alone. \
+    On Linux X11 use an observed GTK 3 or Qt 5 checkbox offering check. A mixed or changed \
+    state requires a new observation. Browsers also support switches and radio buttons. \
+    Clear a radio button by checking another one.", json!({
             "checked": {"type": "boolean"}
         }), &["checked"]),
         variant("navigate", "Load an http(s) address or an operator-granted file/internal URL in the observed browser page. \
@@ -1094,6 +1095,22 @@ mod tests {
             }
             serde_json::from_value::<aad_control::Action>(sample)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn check_requires_a_boolean_in_live_and_saved_actions() {
+        let saved = saved_action_schema();
+        let saved_check = saved["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["properties"]["type"]["const"] == "check")
+            .unwrap();
+        for schema in [&variant("check"), saved_check] {
+            assert_eq!(schema["required"], json!(["type", "checked"]));
+            assert_eq!(schema["properties"]["checked"]["type"], "boolean");
+            assert_eq!(schema["additionalProperties"], false);
         }
     }
 

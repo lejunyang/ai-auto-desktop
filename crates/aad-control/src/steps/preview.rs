@@ -163,7 +163,7 @@ fn requirement(raw: &Value) -> Value {
             info["clipboard"] = json!("may_change");
             info["keyboard_focus"] = json!("may_change");
         }
-        Action::Fill { .. } | Action::Invoke {} => {
+        Action::Fill { .. } | Action::Invoke {} | Action::Check { .. } => {
             info["foreground_channel"] = json!(Channel::Accessibility);
         }
         Action::Focus {} | Action::Activate {} | Action::Restore {} => {
@@ -181,7 +181,7 @@ fn requirement(raw: &Value) -> Value {
             return info;
         }
     }
-    let refusal = match native::background_action(&action) {
+    let refusal = match native::background_action(flavor, &action) {
         Err(reason) => Some(reason),
         Ok(()) if matches!(flavor, Flavor::MacOS) || wayland => Some(Reason::UnverifiedApplication),
         Ok(()) => None,
@@ -275,6 +275,9 @@ mod tests {
             let timed = preview(provider, json!({"type":"click","input_timing":{"seed":42}}));
             assert_eq!(timed["support"], "unsupported");
             assert_eq!(timed["requires_foreground"], "unknown");
+            let check = preview(provider, json!({"type":"check","checked":false}));
+            assert_eq!(check["support"], "unsupported");
+            assert_eq!(check["foreground_channel"], "unknown");
         }
         let keys = preview(
             "desktop.macos_ax",
