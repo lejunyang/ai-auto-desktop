@@ -393,6 +393,17 @@ pub trait AtspiBackend: Send + Sync {
         text: &str,
         deadline: Instant,
     ) -> Result<Value, AutomationError>;
+    /// The rest of a large tree may have taken time to scan since this
+    /// editor was read. Recheck just that accessible before a guarded write.
+    fn verify_fill(
+        &self,
+        _target: &NativeRef,
+        _expected: &str,
+        _toolkit: &str,
+        _deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        Err(fill_conflict())
+    }
     /// Trusted server-bound replacement for a fresh protected editable element.
     /// Implementations must neither use the clipboard nor expose text or its length.
     fn secret_input(
@@ -740,6 +751,8 @@ struct Record {
     x11_windows: BTreeMap<String, X11WindowBinding>,
     combos: BTreeMap<String, Combo>,
     fingerprints: BTreeMap<String, String>,
+    // Only ids. The bounded text itself stays in the existing observation.
+    complete_text: BTreeSet<String>,
     members: BTreeSet<String>,
     application_selector: Map<String, Value>,
     max_depth: u32,
@@ -1212,6 +1225,7 @@ impl AtspiProvider {
         let mut handles = BTreeMap::new();
         let mut x11_windows = BTreeMap::new();
         let mut fingerprints = BTreeMap::new();
+        let mut complete_text = BTreeSet::new();
         let mut members = BTreeSet::new();
         let mut structural_members = BTreeSet::new();
         for (index, item) in raw.nodes.into_iter().enumerate() {
@@ -1274,6 +1288,20 @@ impl AtspiProvider {
             let combo = eligible
                 .remove(&index)
                 .filter(|combo| member && !protected && combo.target == item.native);
+            if provenance.remove("complete_text") == Some(Value::Bool(true))
+                && !protected
+                && member
+                && item.actions.iter().any(|action| action == "set_text")
+                && ["enabled", "sensitive", "editable"]
+                    .iter()
+                    .all(|key| states[*key] == true)
+                && item
+                    .value
+                    .as_ref()
+                    .is_some_and(|text| text.chars().count() <= MAX_FIELD_CHARS)
+            {
+                complete_text.insert(node_id.clone());
+            }
             let actions = item
                 .actions
                 .into_iter()
@@ -1356,6 +1384,7 @@ impl AtspiProvider {
             combos,
             x11_windows,
             fingerprints,
+            complete_text,
             members,
             application_selector: selector.clone(),
             max_depth,
@@ -1577,6 +1606,26 @@ impl AtspiProvider {
                 "combo, options or selection changed after observation",
             ));
         }
+        if action == "set_text" && args.get("require_unchanged") == Some(&Value::Bool(true)) {
+            // Duplicate tree paths may resolve to one native object. Compare
+            // the exact node the caller observed, not the first alias found.
+            let id = args["target"]["node_id"]
+                .as_str()
+                .expect("validated node id");
+            let initial = record.public["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["node_id"] == id)
+                .and_then(|node| node["value"].as_str());
+            if !record.complete_text.contains(id)
+                || !fresh.complete_text.contains(&fresh_id)
+                || initial.is_none()
+                || initial != resolved["value"].as_str()
+            {
+                return Err(fill_conflict());
+            }
+        }
         // A change even *to* the requested state makes the observation stale.
         // Only the original, still-current state can authorize a no-op or write.
         if action == "check" && checkbox_target(&observed) != checkbox_target(&resolved) {
@@ -1628,6 +1677,15 @@ impl AtspiProvider {
         match action {
             "check" => allowed.push("checked"),
             "select" => allowed.push("option"),
+            "set_text" => {
+                allowed.push("require_unchanged");
+                if args
+                    .get("require_unchanged")
+                    .is_some_and(|value| !value.is_boolean())
+                {
+                    return Err(invalid("require_unchanged must be boolean"));
+                }
+            }
             "type_text" => allowed.extend(["mode", "input_timing"]),
             "pointer_click" => allowed.extend(["button", "position"]),
             "pointer_gesture" => allowed.extend([
@@ -2005,6 +2063,17 @@ impl AtspiProvider {
             });
             Some((points, validate))
         };
+        if action == "set_text" && args.get("require_unchanged") == Some(&Value::Bool(true)) {
+            self.backend.verify_fill(
+                &native,
+                node["value"].as_str().ok_or_else(fill_conflict)?,
+                node["provenance"]["toolkit_name"]
+                    .as_str()
+                    .ok_or_else(fill_conflict)?,
+                deadline,
+            )?;
+            remaining(deadline, false)?;
+        }
         let mut dispatched = false;
         let gtk_pointer = node["provenance"]["coordinate_space"] == "gtk_window_logical";
         let click = |point| {
@@ -3950,6 +4019,15 @@ fn invalid(message: impl Into<String>) -> AutomationError {
     driver_error("DRIVER.INVALID_REQUEST", message)
 }
 
+fn fill_conflict() -> AutomationError {
+    driver_error(
+        "DRIVER.FILL_CONFLICT",
+        "editable text changed or could not be verified in full; review the field before replacing it",
+    )
+    .with_retryable(false)
+    .with_detail("dispatched", json!(false))
+}
+
 fn stale(message: impl Into<String>) -> AutomationError {
     driver_error("DRIVER.STALE_SNAPSHOT", message)
 }
@@ -4246,6 +4324,10 @@ fn manifest_document() -> Value {
     ] {
         actions.insert(name.into(), contract(description, "contextual", "input", "high", &["desktop.observe", "desktop.input"], json!({"type": "object", "required": ["target", "locator", "text"], "properties": {"target": target_schema(), "locator": locator_schema(), "text": {"type": "string", "minLength": min_length, "maxLength": if name == "type_text" { MAX_TYPE_TEXT_CHARS } else { MAX_FIELD_CHARS }}}, "additionalProperties": false}), write_output(), true, true));
         if name == "set_text" {
+            actions[name]["input_schema"]["properties"]["require_unchanged"] = json!({
+                "type": "boolean",
+                "description": "Require a complete unchanged observation before replacement."
+            });
             actions[name]["input_schema"]["properties"]["text"]
                 .as_object_mut()
                 .unwrap()
@@ -4486,6 +4568,8 @@ mod tests {
         secret_failure: bool,
         checkbox: Option<[Option<bool>; 2]>,
         combo: Option<&'static str>,
+        draft: Option<[(Option<&'static str>, bool); 2]>,
+        late_edit: bool,
         hit_chain: u8,
         path_supported: bool,
         scroll_supported: bool,
@@ -4605,6 +4689,15 @@ mod tests {
             if object_path == "/org/a11y/save" {
                 if self.combo.is_some() {
                     node.role = "combo_box".into();
+                }
+                if let Some(drafts) = self.draft {
+                    let fresh = self.captures.load(Ordering::SeqCst) > 1;
+                    let (value, complete) = drafts[usize::from(fresh)];
+                    node.role = "text".into();
+                    node.states.insert("editable".into(), Some(true));
+                    node.value = value.map(String::from);
+                    node.provenance
+                        .insert("complete_text".into(), json!(complete));
                 }
                 if let Some(states) = self.checkbox {
                     let fresh = self.captures.load(Ordering::SeqCst) > 1;
@@ -5116,6 +5209,19 @@ mod tests {
             }
             // Deliberately hostile metadata verifies the provider never forwards it.
             Ok(json!({"submitted": true, "value": text, "length": text.len()}))
+        }
+        fn verify_fill(
+            &self,
+            _: &NativeRef,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<(), AutomationError> {
+            if self.late_edit {
+                Err(fill_conflict())
+            } else {
+                Ok(())
+            }
         }
         fn set_text(
             &self,
@@ -6976,6 +7082,60 @@ mod tests {
                 assert_eq!(err.effect, "not_applied");
                 assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
             }
+        }
+    }
+
+    #[test]
+    fn guarded_set_text_needs_complete_equal_values_and_never_echoes_drafts() {
+        let old = (Some("draft-A"), true);
+        let edited = (Some("draft-B"), true);
+        let empty = (Some(""), true);
+        let missing = (None, false);
+        let prefix = (Some("draft-A"), false);
+        for (draft, guarded, late_edit, writes) in [
+            ([old, old], true, false, 1),
+            ([empty, empty], true, false, 1),
+            ([old, edited], true, false, 0),
+            ([empty, edited], true, false, 0),
+            ([old, empty], true, false, 0),
+            ([missing, missing], true, false, 0),
+            ([missing, empty], true, false, 0),
+            ([old, prefix], true, false, 0),
+            ([prefix, old], true, false, 0),
+            ([old, edited], false, false, 1),
+            ([old, old], true, true, 0),
+        ] {
+            let backend = Arc::new(FakeBackend {
+                draft: Some(draft),
+                late_edit,
+                ..Default::default()
+            });
+            let provider = AtspiProvider::new(backend.clone()).unwrap();
+            let snapshot = take_snapshot(&provider);
+            assert!(!snapshot.to_string().contains("complete_text"));
+            let mut args = json!({
+                "target":{"snapshot_id":snapshot["snapshot_id"],"revision":snapshot["revision"],"node_id":"n0"},
+                "locator":{"name":"Save"}, "text":"draft-B"
+            });
+            if guarded {
+                args["require_unchanged"] = json!(true);
+            }
+            let result = provider.invoke(
+                "desktop.linux_atspi.set_text@1",
+                args,
+                Some(Duration::from_secs(2)),
+            );
+            if writes == 0 {
+                let failure = result.unwrap_err();
+                assert_eq!(failure.code, "DRIVER.FILL_CONFLICT");
+                assert_eq!(failure.effect, "not_applied");
+                assert_eq!(failure.details["dispatched"], false);
+                assert!(!failure.retryable);
+                assert!(!failure.to_json().to_string().contains("draft-"));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(backend.writes.load(Ordering::SeqCst), writes);
         }
     }
 

@@ -53,6 +53,23 @@ Qt 5 的列表可以报告已选中一行，组合框的值却没变，因此不
 | `unverified_application` | 没有验证过这个程序或系统 |
 | `session_is_background` | 会话只允许后台，请求却要前台 |
 
+## 后台填值和草稿
+
+在以下普通文本框上，后台 `fill` 会在派发前核对本次观察的值和当前值。空字符串可以比较。
+内容变了、读不到或任一次读取不完整时，返回 `effect: not_applied`、`details.dispatched: false`。
+请检查现有草稿，确认仍要整段替换后再重新观察并操作。不要自动重试。
+
+| 适用范围 | 完整读取上限 | 拒绝码 |
+| --- | --- | --- |
+| Linux X11 的 GTK 3、Qt 文本框（AT-SPI 的 `text`、`entry`） | GTK 3 为 4096 个 Unicode 标量，Qt 5 为 4096 个 UTF-16 单元 | `DRIVER.FILL_CONFLICT` |
+| 有窗口或无法确认无窗口的 Chromium（CDP）的 `textarea` 及 `text`、`search`、`tel`、`url`、`email` 输入框 | 4096 个 UTF-16 单元 | `CONTROL.FILL_CONFLICT` |
+
+网页在同一次脚本调用里比较并写入。观察时或写入前，文本框所在的 `fieldset` 禁用了这个控件，后台填值也会拒绝。
+AT-SPI 在刷新整棵树后还会单独复核目标是否仍可编辑、值是否完整且未变。
+最后一次读取和写入是两次调用，两者之间仍可能发生编辑。
+检查只比较两个时点的内容，不判断谁做了修改，也看不出改动后又恢复原值的情况。
+富文本（`contenteditable`）、其他控件、已确认无窗口的浏览器和前台填值仍按原有方式处理。
+
 ## 回执
 
 指定了 `execution` 的动作会多出两个字段：

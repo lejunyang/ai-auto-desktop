@@ -316,6 +316,17 @@ fn gtk4_multiline_editor(native_role: atspi::Role, states: Option<atspi::StateSe
         })
 }
 
+// Qt 5 indexes AT-SPI text in UTF-16 code units, GTK 3 in Unicode scalars.
+// Even a short returned string can be a prefix of a much longer Qt value.
+fn complete_text(toolkit: Option<&str>, count: i32, text: &str) -> bool {
+    (0..=MAX_FIELD_CHARS as i32).contains(&count)
+        && match toolkit {
+            Some("Qt") => text.encode_utf16().count() == count as usize,
+            Some("gtk") => text.chars().count() == count as usize,
+            _ => false,
+        }
+}
+
 fn canonical_role(native_role: atspi::Role, role_name: &str) -> String {
     // Qt 5 GetRoleName reports the base EditableText role ("text") even when
     // GetRole correctly returns PasswordText. The numeric protocol role is
@@ -822,6 +833,19 @@ impl LinuxBackend {
         .map_err(|error| native_failure("Action proxy", target, error))
     }
 
+    fn text_proxy<'a>(&'a self, target: &'a NativeRef) -> Option<TextProxy<'a>> {
+        let builder = TextProxy::builder(self.connection.inner())
+            .destination(target.bus_name.as_str())
+            .and_then(|builder| builder.path(target.object_path.as_str()))
+            .ok()?;
+        zbus::block_on(
+            builder
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build(),
+        )
+        .ok()
+    }
+
     fn component_proxy<'a>(
         &'a self,
         target: &'a NativeRef,
@@ -1112,25 +1136,16 @@ impl LinuxBackend {
         {
             None
         } else {
-            TextProxy::builder(self.connection.inner())
-                .destination(target.bus_name.as_str())
-                .and_then(|builder| builder.path(target.object_path.as_str()))
-                .ok()
-                .and_then(|builder| {
-                    zbus::block_on(
-                        builder
-                            .cache_properties(zbus::proxy::CacheProperties::No)
-                            .build(),
-                    )
-                    .ok()
-                })
+            self.text_proxy(&target)
                 .and_then(|proxy| {
                     zbus::block_on(proxy.character_count())
                         .ok()
                         .map(|count| (proxy, count))
                 })
                 .and_then(|(proxy, count)| {
-                    zbus::block_on(proxy.get_text(0, count.clamp(0, MAX_FIELD_CHARS as i32))).ok()
+                    zbus::block_on(proxy.get_text(0, count.clamp(0, MAX_FIELD_CHARS as i32)))
+                        .ok()
+                        .map(|text| (text, count))
                 })
         };
         let action_metadata = if purpose == CapturePurpose::Observation && can_query_actions {
@@ -1168,6 +1183,10 @@ impl LinuxBackend {
         {
             actions.push("invoke".into());
         }
+        let complete = value
+            .as_ref()
+            .is_some_and(|(text, count)| complete_text(toolkit, *count, text));
+        let value = value.map(|(text, _)| text);
         let gtk4_editor = gtk4_semantic && gtk4_multiline_editor(native_role, states);
         if (actionable || gtk4_editor) && interfaces.contains(Interface::EditableText) && !protected
         {
@@ -1407,6 +1426,7 @@ impl LinuxBackend {
                     ),
                     ("atspi_role".into(), json!(native_role as u32)),
                     ("value_redacted".into(), json!(protected)),
+                    ("complete_text".into(), json!(complete)),
                     ("coordinate_space".into(), json!("screen")),
                     ("atspi_actions".into(), json!(native_actions)),
                     (
@@ -1712,6 +1732,44 @@ impl AtspiBackend for LinuxBackend {
         deadline: Instant,
     ) -> Result<Value, AutomationError> {
         self.set_checkbox_state(target, verb, observed, checked, deadline)
+    }
+
+    fn verify_fill(
+        &self,
+        target: &NativeRef,
+        expected: &str,
+        toolkit: &str,
+        deadline: Instant,
+    ) -> Result<(), AutomationError> {
+        use super::fill_conflict;
+        self.check_cancelled(false)?;
+        remaining(deadline, false)?;
+        // This verification has no reason to report any text or D-Bus errors.
+        let accessible = self.accessible(target).map_err(|_| fill_conflict())?;
+        let interfaces =
+            zbus::block_on(accessible.get_interfaces()).map_err(|_| fill_conflict())?;
+        let states = zbus::block_on(accessible.get_state()).map_err(|_| fill_conflict())?;
+        let role = zbus::block_on(accessible.get_role()).map_err(|_| fill_conflict())?;
+        if !matches!(role, atspi::Role::Entry | atspi::Role::Text)
+            || !interfaces.contains(Interface::EditableText)
+            || !interfaces.contains(Interface::Text)
+            || states.contains(State::ReadOnly)
+            || ![State::Enabled, State::Sensitive, State::Editable]
+                .iter()
+                .all(|s| states.contains(*s))
+        {
+            return Err(fill_conflict());
+        }
+        let proxy = self.text_proxy(target).ok_or_else(fill_conflict)?;
+        // Always request the full bounded range. Reusing the old end offset
+        // could silently ignore an appended suffix.
+        let current = zbus::block_on(proxy.get_text(0, MAX_FIELD_CHARS as i32))
+            .map_err(|_| fill_conflict())?;
+        let count = zbus::block_on(proxy.character_count()).map_err(|_| fill_conflict())?;
+        if current != expected || !complete_text(Some(toolkit), count, &current) {
+            return Err(fill_conflict());
+        }
+        self.check_cancelled(false)
     }
 
     fn set_text(
@@ -5023,6 +5081,23 @@ mod capture_tests {
         let not_editable = set(&[State::MultiLine, State::Sensitive]);
         assert!(!gtk4_multiline_editor(atspi::Role::Text, not_editable));
         assert!(!gtk4_multiline_editor(atspi::Role::Text, None));
+    }
+
+    #[test]
+    fn text_completeness_obeys_the_toolkits_offset_units() {
+        assert!(complete_text(Some("gtk"), 0, ""));
+        assert!(complete_text(Some("gtk"), 2, "a😀"));
+        assert!(complete_text(Some("Qt"), 3, "a😀"));
+        assert!(!complete_text(Some("Qt"), 3, "a"));
+        assert!(!complete_text(Some("gtk"), -1, ""));
+        assert!(!complete_text(None, 0, ""));
+        let prefix = "😀".repeat(MAX_FIELD_CHARS / 2);
+        assert!(complete_text(Some("Qt"), MAX_FIELD_CHARS as i32, &prefix));
+        assert!(!complete_text(
+            Some("Qt"),
+            MAX_FIELD_CHARS as i32 + 1,
+            &prefix
+        ));
     }
 
     #[test]

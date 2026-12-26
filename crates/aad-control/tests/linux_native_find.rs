@@ -17,6 +17,7 @@ const LEGACY_DRAG_HELPER: &[&str] = &["type-text", "window-focus", "anchored-dra
 
 #[derive(Default)]
 struct Tree {
+    editing: bool,
     distinct: bool,
     after_first: Option<usize>,
     legacy_x11_helper: Option<&'static [&'static str]>,
@@ -145,6 +146,26 @@ impl AtspiBackend for Tree {
         _: Instant,
     ) -> Result<BackendSnapshot> {
         let capture = self.captures.fetch_add(1, Ordering::SeqCst);
+        if self.editing {
+            let mut draft = self.panel("/draft", "text", "Draft", None);
+            draft.actions = vec!["set_text".into()];
+            for key in ["enabled", "editable", "sensitive"] {
+                draft.states.insert(key.into(), Some(true));
+            }
+            draft.value = Some(if capture == 0 { "initial" } else { "edited" }.into());
+            draft.provenance.insert("complete_text".into(), json!(true));
+            draft.provenance.insert("toolkit_name".into(), json!("gtk"));
+            draft
+                .provenance
+                .insert("toolkit_version".into(), json!("3.24"));
+            return Ok(BackendSnapshot {
+                application: application.clone(),
+                nodes: vec![draft],
+                truncated: false,
+                truncation_reasons: vec![],
+                qt_x11_windows: None,
+            });
+        }
         if self.panels {
             return Ok(self.panel_snapshot());
         }
@@ -203,12 +224,60 @@ impl AtspiBackend for Tree {
         self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(json!({"accepted": true}))
     }
+    fn verify_fill(&self, _: &NativeRef, expected: &str, _: &str, _: Instant) -> Result<()> {
+        assert_eq!(expected, "edited");
+        Ok(())
+    }
     fn set_text(&self, _: &NativeRef, _: &str, _: Instant) -> Result<Value> {
-        unreachable!()
+        assert!(self.editing);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"accepted": true}))
     }
     fn named_action(&self, _: &NativeRef, _: &str, _: Instant) -> Result<Value> {
         unreachable!()
     }
+}
+
+#[test]
+fn background_replay_stops_on_an_edit_and_a_new_step_observes_afresh() {
+    if aad_linux::wayland_portal::is_wayland_session() {
+        return;
+    }
+    let tree = Arc::new(Tree {
+        editing: true,
+        ..Default::default()
+    });
+    let provider = Arc::new(AtspiProvider::new(tree.clone()).unwrap());
+    let session = Session::new(
+        vec![Arc::new(NativeBackend::new(provider, Flavor::Linux))],
+        Policy {
+            allow_input: true,
+            execution: Some(background::Execution::Background),
+            ..Default::default()
+        },
+    )
+    .with_interference(Default::default);
+    let step = serde_json::from_value(json!({
+        "id":"fill", "app":{"provider":"desktop.linux_atspi"},
+        "locator":{"name":"Draft"}, "action":{"type":"fill","value":"replacement"}
+    }))
+    .unwrap();
+    let perform = || {
+        steps::perform(
+            &session,
+            &step,
+            &Map::new(),
+            std::time::Duration::from_secs(3),
+        )
+    };
+    let refusal = perform().unwrap_err();
+    assert_eq!(refusal.code, "DRIVER.FILL_CONFLICT");
+    assert_eq!(refusal.effect, "not_applied");
+    assert!(!refusal.retryable);
+    assert_eq!(tree.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(tree.captures.load(Ordering::SeqCst), 2);
+    perform().unwrap();
+    assert_eq!(tree.writes.load(Ordering::SeqCst), 1);
 }
 
 #[test]

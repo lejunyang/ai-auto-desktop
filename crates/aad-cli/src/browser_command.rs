@@ -20,6 +20,9 @@ pub enum Command {
     Pages {
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
+        /// Include the CDP window ID and state when available. Does not indicate focus or the selected tab.
+        #[arg(long)]
+        windows: bool,
     },
     /// Run JavaScript using the AAD page API.
     Script(browser_script::Args),
@@ -43,8 +46,9 @@ pub fn run(command: &Command) -> (Value, u8) {
             Ok(report) => (report, EXIT_OK),
             Err(error) => (error, EXIT_FAILED),
         },
-        Command::Pages { cdp_port } => record(&browser_record::Command::Targets {
+        Command::Pages { cdp_port, windows } => record(&browser_record::Command::Targets {
             cdp_port: *cdp_port,
+            windows: *windows,
         }),
         Command::Script(args) => script(args),
         Command::Record(args) => record(args),

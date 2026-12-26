@@ -4967,6 +4967,14 @@ impl Drop for BrowserBackend {
 }
 
 fn checked(value: Value) -> Result<Value> {
+    if value["error"] == "CONTROL.FILL_CONFLICT" {
+        return Err(error(
+            "CONTROL.FILL_CONFLICT",
+            "editable text changed or could not be verified in full; review the field before replacing it",
+        )
+        .with_retryable(false)
+        .with_detail("dispatched", json!(false)));
+    }
     if let Some(code) = value["error"].as_str() {
         Err(error(
             code,

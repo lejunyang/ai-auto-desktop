@@ -39,6 +39,9 @@ pub enum Command {
     Targets {
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
+        /// Only the standalone browser pages command opts into this lookup.
+        #[arg(skip)]
+        windows: bool,
     },
     /// Launch a browser or attach to an explicit page and record until stop/Ctrl+C.
     Start(Start),
@@ -165,6 +168,51 @@ impl Start {
     }
 }
 
+fn pages(port: u16, windows: bool) -> recording::Result<Value> {
+    use aad_browser::cdp::{AttachFailure, Client};
+
+    // Share the existing list budget with the optional browser handshake and all lookups.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let targets = Client::list_targets_until(port, deadline)
+        .map_err(|error| AttachFailure::new(port, error))?;
+    let mut browser = if windows && !targets.is_empty() {
+        Client::browser_until(port, deadline).ok()
+    } else {
+        None
+    };
+    let mut pages = Vec::with_capacity(targets.len());
+    for target in targets {
+        let mut page = json!({"id":target.id, "title":target.title, "url":target.url});
+        if windows {
+            let info = browser
+                .as_mut()
+                .and_then(|client| {
+                    let now = Instant::now();
+                    if target.id.is_empty() || now >= deadline {
+                        return None;
+                    }
+                    // Give later pages a chance if one target stalls. Client::command
+                    // correlates by request ID and drops late replies after a timeout.
+                    client.set_deadline(deadline.min(now + Duration::from_millis(250)));
+                    client
+                        .command("Browser.getWindowForTarget", json!({"targetId":target.id}))
+                        .ok()
+                })
+                .unwrap_or(Value::Null);
+            let id = info["windowId"]
+                .as_i64()
+                .filter(|&n| n > 0 && n <= i32::MAX as i64);
+            let state = info["bounds"]["windowState"].as_str().filter(|s| {
+                id.is_some() && matches!(*s, "normal" | "minimized" | "maximized" | "fullscreen")
+            });
+            page["cdp_window_id"] = json!(id);
+            page["window_state"] = json!(state);
+        }
+        pages.push(page);
+    }
+    Ok(json!({"pages":pages}))
+}
+
 pub fn run(command: &Command) -> recording::Result<Value> {
     match command {
         Command::Mixed(command) => mixed::run(command),
@@ -181,13 +229,7 @@ pub fn run(command: &Command) -> recording::Result<Value> {
                 *include_running,
             )?)
         }
-        Command::Targets { cdp_port } => {
-            let targets = aad_browser::cdp::Client::list_targets(*cdp_port)
-                .map_err(|error| aad_browser::cdp::AttachFailure::new(*cdp_port, error))?;
-            Ok(
-                json!({"pages":targets.iter().map(|p|json!({"id":p.id,"title":p.title,"url":p.url})).collect::<Vec<_>>() }),
-            )
-        }
+        Command::Targets { cdp_port, windows } => pages(*cdp_port, *windows),
         Command::Start(args) => {
             if args.out.exists() {
                 return Err("recording output must be a new directory".into());

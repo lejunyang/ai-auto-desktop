@@ -823,6 +823,8 @@ CDP 仅接受 loopback 调试地址，显式 `--browser-port` 才启用；不会
 （`present` 与 `within_ms`），以及可选的 `input`（fill/type_text/paste 的文字运行时传入，敏感值不落盘）。
 窗口动作也可以保存为步骤（定位窗口根节点）。
 回放时列目标 → 选出唯一的应用 → observe → find → act，每次都重新定位。
+后台 `fill` 和 CLI、MCP 共用[草稿检查](background-execution.md#后台填值和草稿)。
+检查从当前步骤的观察开始，不能保护观察前已有的内容，也不会把上一步的值当作下一步的依据。
 
 录制或保存勾选操作时，目标状态写在 `action` 里，例如
 `{"id":"wrap","app":{"provider":"desktop.linux_atspi","title":"设置"},"locator":{"role":"check_box","name":"自动换行"},"action":{"type":"check","checked":true}}`。
@@ -869,6 +871,7 @@ MCP 的上传目录由服务方启动 `aad mcp --allow-input --allow-upload-dir 
 
 `execution_requirement` 按已保存的动作和原生驱动规则判断（`basis: static_contract`）。例如，Linux X11 上
 `click` 要用鼠标，可能把键盘焦点也带走。`fill` 走无障碍接口，仍要观察应用才能判断能否后台执行。
+预览不会读取文本框，无法预判后台填值时草稿是否完整、是否发生过变化，`support` 仍为 `unknown`。
 Linux X11 的 `check` 和 `select` 也走无障碍接口，预览时还不知道具体控件，`support` 为 `unknown`。
 Wayland、Windows 和 macOS 的原生勾选和组合框选择标为 `unsupported`。只等元素出现或消失的 `control.session.check@1` 没有这项提示。
 
