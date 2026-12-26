@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod artifact;
 pub mod manifest;
+mod pipe;
 
 pub use artifact::{Artifact, ArtifactError, Frame, Receiver as ArtifactReceiver, Transfer};
 pub use manifest::{ActionContract, CapabilityManifest};
@@ -168,7 +169,7 @@ impl PluginSpec {
 }
 
 struct Shared {
-    stderr: Mutex<String>,
+    stderr: Mutex<Vec<u8>>,
     closed: AtomicBool,
     reader_stop: AtomicBool,
 }
@@ -183,6 +184,9 @@ pub struct ProcessPlugin {
     events: Option<Receiver<StreamEvent>>,
     event_sender: Option<SyncSender<StreamEvent>>,
     stderr_done: Receiver<()>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    stop_sender: Option<std::os::unix::net::UnixStream>,
     shared: Arc<Shared>,
     /// Response ids that are paired but must be ignored, so a late proactive
     /// manifest cannot poison the first real invocation.
@@ -257,6 +261,17 @@ impl ProcessPlugin {
             }
         }
 
+        #[cfg(unix)]
+        let (stop_signal, stop_sender) =
+            std::os::unix::net::UnixStream::pair().map_err(|error| {
+                PluginError::new(
+                    "PLUGIN.START_FAILED",
+                    format!("could not create reader wakeup: {error}"),
+                )
+                .with_dispatched(false)
+                .with_retryable(true)
+            })?;
+
         let mut child = command.spawn().map_err(|error| {
             PluginError::new(
                 "PLUGIN.START_FAILED",
@@ -289,7 +304,7 @@ impl ProcessPlugin {
         };
 
         let shared = Arc::new(Shared {
-            stderr: Mutex::new(String::new()),
+            stderr: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             reader_stop: AtomicBool::new(false),
         });
@@ -298,20 +313,28 @@ impl ProcessPlugin {
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
 
+        #[cfg(unix)]
+        let stop_signal = Arc::new(stop_signal);
+        #[cfg(not(unix))]
+        let stop_signal = Arc::clone(&shared);
+        let stdout = pipe::Reader(stdout, Arc::clone(&stop_signal));
+        let stderr = pipe::Reader(stderr, stop_signal);
+
+        let mut readers = Vec::new();
         let (stderr_finished, stderr_done) = mpsc::channel();
         {
             let sender = sender.clone();
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || {
+            readers.push(std::thread::spawn(move || {
                 read_stdout(stdout, sender, shared);
-            });
+            }));
         }
         {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || {
+            readers.push(std::thread::spawn(move || {
                 read_stderr(stderr, shared);
                 let _ = stderr_finished.send(());
-            });
+            }));
         }
 
         let mut plugin = Self {
@@ -323,6 +346,9 @@ impl ProcessPlugin {
             events: Some(receiver),
             event_sender: Some(sender),
             stderr_done,
+            readers,
+            #[cfg(unix)]
+            stop_sender: Some(stop_sender),
             shared,
             discard_ids: HashSet::new(),
             #[cfg(windows)]
@@ -356,7 +382,16 @@ impl ProcessPlugin {
         self.shared
             .stderr
             .lock()
-            .map(|text| text.clone())
+            .map(|bytes| {
+                // Decode after joining chunks, then cap again if replacement
+                // characters expanded malformed UTF-8.
+                let text = String::from_utf8_lossy(&bytes);
+                let mut start = text.len().saturating_sub(MAX_STDERR_BYTES);
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                text[start..].to_owned()
+            })
             .unwrap_or_default()
     }
 
@@ -827,8 +862,7 @@ impl ProcessPlugin {
         }
         self.events = None;
         self.event_sender = None;
-        // A blocking read cannot be interrupted by reader_stop. Never join
-        // on inherited pipes or spend extra time draining on cancellation.
+        // Only EOF uses the remaining budget to drain stderr.
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
             let _ = self
@@ -836,6 +870,17 @@ impl ProcessPlugin {
                 .recv_timeout(remaining.min(STDERR_DRAIN_LIMIT));
         }
         self.shared.reader_stop.store(true, Ordering::SeqCst);
+        // Closing the peer wakes both polls, even with a partial stdout line.
+        #[cfg(unix)]
+        drop(self.stop_sender.take());
+        for reader in self.readers.drain(..) {
+            #[cfg(windows)]
+            reader.thread().unpark();
+            #[cfg(any(unix, windows))]
+            let _ = reader.join();
+            #[cfg(not(any(unix, windows)))]
+            drop(reader);
+        }
     }
 
     fn terminate(&mut self, child: &mut Child) {
@@ -895,11 +940,7 @@ impl std::fmt::Debug for ProcessPlugin {
     }
 }
 
-fn read_stdout(
-    stdout: std::process::ChildStdout,
-    sender: SyncSender<StreamEvent>,
-    shared: Arc<Shared>,
-) {
+fn read_stdout(stdout: impl Read, sender: SyncSender<StreamEvent>, shared: Arc<Shared>) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
     loop {
@@ -946,7 +987,7 @@ fn read_stdout(
     }
 }
 
-fn read_stderr(mut stderr: std::process::ChildStderr, shared: Arc<Shared>) {
+fn read_stderr(mut stderr: impl Read, shared: Arc<Shared>) {
     let mut chunk = [0u8; 4096];
     loop {
         if shared.reader_stop.load(Ordering::SeqCst) {
@@ -955,22 +996,20 @@ fn read_stderr(mut stderr: std::process::ChildStderr, shared: Arc<Shared>) {
         match stderr.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(count) => {
-                let text = String::from_utf8_lossy(&chunk[..count]);
                 if let Ok(mut buffer) = shared.stderr.lock() {
                     // An inherited writer may have unblocked us after close.
                     if shared.reader_stop.load(Ordering::SeqCst) {
                         return;
                     }
-                    buffer.push_str(&text);
-                    // Keep only the bounded tail.
+                    buffer.extend_from_slice(&chunk[..count]);
                     if buffer.len() > MAX_STDERR_BYTES {
-                        let excess = buffer.len() - MAX_STDERR_BYTES;
-                        let boundary = buffer
-                            .char_indices()
-                            .map(|(index, _)| index)
-                            .find(|index| *index >= excess)
-                            .unwrap_or(buffer.len());
-                        buffer.drain(..boundary);
+                        let mut start = buffer.len() - MAX_STDERR_BYTES;
+                        // Skip continuation bytes of a truncated scalar.
+                        let limit = start + 3;
+                        while start < limit && buffer[start] & 0xc0 == 0x80 {
+                            start += 1;
+                        }
+                        buffer.drain(..start);
                     }
                 }
             }

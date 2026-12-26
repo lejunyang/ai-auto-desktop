@@ -234,6 +234,7 @@ name = "aad-plugin"
 version = "0.0.12"
 dependencies = [
  "aad-core",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

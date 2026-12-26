@@ -45,6 +45,21 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(300));
             }
             "exits" => std::process::exit(3),
+            "held-pipes" if request["action"] == "fixture.echo@1" => {
+                emit(&json!({"id": request["id"], "result": std::process::id()}));
+            }
+            "held-pipes" => {
+                eprintln!("diagnostic before exit");
+                if request["action"] == "fixture.bad@1" {
+                    print!("{{");
+                    std::io::stdout().flush().expect("flush partial line");
+                }
+                std::process::exit(1);
+            }
+            "noisy-utf8" => {
+                eprintln!("{}详细!", "详".repeat(44_000));
+                std::process::exit(1);
+            }
             "noisy" | "noisy-tail" => {
                 if mode == "noisy-tail" {
                     eprint!("{}", "x".repeat(128 * 1024));

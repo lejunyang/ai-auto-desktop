@@ -178,7 +178,11 @@ spill 或重启恢复；第三方不可信图片解码仍需迁移到受限 work
 execution scope 的能力，不可作为跨进程重启的 durable
 checkpoint，因此 durable action 在预检阶段拒绝任何 `artifacts` 契约。
 
-Host 写入并 flush 请求成功后，将插件错误、timeout、EOF 和协议错误标记为 `details.dispatched=true`；写前失败则为 false 或缺省。当前每个进程只允许一个 in-flight 请求，没有 streaming、请求级 cancel、自动重启或进程池；timeout/EOF/协议错误会 fail-stop 并回收整个插件进程。stderr 只保留有界 tail，stdout 行与内部队列也必须有界。
+Host 写入并 flush 请求成功后，将插件错误、timeout、EOF 和协议错误标记为 `details.dispatched=true`；写前失败则为 false 或缺省。当前每个进程只允许一个 in-flight 请求，没有 streaming、请求级 cancel、自动重启或进程池；timeout/EOF/协议错误会 fail-stop 并回收整个插件进程。stdout 行与内部队列都有上限。
+
+Host 只保留 stderr 最后 64 KiB 的诊断，跨读取块的 UTF-8 字符在拼接后解码。收到 stdout EOF 后，Host 先终止插件，再用请求剩余时间中的至多 100 毫秒等待读完 stderr，随后把已有诊断附到错误上。超时和主动关闭不额外等待诊断。
+
+其他进程可能持有管道写端。关闭时，Unix 通过每个插件独立的套接字唤醒两个读取线程，Windows 只读取管道中已有的数据，空闲时可被唤醒。即便 stdout 只写了半行，Host 也能收回读取线程和管道句柄。
 
 NDJSON v0 是 bootstrap transport，不是长期 ABI。目标协议要补齐 major/minor 协商、最大帧、显式 cancel、ready/accepted 边界、capability、心跳和敏感字段标记。迁移到 Protobuf/CBOR 等语言无关 IDL 与 Unix domain socket / Windows named pipe 时，应保持 request/result/error/deadline/capability 的领域语义，并用双栈契约测试完成滚动迁移。Rust、Swift 和将来的其他 worker 不共享内存布局，也不暴露语言对象序列化。
 

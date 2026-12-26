@@ -180,6 +180,18 @@ fn eof_reports_the_bounded_stderr_tail_including_the_final_write() {
 }
 
 #[test]
+fn stderr_keeps_complete_utf8_across_reads_and_at_the_tail_boundary() {
+    let mut plugin = start("noisy-utf8");
+    let error = plugin
+        .invoke("fixture.noisy@1", json!({}), None)
+        .unwrap_err();
+    let stderr = error.details["stderr"].as_str().expect("stderr");
+    assert_eq!(stderr.len(), 64 * 1024 - 2);
+    assert!(stderr.ends_with("详细!\n"));
+    assert!(!stderr.contains(char::REPLACEMENT_CHARACTER));
+}
+
+#[test]
 fn close_is_idempotent_and_terminates_the_process() {
     let mut plugin = start("responsive");
     plugin.close();
@@ -197,4 +209,61 @@ fn a_long_running_child_is_reclaimed_on_close() {
     let started = Instant::now();
     plugin.close();
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_writers_do_not_keep_reader_descriptors_alive() {
+    use std::fs::{self, OpenOptions};
+
+    // Hold duplicates like an escaped descendant, without leaving a child
+    // behind. Compare pipe identities so concurrent tests do not affect us.
+    for partial_stdout in [false, true] {
+        let mut plugin = start("held-pipes");
+        let pid = plugin
+            .invoke("fixture.echo@1", json!({}), None)
+            .unwrap()
+            .as_u64()
+            .unwrap();
+        let mut writers = Vec::new();
+        for fd in if partial_stdout { 1..=2 } else { 2..=2 } {
+            let path = format!("/proc/{pid}/fd/{fd}");
+            writers.push((
+                fs::read_link(&path).unwrap(),
+                OpenOptions::new().write(true).open(path).unwrap(),
+            ));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let action = if partial_stdout {
+                "fixture.bad@1"
+            } else {
+                "fixture.noisy@1"
+            };
+            let error = plugin
+                .invoke(action, json!({}), Some(Duration::from_millis(300)))
+                .unwrap_err();
+            drop(plugin);
+            let _ = tx.send(error);
+        });
+        let error = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("close blocked on inherited writers");
+        task.join().unwrap();
+        if partial_stdout {
+            assert_eq!(error.code, "PLUGIN.HOST_TIMEOUT");
+        } else {
+            assert_eq!(error.code, "PLUGIN.HOST_EOF");
+            assert_eq!(error.details["stderr"], "diagnostic before exit\n");
+        }
+        for (pipe, _writer) in &writers {
+            let open = fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| fs::read_link(e.path()).ok())
+                .filter(|target| target == pipe)
+                .count();
+            assert_eq!(open, 1, "only the test writer may still hold {pipe:?}");
+        }
+    }
 }
