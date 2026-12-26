@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFile} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
 import {chmod,cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -93,24 +95,94 @@ async function writeJson(dir,name,value){
 // bound resource, revalidates the named element and clicks it with trusted
 // pointer input at a normalized element fraction. `url` may be a frame's URL,
 // which binds the iframe document so its own button can be revalidated and
-// clicked; `waitFor` polls a page locator before acting; `holdMs` holds the
-// pointer down for that many milliseconds. Returns the browser-script report.
+// clicked; `waitFor` polls a page locator before acting.
+const trustedClick={type:'click',fraction:{fx:0.5,fy:0.5}};
 let clickSeq=0;
-async function clickElement(root,label,url,port,env,{waitFor,holdMs}={}){
+async function clickElement(root,label,url,port,env,{waitFor}={}){
   const lines=[];
   if(waitFor){
     const locator=JSON.stringify(waitFor);
     lines.push(`const deadline=Date.now()+15000;let seen=false;while(Date.now()<deadline){if(page.present(${locator})){seen=true;break;}}if(!seen)throw new Error('not observed: '+${JSON.stringify(JSON.stringify(waitFor))});`);
   }
-  const action={type:'click',fraction:{fx:0.5,fy:0.5}};
-  if(holdMs) action.hold_ms=holdMs;
-  lines.push(`page.act(${JSON.stringify({role:'button',name:label})}, ${JSON.stringify(action)});`);
+  lines.push(`page.act(${JSON.stringify({role:'button',name:label})}, ${JSON.stringify(trustedClick)});`);
   lines.push('return {clicked:true};');
   const script=join(root,`click-${++clickSeq}.js`);
   await writeFile(script,lines.join('\n'));
   const result=await ok(['browser-script',script,'--url',url,'--browser-port',String(port),'--allow-input'],env,120000);
   assert.deepEqual(result.result,{clicked:true},JSON.stringify(result));
   return result;
+}
+// Both presses must fall within 250ms of the synchronous fetch, including
+// any hold on Save. Prepare two independent observations before pressing
+// either button: an input attempt expires its session's other observations.
+// Each act still revalidates its target. Close the first session to release
+// its input lease, but wait for process teardown only after both clicks.
+async function notifyThenSave(f,env,status,holdMs){
+  const sessions=[];
+  async function prepare(url,name){
+    const child=spawn(aad,['control','serve','--provider','browser.cdp','--browser-port',String(f.port),'--allow-input'],
+      {env,stdio:['pipe','pipe','inherit'],timeout:60000});
+    sessions.push({child,closed:once(child,'close')});
+    const replies=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+    let session_id,seq=0;
+    async function call(operation){
+      const request_id=String(++seq);
+      child.stdin.write(JSON.stringify({request_id,session_id,operation})+'\n');
+      const line=await replies.next();
+      assert.ok(!line.done,'control session closed before replying to '+operation.method);
+      const reply=JSON.parse(line.value);
+      assert.equal(reply.request_id,request_id);
+      assert.ok(reply.data,JSON.stringify(reply.error));
+      return reply.data;
+    }
+    session_id=(await call({method:'capabilities'})).session_id;
+    const {resources}=await call({method:'targets',provider:'browser.cdp'});
+    const matches=resources.filter(r=>r.metadata.page_id===f.target.id&&r.metadata.url===url);
+    assert.equal(matches.length,1);
+    const {observation_id}=await call({method:'observe',resource_id:matches[0].resource_id});
+    const {target}=await call({method:'find',observation_id,locator:{role:'button',name}});
+    return async hold_ms=>{
+      const result=await call({method:'act',target,action:{...trustedClick,hold_ms}});
+      assert.equal(result.submitted,true);
+      assert.equal(result.backend_result.trusted_event,true);
+      assert.equal((await call({method:'close'})).closed,true);
+    };
+  }
+  try {
+    const save=await prepare(f.url,'保存');
+    const notify=await prepare(new URL('/b',f.url).href,'通知');
+    // Observe the first UI change alongside the notification click, without
+    // adding a polling interval or another round trip between the presses.
+    const changed=f.cdp.eval(`new Promise(resolve=>{
+      const text=document.getElementById('status');
+      if(text.textContent!=='idle') return resolve(text.textContent);
+      const observer=new MutationObserver(()=>{observer.disconnect();resolve(text.textContent);});
+      observer.observe(text,{childList:true});
+    })`);
+    const [observed]=await Promise.all([changed,notify()]);
+    assert.equal(observed,status);
+    await save(holdMs);
+  } finally {
+    for(const {child} of sessions) child.stdin.end();
+    for(const {closed} of sessions) assert.deepEqual(await closed,[0,null]);
+  }
+}
+// The request must still have two real clicks to choose between.
+async function checkedSaveIntents(out,f,start,notifyStep,saveStep){
+  const intents=await jsonl(join(out,'evidence','intent.jsonl'));
+  const notifyIntent=beginIntentFor(intents,notifyStep.id);
+  const saveIntent=beginIntentFor(intents,saveStep.id);
+  assert.ok(notifyIntent&&saveIntent,JSON.stringify(intents));
+  assert.equal(start.stack_async,false,'the save handler must fetch synchronously');
+  for(const [step,intent] of [[notifyStep,notifyIntent],[saveStep,saveIntent]]){
+    assert.equal(step.action.kind,'click');
+    assert.equal(step.action.trusted,true);
+    assert.equal(intent.kind,'pointer');
+    assert.equal(intent.trusted,true);
+    assert.ok(inApprovedWindow(intent,start),JSON.stringify({intent,window:approvedWindow(start)}));
+  }
+  assert.equal(await f.cdp.eval("document.getElementById('status').textContent"),'saved');
+  return {intents,notifyIntent,saveIntent};
 }
 // Read the walkthrough, run steps --save and read the saved workflow so each
 // normal-entry scenario can assert and persist the request-wait candidate.
@@ -786,15 +858,7 @@ test('an iframe message that arrives during a main-button hold does not take the
       const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
       return manifest.status==='recording'&&ui.length>0;
     });
-    const frameUrl=new URL('/b',f.url).href;
-    // Both actions go through the normal aad element entry. The main session
-    // waits for the iframe action, then holds the save button down; the iframe
-    // session clicks its button, whose interval posts only once the hold has
-    // begun. The message therefore lands inside the hold.
-    const waiter=clickElement(root,'保存',f.url,f.port,env,{holdMs:120,waitFor:{role:'paragraph',name:'ready'}});
-    await delay(1200);
-    await clickElement(root,'通知',frameUrl,f.port,env);
-    await waiter;
+    await notifyThenSave(f,env,'ready',120);
     await until('main request',()=>requests.some(r=>r.url==='/api/from-main'));
     await delay(500);
     await ok(['browser','record','stop','--out',out],env);
@@ -820,12 +884,11 @@ test('an iframe message that arrives during a main-button hold does not take the
     assert.ok(candidateSteps.includes(saveStep.id),JSON.stringify(decision.candidates));
     assert.ok(candidateSteps.includes(notifyStep.id),`both actions must be candidates: ${JSON.stringify(decision.candidates)}`);
     // The receipt really did arrive after the main intent began.
-    const intents=await jsonl(join(out,'evidence','intent.jsonl'));
-    const saveIntent=beginIntentFor(intents,saveStep.id);
-    assert.ok(saveIntent,JSON.stringify(intents));
+    const {intents,notifyIntent,saveIntent}=await checkedSaveIntents(out,f,start,notifyStep,saveStep);
     const messages=await jsonl(join(out,'evidence','messages.jsonl'));
     const receipt=messages.find(m=>m.source_status==='child_window'&&m.source_document_id);
     assert.ok(receipt,JSON.stringify(messages));
+    assert.equal(receipt.source_document_id,notifyIntent.document_id);
     assert.ok(receipt.mapped_lo_ms>=saveIntent.mapped_lo_ms,`receipt ${receipt.mapped_lo_ms} did not arrive after the main intent ${saveIntent.mapped_lo_ms}`);
     // Page truth: the message really landed between the held press and the
     // release that fires the click, not merely somewhere after the intent.
@@ -849,7 +912,7 @@ test('an iframe message that arrives during a main-button hold does not take the
           headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
           flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
           server_requests:requests,page_log:pageLog,hold_times:{down:down.at,message:message.at,click:click.at},
-          start_row:start,approved_window:approvedWindow(start),save_intent:saveIntent,
+          start_row:start,approved_window:approvedWindow(start),notify_intent:notifyIntent,save_intent:saveIntent,
         },
         intents,messages,stacks,decision,
         stepsOutput:back.answer,walkthrough:back.walkthrough,workflowPath:back.workflowPath,
@@ -873,16 +936,9 @@ test('an iframe message just before the main intent does not take the main click
   const env={...process.env,AAD_RECORDINGS_DIR:join(root,'store'),AAD_CONTROL_LEASE_DIR:join(root,'leases')};
   await mkdir(env.AAD_RECORDINGS_DIR,{recursive:true});
   for(const name of ['OMEM_URL','OMEM_TOKEN','AAD_REQUEST_GATE_URL','AAD_REQUEST_GATE_TOKEN']) delete env[name];
-  // Iframe B is clicked and immediately posts a message that only updates the
-  // UI. The main save button is clicked less than the clock precision floor
-  // later, so the message predates the main intent by under 50ms. Both actions
-  // are inside the request window, but the request's own initiator is the
-  // click, so the near-in-time message must not hand it to B.
-  // The notify click starts a 5ms message cadence rather than posting once, so
-  // the last receipt genuinely lands under 50ms before the save mousedown even
-  // though the normal entry spends tens of milliseconds observing and acting.
-  // The save handler stops the cadence; messages posted during the hold are
-  // still receipts, but only the last one before the intent is asserted on.
+  // The iframe posts every 5ms until save is clicked. Update the UI only once
+  // so the repeated receipts don't keep rebuilding the observed paragraph.
+  // A receipt just before the main intent must not steal the click's fetch.
   const b=`<!doctype html><meta charset="UTF-8"><button id="notify" type="button"
     style="position:absolute;left:20px;top:20px;width:140px;height:44px">通知</button>
 <script>document.getElementById('notify').addEventListener('click',()=>{setInterval(()=>{if(!parent.__stopMessages)parent.postMessage({note:true},'*');},5);});</script>`;
@@ -890,7 +946,7 @@ test('an iframe message just before the main intent does not take the main click
 <button id="save" type="button">保存</button><p id="status">idle</p>
 <iframe id="b" src="/b" width="300" height="160"></iframe>
 <script>
-  window.addEventListener('message',()=>{document.getElementById('status').textContent='notified';});
+  window.addEventListener('message',()=>{document.getElementById('status').textContent='notified';},{once:true});
   document.getElementById('save').addEventListener('click',()=>{
     window.__stopMessages=true;
     fetch('/api/from-main',{method:'POST'}).then(r=>r.json()).then(()=>{document.getElementById('status').textContent='saved';});
@@ -916,16 +972,7 @@ test('an iframe message just before the main intent does not take the main click
       const ui=await readFile(join(out,'evidence','ui.jsonl'),'utf8').catch(()=> '');
       return manifest.status==='recording'&&ui.length>0;
     });
-    const frameUrl=new URL('/b',f.url).href;
-    // Both actions go through the normal aad element entry. The main session
-    // polls for the message, then clicks save; the iframe session clicks its
-    // button, which starts the 5ms cadence. The cadence keeps the last receipt
-    // under 50ms before the save intent even though the two clicks are further
-    // apart.
-    const waiter=clickElement(root,'保存',f.url,f.port,env,{waitFor:{role:'paragraph',name:'notified'}});
-    await delay(1200);
-    await clickElement(root,'通知',frameUrl,f.port,env);
-    await waiter;
+    await notifyThenSave(f,env,'notified');
     await until('main request',()=>requests.some(r=>r.url==='/api/from-main'));
     await delay(500);
     await ok(['browser','record','stop','--out',out],env);
@@ -945,21 +992,20 @@ test('an iframe message just before the main intent does not take the main click
     assert.equal(decision.step_id,saveStep.id,JSON.stringify(decision));
     assert.notEqual(decision.step_id,notifyStep.id);
     assert.ok(!decision.reasons?.includes('message_receipt'),JSON.stringify(decision));
+    const {intents,notifyIntent,saveIntent}=await checkedSaveIntents(out,f,start,notifyStep,saveStep);
     const candidateSteps=(decision.candidates??[]).map(c=>c.step_id);
     assert.ok(candidateSteps.includes(saveStep.id),JSON.stringify(decision.candidates));
     assert.ok(candidateSteps.includes(notifyStep.id),`both actions must be candidates: ${JSON.stringify(decision.candidates)}`);
     // The message really did predate the main intent, and by under 50ms. With
     // the 5ms cadence there are many receipts; the closest one that fully
     // precedes the intent is the one this scenario is about.
-    const intents=await jsonl(join(out,'evidence','intent.jsonl'));
-    const saveIntent=beginIntentFor(intents,saveStep.id);
-    assert.ok(saveIntent,JSON.stringify(intents));
     const messages=await jsonl(join(out,'evidence','messages.jsonl'));
     const child=messages.filter(m=>m.source_status==='child_window'&&m.source_document_id&&typeof m.mapped_hi_ms==='number');
     const before=child.filter(m=>m.mapped_hi_ms<=saveIntent.mapped_lo_ms);
     const pool=before.length?before:child.filter(m=>saveIntent.mapped_lo_ms-m.mapped_hi_ms>=-5);
     assert.ok(pool.length>0,JSON.stringify(messages));
     const receipt=pool.reduce((a,b)=>b.mapped_hi_ms>a.mapped_hi_ms?b:a);
+    assert.equal(receipt.source_document_id,notifyIntent.document_id);
     const gap=saveIntent.mapped_lo_ms-receipt.mapped_hi_ms;
     assert.ok(gap>=-5&&gap<50,`message must precede the main intent by under 50ms, got ${gap}ms`);
     const stacks=await jsonl(join(out,'evidence','initiator.jsonl'));
@@ -977,7 +1023,7 @@ test('an iframe message just before the main intent does not take the main click
           headed,chrome:process.env.AAD_TEST_CHROME||null,user_data_dir:f.root,
           flags:['--window-size=1024,768','--disable-background-networking','--disable-component-update','--disable-sync','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
           server_requests:requests,start_row:start,approved_window:approvedWindow(start),
-          save_intent:saveIntent,selected_receipt:receipt,gap_ms:gap,
+          notify_intent:notifyIntent,save_intent:saveIntent,selected_receipt:receipt,gap_ms:gap,
         },
         intents,messages,stacks,decision,
         stepsOutput:back.answer,walkthrough:back.walkthrough,workflowPath:back.workflowPath,
