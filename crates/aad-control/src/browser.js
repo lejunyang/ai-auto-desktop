@@ -257,6 +257,8 @@
   }
   const enabled = el => !el.disabled && !el.closest('[inert]') && el.getAttribute('aria-disabled') !== 'true';
   const editable = el => (['INPUT','TEXTAREA'].includes(el.tagName) || el.isContentEditable) && !el.readOnly && !protectedNode(el) && !fileInput(el);
+  const plainText = el => el.tagName==='TEXTAREA' ||
+    (el.tagName==='INPUT' && ['text','search','tel','url','email'].includes(el.type));
   const fingerprint = el => JSON.stringify([el.tagName,el.id,el.type||'',roleOf(el),labelOf(el),el.getAttribute('name'),el.getAttribute('href'),el.getAttribute('download'),!!el.isContentEditable,fileInput(el) && el.webkitdirectory]);
   const checkable = el => (el.tagName==='INPUT' && ['checkbox','radio'].includes((el.type||'').toLowerCase())) || ['checkbox','switch','radio'].includes(el.getAttribute('role'));
   const checkedOf = el => el.tagName==='INPUT' ? !!el.checked : el.getAttribute('aria-checked')==='true';
@@ -400,11 +402,18 @@
       const result=kept.map((el,index)=>{
         const node_id='n'+index;
         const pickerOpen=openPicker(el);
-        nodes.set(node_id,{el,fingerprint:fingerprint(el),pickerOpen});
         const node={node_id,role:roleOf(el),name:labelOf(el),tag:el.tagName.toLowerCase(),
           value:protectedNode(el)?null:(('value' in el)?String(el.value).slice(0,4096):null),
           states:{enabled:enabled(el),protected:protectedNode(el),read_only:!!el.readOnly,focused:activeElement()===el},actions:actions(el),parent:parentOf(el)};
-        if (!node.states.protected && typeof el.value==='string' && el.value.length>4096) node.value_truncated=true;
+        if (!node.states.protected && typeof el.value==='string' && el.value.length>4096) {
+          node.value_truncated=true;
+          // A prefix ending between surrogate halves cannot cross CDP as UTF-8.
+          if (el.value.codePointAt(4095)>0xffff) node.value=node.value.slice(0,-1);
+        }
+        // Reference only the already observed, bounded value in this isolated
+        // observation. Never add the previous draft to action arguments.
+        const initialValue=plainText(el) && !node.states.protected && !node.value_truncated ? node.value : null;
+        nodes.set(node_id,{el,fingerprint:fingerprint(el),pickerOpen,initialValue});
         if (landmark(el)) node.landmark=true;
         if (el.tagName==='A' && el.hasAttribute('download') && el.href) node.download_link=true;
         if (closedRoots.has(el)) node.surface='closed_shadow';
@@ -495,6 +504,11 @@
         return result;
       }
       if(args.action==='fill') {
+        // check() has already revalidated identity and protection. Compare and
+        // set synchronously, before either input or change can be dispatched.
+        if(args.behind && plainText(el) &&
+            (typeof found.initialValue!=='string' || found.initialValue!==el.value))
+          return {error:'CONTROL.FILL_CONFLICT'};
         if(el.isContentEditable) el.textContent=args.value;
         else {
           const prototype=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;

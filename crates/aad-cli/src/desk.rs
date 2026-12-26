@@ -346,7 +346,7 @@ pub enum DoCommand {
     Invoke(Pick),
     /// Click an element; right, middle, double or off-centre with the options.
     Click(ClickArgs),
-    /// Replace an element's value. Background X11 text fills require a complete unchanged value.
+    /// Replace an element's value. Background fills in X11 and visible Chromium text fields require a complete unchanged value.
     Fill(FillArgs),
     /// Set an observed checkbox to an explicit state.
     Check(CheckArgs),
@@ -538,7 +538,7 @@ fn hint(code: &str, details: &Value) -> Option<Cow<'static, str>> {
         return Some(truncation_hint(details).into());
     }
     Some(Cow::Borrowed(match code {
-        "DRIVER.FILL_CONFLICT" => {
+        "DRIVER.FILL_CONFLICT" | "CONTROL.FILL_CONFLICT" => {
             "Do not retry automatically. Review the current field and confirm that replacement is intended."
         }
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {

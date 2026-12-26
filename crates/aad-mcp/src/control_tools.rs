@@ -124,7 +124,7 @@ fn action_schema() -> Value {
             }
         }), &[]),
         variant("fill", "Replace the element's value directly. Prefer this over \
-    type_text for direct replacement without focus. Background X11 text fills require a complete unchanged value. Never automatically retry a fill conflict.", json!({
+    type_text for direct replacement without focus. Background fills in X11 and visible Chromium text fields require a complete unchanged value. Never automatically retry a fill conflict.", json!({
             "value": {"type": "string", "maxLength": 4096}
         }), &["value"]),
         variant("secret_input", "Replace an observed protected, editable field from a server-owned secret binding. Requires the operator's separate secret-input grant. The text never passes through the clipboard or the public action; reads and captures remain protected. Not available in saved steps or workflows.", json!({
@@ -756,7 +756,7 @@ fn hint(code: &str, details: &Value) -> Option<&'static str> {
         return Some("Observe the combo again. Use the exact label of a unique enabled option in `options`. Repeated labels cannot be selected by index.");
     }
     Some(match code {
-        "DRIVER.FILL_CONFLICT" => {
+        "DRIVER.FILL_CONFLICT" | "CONTROL.FILL_CONFLICT" => {
             "Do not retry automatically. Review the current field and confirm that replacement is intended."
         }
         "CONTROL.STALE_TARGET" | "DRIVER.STALE_HANDLE" => {
