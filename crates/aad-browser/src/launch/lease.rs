@@ -18,6 +18,8 @@ const GUARD: &str = ".aad-recording.guard";
 pub(super) struct Lease {
     path: PathBuf,
     _guard: Guard,
+    #[cfg(target_os = "linux")]
+    pub(super) temp_alias: Option<aad_linux::chromium_temp::Alias>,
 }
 
 struct Guard(File);
@@ -170,6 +172,8 @@ impl Lease {
         let lease = Self {
             path: path.to_path_buf(),
             _guard: guard,
+            #[cfg(target_os = "linux")]
+            temp_alias: None,
         };
         let result = sentinel.write_all(MARKER.as_bytes());
         drop(sentinel);

@@ -153,8 +153,18 @@ impl Browser {
                     options.browser
                 )
             })?;
-        let profile = Profile::prepare(&options, authority)?;
         let mut command = Command::new(exe);
+        #[cfg(target_os = "linux")]
+        let alias = {
+            authority.check()?;
+            aad_linux::chromium_temp::configure(&mut command)?
+        };
+        let profile = Profile::prepare(&options, authority)?;
+        #[cfg(target_os = "linux")]
+        {
+            // The watcher also releases this lease when the user closes the browser.
+            profile.lock.lock().unwrap().as_mut().unwrap().temp_alias = alias;
+        }
         command
             .args([
                 "--remote-debugging-port=0",
